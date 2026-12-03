@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This plugin talks to a host that has no compatibility shims, so the DSH version each release was
 built against is recorded alongside it.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-03
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); audited against `0.2.2-rc.5` and the unreleased
 `master` commits, see below.
@@ -325,7 +325,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.1...v0.4.2

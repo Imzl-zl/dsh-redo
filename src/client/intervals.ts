@@ -122,6 +122,57 @@ function turnOf(event: SurfaceEventLike): number | undefined {
 }
 
 /**
+ * Whether the Turn holding `target` changed any file.
+ *
+ * Read from the window rather than asked over the wire: the shipped
+ * `workspace-changes` plugin appends one `workspace/changes` event per Turn that
+ * changed something, and none for a Turn that did not. That is exactly the
+ * question the confirmation needs, it is already in the log, and it costs no
+ * round-trip — a probe command would append a visible `command/run` card to the
+ * transcript for a question the user never asked.
+ *
+ * It also replaces asking the Host for a count: `workspace/changes` carries only
+ * the Turn number, so the UI says "files changed" instead of naming a number it
+ * would have to fetch. A profile without `workspace-changes` simply never shows
+ * the file choice, which degrades to the conversation-only rewind.
+ *
+ * @param events - loaded session events, oldest first.
+ * @param target - session seq of the message being retracted.
+ * @returns true when that Turn recorded a file change.
+ */
+export function turnChangedFiles(events: readonly SurfaceEventLike[], target: number): boolean {
+  let turn: number | undefined
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      turn = turnOf(event)
+      continue
+    }
+    if (event.type === 'turn/end') {
+      turn = undefined
+      continue
+    }
+    // The message is inside the Turn whose boundary preceded it.
+    if (event.seq !== target) continue
+    return turn !== undefined && hasChangesFor(events, turn)
+  }
+  return false
+}
+
+/**
+ * Whether any `workspace/changes` event names this Turn.
+ * @param events - loaded session events.
+ * @param turn - the Turn to test.
+ * @returns true when the recorder announced changes for it.
+ */
+function hasChangesFor(events: readonly SurfaceEventLike[], turn: number): boolean {
+  return events.some((event) => {
+    if (event.type !== 'workspace/changes') return false
+    const value = (event.data as { turn?: unknown } | undefined)?.turn
+    return value === turn
+  })
+}
+
+/**
  * Turns that exist only to carry a retraction.
  *
  * A retraction needs an open turn+step to hold its `system/message`, so the Host

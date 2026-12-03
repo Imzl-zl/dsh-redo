@@ -55,6 +55,38 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `system/message(replace target..surface 尾)`；新的用户消息在这之后落盘，所以不会被遮蔽。
 - **重新生成**：客户端把目标写进 prompt 的 `requestId`：`redo:<targetSeq>:<uuid>`（每击一次必须换 uuid，Host 会按 rpcId 去重）；
   `agent/pre-step` 从认领到的消息上读回来，`agent/request` 在已打开的 step 内写同样的替换。
+  要连文件一起恢复时，uuid 前多一段 `files:`（`redo:<seq>:files:<uuid>`）；少了它，retry 路径没法请求恢复。
+- **文件恢复＝快照 + 同 step 还原**：`fs/write-intent` / `edit-intent` / `delete-intent` 在**真正改盘前**
+  按 Turn 捕获整文件（`src/snapshot.ts` 内容寻址存到 `$DSH_HOME/redo/snapshots`，`src/record.ts` 每轮落一份索引）。
+  用户选了「撤回并恢复文件」时，`agent/request` 里**先还原、再写替换**；顺序不能反：先写替换的话，还原一失败
+  就留下「对话已撤、文件还留着这一轮的工作」两个事实。
+  - **监听必须 `{ prepend: true }` 且自己调 `next()`**：`fs-observation-policy` 独占这个单槽决策位
+    且**不调 `next()`**，注册在它后面的监听永远不执行。
+  - **捕获必须在 intent 瀑布里 `await` 完成**：`next()` 只返回写入*决策*，工具是在瀑布结算后才落盘；
+    只启动不等待会与写入竞争，把**新**字节存进快照，让每次还原都变成空操作（开发时踩过）。
+  - 覆盖范围与 Claude Code 的 `/rewind` 一致：`write`/`edit`/`apply_patch`/`str_replace_editor`；
+    **shell 改的文件撤不回来**，UI 上要能说明。
+  - 快照必须持久：官方 `workspace-changes` 把捕获放在 `tmpdir()` 并随 Session 释放丢弃，展示够用，
+    还原则重启即失效，所以这里自己存 `$DSH_HOME`。
+  - **保留策略可配置**（`Config`，见下）：加载时扫一次 + 每轮结束扫一次，先删索引、再按幸存索引引用的
+    digest 删副本——共享 digest 只要还有索引引用就不能删。清理**绝不在写路径上**：删掉一个撤回正要读的
+    索引，会毁掉用户最可能去撤回的那一轮。`stat` 失败按「刚写过」处理，宁可下次再收也不误删。
+  - 配置用**手写 standard-schema**（`Config = {'~standard': {validate}}`），不引 schemastery：
+    cordis 的 `resolveConfig` 只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。
+    越界、非整数、非数字一律**抛错**而不是静默取默认值（`keepTurns` 1..10000、`keepDays` 1..3650、
+    `maxFileBytes` 1..64MiB）。
+  - `fs` 是**必需** inject（`['agents', 'commands', 'fs']`）：cordis 的 inject 只接受服务名，
+    **没有可选依赖语法**。写成 `['fs', { required: false }]` 会被当成两个依赖（`'fs'` + 一个垃圾对象键），
+    fiber 永远停在 `pending (waiting for service: fs,[object Object])`——所有单测绿、宿主里插件根本没加载，
+    就是这么来的（实测踩过）。`fs` 基础/Web 组合都带，要求它没有额外代价。
+- **不给用户加命令**：命令没有隐藏开关，`commands.list()` 会把每个注册项都送进斜杠菜单，也**每次调用都往时间线追加一条可见的 `command/run` 卡片**，所以：
+  - 还原不能做成 `/redo-restore` 之类的独立命令；
+  - 「这一轮改了文件吗」也不能靠探针命令去问，否则用户会在对话里看到一张自己没问过的卡片。
+    改用**客户端从自己的事件窗口读**：官方 `workspace-changes` 每轮改动后追加一条 `workspace/changes`，
+    没改动就不写，正好是 UI 需要的判据，零往返、零噪音（`turnChangedFiles`，`src/client/intervals.ts`）。
+  - 事件窗口的 entry 是**传输信封** `{type:'event', event}`，不是事件本身；把信封当事件读会让所有判断
+    恒为 false（实测踩过：`types` 全是 `'event'`）。必须 `if (entry.type === 'event') events.push(entry.event)`。
+  - 用户只点按钮；`/redo` 是客户端在背后调的传输细节（其 `files` 后缀也属于同一个调用，不是给用户敲的语法）。
 - 替换节点是**空 content 的 `system/message`**，节点 0 之外都能改；不要换成空 `user/message`（`deriveEventMessage`
   对 user 直接返回 `event.data`，空内容照样发给 provider）或空 `developer/message`（时间线多一行空上下文）。
 - requestId 里的目标必须按**纯数字**解析（`/^(\d+):/`）。用 `Number()` 会把 `redo::uuid` 读成目标 `0`、
@@ -135,10 +167,40 @@ node scripts/pin-dsh-deps.mjs <dsh> <cordis>                      # 把 devDeps 
 workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置里同步改，否则发布 403。
 首次配置那一次需要网页端 2FA，属于一次性的。
 
+## 配置（profile 里的 `redo` 条目）
+
+```yaml
+- id: redo
+  name: dsh-redo
+  config:
+    keepTurns: 100      # 每个 Session 保留多少轮快照（默认 100）
+    keepDays: 30        # 一个 Session 多久没写就整体回收（默认 30 天）
+    maxFileBytes: 2097152  # 单个文件副本的字节上限（默认 2 MiB，上限 64 MiB）
+```
+
 ## 已验证
 
-自动化 `npm test` 42 项（宿主 15 / 区间推导 12 / 回填判定 6 / 会话日志解码 4 / 图片编辑与重发 5），跑在 TS 源码上，不需要构建；
+自动化 `npm test` 80 项（宿主 15 / 区间推导 16 / 回填判定 6 / 会话日志解码 4 / 图片编辑与重发 5 /
+快照与还原 9 / 钩子接线 2 / 撤回+恢复流程 5 / 保留策略与配置 9 / 命令卡片规则 8），跑在 TS 源码上，不需要构建；
 CI 的 `build` 跑 `typecheck` → `test` → `build`，`compatibility` 矩阵对 `engines.dsh` 下界（`0.2.2-rc.1` +
 cordis `4.1.0`）跑 `typecheck` → `test`；出现新的 DSH 上界时再加一行。变异检验与手工验证记录见
 [docs/design.md](docs/design.md#验证)。
+
+**真机验证（2026-12-03，`redo-test` profile + spark-x2.6 免费网关，Web GUI 端口 3457）**：
+
+- **撤回+恢复文件**：发送「用 write 改写 demo.txt」→ 快照落盘记录到原始 16 字节内容 → 点「编辑重发」→
+  确认区出现「这一轮改动了文件」+「撤回并恢复文件」→ 把指令改成无害内容后发送 → 文件从
+  `MODIFIED BY AGENT`（18 字节）恢复为 `ORIGINAL CONTENT`（16 字节）。
+- **保留策略生效**：在 profile 写入 `keepTurns: 2`，种下 4 轮索引后重启宿主，`turn 1/2` 与其独占副本被清掉，
+  只剩 `turn 3/4`（3 个对象），且宿主正常启动、未抛配置错误——证明配置确实从 profile 读到并经手写校验器通过。
+- **三选一齐全**：确认框出现 `取消 / 仍然重新生成 / 只恢复文件 / 撤回并恢复文件` 四个按钮。点「只恢复文件」后
+  文件从 `AFTER-FINAL` 回到 `BEFORE-FINAL`（12 字节），对话**一个事件都没有新增**，且那张
+  `redo: restored 1, removed 0, skipped 0` 命令卡片被隐藏（`data-dsh-redo-hidden` 生效、`display: none`）。
+- 这一轮验证中修掉了五个真 bug：
+  1. `inject` 可选依赖语法导致插件从不加载（fiber 停在 `pending`）；
+  2. 捕获未 `await` 导致快照存到**新**字节、还原恒为空操作；
+  3. 事件窗口取信封未解包（`entry.event`）导致"这一轮改没改文件"恒为 false；
+  4. **卡片隐藏被 `if (!hidden) return` 挡住**：「只恢复文件」不撤回任何消息，所以 `hidden` 恒为 false，
+     整个隐藏效果根本不执行；必须拆成独立 effect、只依赖卡片列表；
+  5. 空 `args` 的命令卡片被 `Number('')` 读成 seq 0（受保护头节点），必须 `^\d+$` 严格校验后才比较。
 

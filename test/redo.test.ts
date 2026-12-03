@@ -164,10 +164,11 @@ async function emit(ctx: FakeCtx, event: string, payload: unknown): Promise<void
 }
 
 /** Run one registered command the way the dispatcher does. */
-function runCommand(ctx: FakeCtx, agent: FakeAgent, rawInput: string): unknown {
+async function runCommand(ctx: FakeCtx, agent: FakeAgent, rawInput: string): Promise<unknown> {
   const command = ctx.commands.registered.get('redo')
   assert.ok(command !== undefined, 'the /redo command was not registered')
-  return command.handler({ agent, rawInput, commandId: 'test', attachments: [], signal: new AbortController().signal })
+  // The handler awaits the snapshot probe, so the dispatcher always awaits it.
+  return await command.handler({ agent, rawInput, commandId: 'test', attachments: [], signal: new AbortController().signal })
 }
 
 /** A retry prompt as the client mints it: `redo:<targetSeq>:<uuid>`. */
@@ -211,10 +212,10 @@ function onlyMessageAppend(session: FakeSession): RecordedAppend {
 // arming writes nothing
 // ---------------------------------------------------------------------------
 
-test('the command only arms: the click writes nothing to the log', () => {
+test('the command only arms: the click writes nothing to the log', async () => {
   const { ctx, agent, session } = harness([1, 4, 12, 20, 33], new Map([[12, USER_EVENT]]))
 
-  assert.deepEqual(runCommand(ctx, agent, ' 12'), { kind: 'success' })
+  assert.deepEqual(await runCommand(ctx, agent, ' 12'), { kind: 'success' })
   assert.deepEqual(session.appends, [], 'arming must not open a Turn or write a replacement')
 })
 
@@ -223,7 +224,7 @@ test('the replacement lands inside the step the loop claimed, not in a Turn of o
   const target = 12
   const { ctx, agent, session } = harness(nodes, new Map([[target, USER_EVENT]]))
 
-  runCommand(ctx, agent, String(target))
+  await runCommand(ctx, agent, String(target))
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 7)
 
   assert.deepEqual(session.appends.map(append => append.type), ['system/message'])
@@ -243,7 +244,7 @@ test('the replacement lands inside the step the loop claimed, not in a Turn of o
 test('the replacement is an empty system node and never a user message', async () => {
   const { ctx, agent, session } = harness([1, 9, 17], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
 
   const message = onlyMessageAppend(session)
@@ -255,18 +256,18 @@ test('the replacement is an empty system node and never a user message', async (
 test('one arm drives exactly one send', async () => {
   const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
 
   assert.equal(session.appends.length, 1, 'the second send must be an ordinary one')
 })
 
-test('an expired arm is consumed without rewriting anything', (t) => {
+test('an expired arm is consumed without rewriting anything', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] })
   const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   t.mock.timers.tick(6 * 60 * 1000)
 
   return claimedStep(ctx, agent, [HUMAN_PROMPT], 2).then(() => {
@@ -280,7 +281,7 @@ test('an expired arm is consumed without rewriting anything', (t) => {
 test('injected context never consumes the arm', async () => {
   const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   await claimedStep(ctx, agent, [CONTEXT_MESSAGE], 2)
   assert.equal(session.appends.length, 0)
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
@@ -290,8 +291,8 @@ test('injected context never consumes the arm', async () => {
 test('`off` disarms without writing anything', async () => {
   const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
-  assert.deepEqual(runCommand(ctx, agent, 'off'), { kind: 'success' })
+  await runCommand(ctx, agent, '9')
+  assert.deepEqual(await runCommand(ctx, agent, 'off'), { kind: 'success' })
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
 
   assert.equal(session.appends.length, 0)
@@ -300,7 +301,7 @@ test('`off` disarms without writing anything', async () => {
 test('a disposed agent drops its arm', async () => {
   const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   await emit(ctx, 'agent/disposed', { agent })
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
 
@@ -314,7 +315,7 @@ test('a disposed agent drops its arm', async () => {
 test('a retry request id names its own target and outranks the arm', async () => {
   const { ctx, agent, session } = harness([1, 9, 17], new Map([[9, USER_EVENT], [17, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   await claimedStep(ctx, agent, [redoMessage(17)], 4)
 
   const message = onlyMessageAppend(session)
@@ -352,18 +353,18 @@ test('the plan is consumed once, so a repeated request does not rewind again', a
 // refusals
 // ---------------------------------------------------------------------------
 
-test('the command refuses a target that left the context, the head, and non-user nodes', () => {
+test('the command refuses a target that left the context, the head, and non-user nodes', async () => {
   const { ctx, agent, session } = harness(
     [0, 9, 12],
     new Map<number, unknown>([[9, { type: 'system/message', data: {} }], [12, USER_EVENT]]),
   )
 
-  assert.equal((runCommand(ctx, agent, '99') as { kind: string }).kind, 'error')
-  assert.match((runCommand(ctx, agent, '99') as { text: string }).text, /no longer part/)
-  assert.match((runCommand(ctx, agent, '0') as { text: string }).text, /first message/)
-  assert.match((runCommand(ctx, agent, '9') as { text: string }).text, /only a message you sent/)
-  assert.equal((runCommand(ctx, agent, 'abc') as { kind: string }).kind, 'error')
-  assert.equal((runCommand(ctx, agent, '1e3') as { kind: string }).kind, 'error')
+  assert.equal((await runCommand(ctx, agent, '99') as { kind: string }).kind, 'error')
+  assert.match((await runCommand(ctx, agent, '99') as { text: string }).text, /no longer part/)
+  assert.match((await runCommand(ctx, agent, '0') as { text: string }).text, /first message/)
+  assert.match((await runCommand(ctx, agent, '9') as { text: string }).text, /only a message you sent/)
+  assert.equal((await runCommand(ctx, agent, 'abc') as { kind: string }).kind, 'error')
+  assert.equal((await runCommand(ctx, agent, '1e3') as { kind: string }).kind, 'error')
   assert.deepEqual(session.appends, [])
 })
 
@@ -371,7 +372,7 @@ test('a target that left the context before the send fails the turn instead of w
   const nodes = [1, 9]
   const { ctx, agent, session } = harness(nodes, new Map([[9, USER_EVENT]]))
 
-  runCommand(ctx, agent, '9')
+  await runCommand(ctx, agent, '9')
   // Another window rewrote the session meanwhile: the surface no longer holds 9.
   ;(nodes as number[]).splice(1, 1)
 
@@ -479,7 +480,7 @@ test('a send-time retraction leaves a log the release validator accepts', async 
   const stored = storedLog()
   const { ctx, agent, session } = harness(stored.surface, new Map(stored.events.map(event => [event.seq, event])))
 
-  runCommand(ctx, agent, '3')
+  await runCommand(ctx, agent, '3')
   await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
 
   const readBack = materializeSend(stored.events, onlyMessageAppend(session))

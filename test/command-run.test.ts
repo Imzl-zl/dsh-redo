@@ -71,7 +71,7 @@ function fakeSession(nodes: readonly number[], events: ReadonlyMap<number, unkno
  * @param mutate - rewrite the surface before the click, as another window would.
  * @returns the handler's normalized result, untouched.
  */
-function runRedoUntilSettled(mutate?: (nodes: number[]) => void): { kind: string, text?: string } {
+async function runRedoUntilSettled(mutate?: (nodes: number[]) => void): Promise<{ kind: string, text?: string }> {
   const registered = new Map<string, { handler: (invocation: unknown) => unknown }>()
   const ctx = {
     commands: { register: (command: never) => { registered.set((command as { name: string }).name, command as never); return () => {} } },
@@ -85,7 +85,8 @@ function runRedoUntilSettled(mutate?: (nodes: number[]) => void): { kind: string
   const nodes = [1, 9]
   mutate?.(nodes)
   const session = fakeSession(nodes, new Map([[9, { type: 'user/message', data: { source: { kind: 'user' } } }]]))
-  return command.handler({
+  // The handler awaits the snapshot probe, so a caller must await it too.
+  return await command.handler({
     agent: { session },
     rawInput: '9',
     commandId: 'test',
@@ -94,10 +95,10 @@ function runRedoUntilSettled(mutate?: (nodes: number[]) => void): { kind: string
   }) as { kind: string, text?: string }
 }
 
-test("the plugin's own refusal never reaches the composer as success", () => {
+test("the plugin's own refusal never reaches the composer as success", async () => {
   // The target left the context (another window rewrote the session): the Host
   // refuses the arm, and the composer must stay exactly as it was.
-  const result = runRedoUntilSettled(nodes => { nodes.splice(1, 1) })
+  const result = await runRedoUntilSettled(nodes => { nodes.splice(1, 1) })
 
   assert.equal(result.kind, 'error', 'the host must refuse a target that left the context')
   const verdict = classifyCommandRun({ ok: true, value: { result } as never })
@@ -105,8 +106,8 @@ test("the plugin's own refusal never reaches the composer as success", () => {
   assert.equal(verdict.ok === false && verdict.message, result.text)
 })
 
-test('a legal target settles as success', () => {
-  const result = runRedoUntilSettled()
+test('a legal target settles as success', async () => {
+  const result = await runRedoUntilSettled()
 
   assert.equal(result.kind, 'success')
   assert.deepEqual(classifyCommandRun({ ok: true, value: { result } as never }), { ok: true })

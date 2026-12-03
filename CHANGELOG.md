@@ -9,6 +9,74 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); audited against `0.2.2-rc.5` and the unreleased
+`master` commits, see below.
+
+### Added
+
+- **Configurable snapshot retention.** Snapshots used to accumulate forever. They are now bounded by two
+  independent settings, both overridable from the profile's `redo` entry — the same way every DSH plugin
+  takes configuration:
+
+  ```yaml
+  - id: redo
+    name: dsh-redo
+    config:
+      keepTurns: 100        # turns per Session whose snapshot survives (default 100)
+      keepDays: 30          # days after a Session's last write (default 30)
+      maxFileBytes: 2097152 # byte cap on one stored copy (default 2 MiB)
+  ```
+
+  The defaults match Claude Code's `/rewind`, which keeps the 100 most recent checkpoints and cleans up
+  after about 30 days. A sweep runs once at load and once per closed Turn, off the write path — deleting an
+  index a rewind is about to read would break the button during the Turn a user is most likely to retract.
+  Indexes go first; copies are then collected from what the surviving indexes actually reference, so a
+  digest shared by an expired Turn and a live one is never deleted. A `stat` failure counts as "just
+  written", because a wrong guess there loses a snapshot while a stale one only costs one more sweep.
+  Every bound is validated: a value outside its range throws instead of falling back to the default.
+- **A rewind can take the Turn's file changes with it.** Retracting a message used to leave the
+  workspace describing work the model no longer remembers. File tools now have their targets
+  captured before the write commits, and the rewind confirmation offers the **three choices the
+  rest of the field offers** — retract the conversation and keep the files (Cline's "Restore Task
+  Only", Claude Code's "Restore conversation"), **restore the files and keep the conversation**
+  (Cline's "Restore Files", Claude Code's "Restore code"), or do both. The restore-only choice is
+  the one that matters when the code broke but the discussion was worth keeping: it writes no log
+  event at all, so the transcript is untouched.
+  Storage is content-addressed by SHA-256 under `$DSH_HOME/redo/snapshots`, so identical content is
+  stored once and a snapshot survives a Host restart, which the official `workspace-changes`
+  recorder deliberately does not (`tmpdir()`, dropped with the Session).
+  It covers the same tools Claude Code's `/rewind` covers — `write`, `edit`, `apply_patch`,
+  `str_replace_editor` — and, like it, cannot undo what a shell command did to a file.
+  The restore reports what it left alone rather than guessing: a file past the copy cap, an
+  irregular path, a symlink (writing through one would hit another file), or a copy a retention
+  sweep removed all appear in the report. A bug found while building this is why the capture is
+  awaited inside the intent waterfall: `next()` only returns the *decision*, so a capture that
+  merely started raced the write and stored the new bytes, silently turning every restore into a
+  no-op.
+- **A chat Conversation that comes back empty is reported instead of silently skipped.**
+  Upstream is gating Conversation assembly on a retained facet: from the release that ships
+  `retainedFacets`, `ctx.uiConversation.binding(id).target('chat')` publishes the empty result
+  whenever no view retains `conversation`, instead of erroring. The command-card reader used that
+  snapshot to decide what to hide, so a lost facet would leave a `/redo` card on screen with no
+  symptom. It now warns once per Session when the window holds events but the snapshot holds no
+  nodes, and stays quiet otherwise.
+
+### Investigated
+
+- **`0.2.2-rc.3` .. `0.2.2-rc.5` require no change.** From `0.2.2-rc.2` to `0.2.2-rc.5` every
+  package this plugin depends on differs only in its version field; the installed desktop
+  (`0.2.2-rc.3`) runs these seams unchanged.
+- **Unreleased `master` keeps every seam this plugin writes through**, but changes two assumptions
+  behind the client half's read side: Conversation assembly is facet-gated (above), and the
+  Session event window can now be *trimmed* (`bufferOlder`) or *emptied* (`disconnect`) while the
+  Session object survives. Interval derivation re-derives from the whole window on every change, so
+  a shrink drops intervals for the trimmed pages. Today the shrink only follows the release of the
+  last facet-holding view, which is also when the rows unmount, so nothing is visible yet; the
+  "window is the session's loaded history" assumption is now a window that may move backwards.
+- **Delegated subagent tasks are no longer redo-able.** Upstream records a continuable child's
+  initial task as `agent-message` instead of `user`, and `rewind` only accepts `source.kind === 'user'`.
+  That is the intended outcome (the task was not written by a human), it just removes editing it.
+
 ## [0.4.4] - 2026-11-12
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`).

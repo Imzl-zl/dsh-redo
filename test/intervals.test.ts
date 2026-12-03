@@ -23,7 +23,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  covers, deriveIntervals, deriveRetractionTurns, type SurfaceEventLike,
+  covers, deriveIntervals, deriveRetractionTurns, turnChangedFiles, type SurfaceEventLike,
 } from '../src/client/intervals.ts'
 
 /** One event as the client's event window hands it over. */
@@ -195,4 +195,50 @@ test('a reload rebuilds the same intervals from the window alone', () => {
   const second = deriveIntervals(window)
   assert.deepEqual(second, first)
   assert.equal(covers(second, 2), true)
+})
+
+// ---------------------------------------------------------------------------
+// turnChangedFiles: which Turns get the file-restore choice
+// ---------------------------------------------------------------------------
+
+test('a turn that recorded a workspace change is reported as changing files', () => {
+  const window = [
+    at(1, 'turn/start', undefined, { turn: 7 }),
+    at(2, 'user/message', 'append'),
+    at(3, 'workspace/changes', undefined, { turn: 7 }),
+    at(4, 'turn/end', undefined, { turn: 7 }),
+  ]
+  assert.equal(turnChangedFiles(window, 2), true)
+})
+
+test('a turn with no workspace change event is not offered the file choice', () => {
+  const window = [
+    at(1, 'turn/start', undefined, { turn: 7 }),
+    at(2, 'user/message', 'append'),
+    at(3, 'turn/end', undefined, { turn: 7 }),
+  ]
+  assert.equal(turnChangedFiles(window, 2), false)
+})
+
+test('a change recorded for another turn does not count', () => {
+  const window = [
+    at(1, 'turn/start', undefined, { turn: 6 }),
+    at(2, 'user/message', 'append'),
+    at(3, 'workspace/changes', undefined, { turn: 6 }),
+    at(4, 'turn/end', undefined, { turn: 6 }),
+    at(5, 'turn/start', undefined, { turn: 7 }),
+    at(6, 'user/message', 'append'),
+    at(7, 'turn/end', undefined, { turn: 7 }),
+  ]
+  assert.equal(turnChangedFiles(window, 6), false, 'turn 7 changed nothing')
+  assert.equal(turnChangedFiles(window, 2), true, 'turn 6 did change files')
+})
+
+test('an unknown seq is never reported as changing files', () => {
+  const window = [
+    at(1, 'turn/start', undefined, { turn: 1 }),
+    at(2, 'user/message', 'append'),
+    at(3, 'workspace/changes', undefined, { turn: 1 }),
+  ]
+  assert.equal(turnChangedFiles(window, 99), false)
 })

@@ -57,8 +57,9 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { classifyCommandRun, type CommandRun } from './command-run.ts'
+import { hideCommandCard } from './command-cards.ts'
 import {
-  covers, deriveIntervals, deriveRetractionTurns,
+  covers, deriveIntervals, deriveRetractionTurns, turnChangedFiles,
   type SupersededInterval, type SurfaceEventLike,
 } from './intervals.ts'
 import { en, zh, type RedoKey } from './locales.ts'
@@ -119,18 +120,19 @@ export interface RedoInjected {
    * next turn, without touching the composer.
    * @param target - session seq of the message being replaced.
    * @param parts - text and images to send, in display order.
+   * @param restore - also put this Turn's files back before the rewrite lands.
    * @returns acceptance, or the failure the UI should show.
    */
-  resend: (target: number, parts: readonly RedoPart[]) => Promise<RedoResult>
+  resend: (target: number, parts: readonly RedoPart[], restore: boolean) => Promise<RedoResult>
   /**
    * Arm the Host so the next message sent from this Session's composer rewrites
    * `target`, and stage the message's images as composer drafts.
    * @param target - session seq of the message being replaced.
    * @param images - stored images to stage, in display order.
+   * @param restore - also put this Turn's files back when that send lands.
    * @returns the draft ids the caller adds to the composer, or the failure to show.
    */
-  arm: (target: number, images: readonly ImageAttachmentRef[]) => Promise<ArmResult>
-  /**
+  arm: (target: number, images: readonly ImageAttachmentRef[], restore: boolean) => Promise<ArmResult>  /**
    * Count the user Turns a rewind of `target` would remove: every later user
    * message still loaded in the Chat target. `undefined` when the count cannot
    * be read, which the UI treats as unknown rather than as zero.
@@ -170,6 +172,25 @@ export interface RedoInjected {
    *   have to leave the screen along with the replaced message.
    */
   retractionTurns: () => readonly number[]
+  /**
+   * Whether the Turn holding `target` changed files.
+   *
+   * Answered from the Session's own event window (see `turnChangedFiles`): the
+   * shipped `workspace-changes` recorder appends one `workspace/changes` event
+   * for exactly the Turns that changed something. Asking the Host instead would
+   * append a visible command card to the transcript for a question the user
+   * never asked.
+   *
+   * @param target - session seq of the message about to be retracted.
+   * @returns whether that Turn recorded a file change.
+   */
+  changedFiles: (target: number) => boolean
+  /**
+   * Put this message's Turn's files back and leave the conversation alone.
+   * @param target - session seq whose Turn is restored.
+   * @returns success, or why nothing was restored.
+   */
+  restoreFiles: (target: number) => Promise<RedoResult>
 }
 
 /**
@@ -199,6 +220,12 @@ const PENDING = new Map<string, Map<number, number>>()
 
 /** The Host drops an unused arm after five minutes; the local mark matches it. */
 const PENDING_TTL_MS = 5 * 60 * 1000
+
+/**
+ * Sessions that already reported an unassembled Conversation, so one broken
+ * window warns once instead of on every row and every mutation pass.
+ */
+const ASSEMBLY_WARNED = new Set<string>()
 
 /**
  * Whether an armed message is waiting for its send.
@@ -408,7 +435,7 @@ function CheckIcon() {
 function RedoUserMessage({
   node, renderFactorySlot, loadImage, t, resend, arm, laterTurns, subscribeRunning, isRunning,
   sessionId, localeId, inputActions, useInput, subscribeSuperseded, supersededRevision, isHidden,
-  shadowedCommandKeys, retractionTurns,
+  shadowedCommandKeys, retractionTurns, changedFiles, restoreFiles,
 }: RedoUserMessageProps) {
   const data = node.data as UserMessageNode & {
     readonly referenceLabels?: readonly string[]
@@ -457,10 +484,6 @@ function RedoUserMessage({
       for (const carried of retractionTurns()) {
         items.push(...flow.querySelectorAll(`[data-chat-turn="${String(carried)}"]`))
       }
-      // The command card that caused this retraction sits outside every Turn.
-      for (const key of shadowedCommandKeys()) {
-        items.push(...flow.querySelectorAll(`[data-chat-node-key$="${key}"]`))
-      }
       for (const item of items) {
         item.setAttribute('data-dsh-redo-hidden', '')
         marked.add(item)
@@ -476,12 +499,38 @@ function RedoUserMessage({
       observer.disconnect()
       for (const item of marked) item.removeAttribute('data-dsh-redo-hidden')
     }
-  }, [hidden, retractionTurns, shadowedCommandKeys])
+  }, [hidden, retractionTurns])
+
+  // The command card is a separate concern from the row: a file restore writes a
+  // `command/run` card but retracts nothing, so `hidden` stays false and the
+  // effect above never runs. This one keys off the card list instead, and hides
+  // by suffix because the card is not inside the row at all.
+  useLayoutEffect(() => {
+    const flow = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? null
+    if (flow === null) return undefined
+    const marked = new Set<Element>()
+    const apply = () => {
+      for (const key of shadowedCommandKeys()) {
+        for (const item of flow.querySelectorAll(`[data-chat-node-key$="${key}"]`)) {
+          item.setAttribute('data-dsh-redo-hidden', '')
+          marked.add(item)
+        }
+      }
+    }
+    apply()
+    const observer = new MutationObserver(apply)
+    observer.observe(flow, { childList: true, subtree: true })
+    return () => {
+      observer.disconnect()
+      for (const item of marked) item.removeAttribute('data-dsh-redo-hidden')
+    }
+  }, [shadowedCommandKeys])
 
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | undefined>(undefined)
-  const [pending, setPending] = useState<'retry' | 'edit' | undefined>(undefined)
+  const [pending, setPending] = useState<'retry' | 'edit' | 'restore' | undefined>(undefined)
   const [dropCount, setDropCount] = useState<number | undefined>(undefined)
+  const [hasFiles, setHasFiles] = useState(false)
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<number | null>(null)
 
@@ -507,13 +556,14 @@ function RedoUserMessage({
     return result.message === undefined || result.message === '' ? t('error.rejected') : result.message
   }, [t])
 
-  const runRetry = useCallback(async () => {
+  const runRetry = useCallback(async (restore = false) => {
     if (busy) return
     setBusy(true)
     setFailure(undefined)
     setPending(undefined)
+    setHasFiles(false)
     try {
-      const result = await resend(data.seq, partsFor(layout.text, layout.images))
+      const result = await resend(data.seq, partsFor(layout.text, layout.images), restore)
       if (!result.ok) setFailure(fail(result))
     } catch (thrown) {
       setFailure(thrown instanceof Error ? thrown.message : String(thrown))
@@ -522,13 +572,14 @@ function RedoUserMessage({
     }
   }, [busy, data.seq, fail, layout, resend])
 
-  const runEdit = useCallback(async () => {
+  const runEdit = useCallback(async (restore = false) => {
     if (busy) return
     setBusy(true)
     setFailure(undefined)
     setPending(undefined)
+    setHasFiles(false)
     try {
-      const staged = await arm(data.seq, layout.images)
+      const staged = await arm(data.seq, layout.images, restore)
       if (!staged.ok) {
         setFailure(fail(staged))
         return
@@ -547,29 +598,34 @@ function RedoUserMessage({
   const requestRetry = useCallback(() => {
     if (busy || !canRetry) return
     const later = laterTurns(data.seq)
-    // Latest message: regenerating only replaces its own answer, so no
-    // confirmation. Anything later (or an unreadable count) is destructive
-    // enough to ask first.
-    if (later === 0) {
+    // A Turn that changed files asks first even when it is the newest one: "undo
+    // what the agent just did" is exactly a last message, so keying the
+    // confirmation off `later` alone would hide the file choice where it matters
+    // most.
+    const files = changedFiles(data.seq)
+    if (later === 0 && !files) {
       void runRetry()
       return
     }
     setDropCount(later)
+    setHasFiles(files)
     setPending('retry')
-  }, [busy, canRetry, data.seq, laterTurns, runRetry])
+  }, [busy, canRetry, changedFiles, data.seq, laterTurns, runRetry])
 
   const requestEdit = useCallback(() => {
     if (busy || !canEdit) return
     const later = laterTurns(data.seq)
-    // Arming is the destructive step: the next send rewrites this message. Ask
-    // when that send would drop later turns, or would overwrite a live draft.
-    if (later === 0 && !composerOccupied) {
+    // Same reasoning as retry: files force the confirmation, because arming is
+    // the destructive step and the file choice belongs next to it.
+    const files = changedFiles(data.seq)
+    if (later === 0 && !composerOccupied && !files) {
       void runEdit()
       return
     }
     setDropCount(later)
+    setHasFiles(files)
     setPending('edit')
-  }, [busy, canEdit, composerOccupied, data.seq, laterTurns, runEdit])
+  }, [busy, canEdit, changedFiles, composerOccupied, data.seq, laterTurns, runEdit])
 
   const copy = useCallback(async () => {
     if (parts.text === '' || copied) return
@@ -583,7 +639,11 @@ function RedoUserMessage({
   }, [copied, parts.text])
 
   const confirmation = pending === 'retry'
-    ? dropCount === undefined ? t('confirm.unknown') : t('confirm.text', { count: dropCount })
+    ? dropCount === undefined
+      ? t('confirm.unknown')
+      // Nothing after it: the count would read "0 turns", so say what actually
+      // happens instead of naming a number that is not there.
+      : dropCount === 0 ? t('confirm.latest') : t('confirm.text', { count: dropCount })
     : dropCount === undefined
       ? t('confirm.editUnknown')
       : dropCount === 0 ? t('confirm.edit') : t('confirm.editText', { count: dropCount })
@@ -683,6 +743,9 @@ function RedoUserMessage({
           <div className="dsh-redo-confirm" role="group" aria-label={t('confirm.title')}>
             <span className="dsh-redo-confirm-text">
               {confirmation}
+              {hasFiles
+                ? <span className="dsh-redo-confirm-note">{t('restore.files')}</span>
+                : null}
               {pending === 'edit' && composerOccupied
                 ? <span className="dsh-redo-confirm-note">{t('confirm.editReplace')}</span>
                 : null}
@@ -690,17 +753,50 @@ function RedoUserMessage({
             <button
               type="button"
               className="dsh-redo-button dsh-redo-small"
-              onClick={() => { setPending(undefined) }}
+              onClick={() => { setPending(undefined); setHasFiles(false) }}
             >
               {t('confirm.cancel')}
             </button>
             <button
               type="button"
-              className="dsh-redo-button dsh-redo-small dsh-redo-danger"
-              onClick={() => { void (pending === 'retry' ? runRetry() : runEdit()) }}
+              className="dsh-redo-button dsh-redo-small"
+              disabled={busy}
+              onClick={() => { void (pending === 'retry' ? runRetry(false) : runEdit(false)) }}
             >
               {pending === 'retry' ? t('confirm.go') : t('confirm.goEdit')}
             </button>
+            {!hasFiles
+              ? null
+              : (
+                <>
+                  <button
+                    type="button"
+                    className="dsh-redo-button dsh-redo-small"
+                    disabled={busy}
+                    onClick={() => {
+                      void (async () => {
+                        setBusy(true)
+                        setFailure(undefined)
+                        const restored = await restoreFiles(data.seq)
+                        setBusy(false)
+                        setPending(undefined)
+                        setHasFiles(false)
+                        if (!restored.ok) setFailure(fail(restored))
+                      })()
+                    }}
+                  >
+                    {t('restore.onlyFiles')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-redo-button dsh-redo-small dsh-redo-danger"
+                    disabled={busy}
+                    onClick={() => { void (pending === 'retry' ? runRetry(true) : runEdit(true)) }}
+                  >
+                    {t('restore.both')}
+                  </button>
+                </>
+              )}
           </div>
         )}
       {failure === undefined ? null : <div className="dsh-redo-inline-error" role="alert">{failure}</div>}
@@ -969,6 +1065,34 @@ export function apply(ctx: Context): void {
     for (const stop of rangeStops) stop()
   }, 'dsh-redo: interval feeds')
 
+  /**
+   * Report a chat Conversation that carries no nodes while the Session's own
+   * event window does.
+   *
+   * Assembly follows a Session only while some view retains its `conversation`
+   * facet and publishes the empty result otherwise, so this read is not an
+   * error and nothing here can repair it. Left unsaid it is invisible: the
+   * `/redo` card simply stays in the timeline after a reload. Report it once
+   * per Session instead of failing quietly.
+   * @param id - Session whose Conversation snapshot came back empty.
+   */
+  const warnUnassembled = (id: string): void => {
+    if (ASSEMBLY_WARNED.has(id)) return
+    const binding = clientSessions(ctx).binding(id as SessionId)
+    if (binding === undefined) return
+    let events = 0
+    for (const entry of binding.eventSource.getSnapshot().entries) if (entry.type === 'event') events += 1
+    // A Session with no loaded events has nothing to assemble yet; only a
+    // window that holds events while the view holds none is a broken read.
+    if (events === 0) return
+    ASSEMBLY_WARNED.add(id)
+    console.warn(
+      `[dsh-redo] session ${id}: the chat Conversation is not assembled (${events} loaded events, no nodes),`
+      + ' so a retracted command card cannot be hidden. A view must retain the Session with'
+      + ' `{ facets: { conversation: true } }`.',
+    )
+  }
+
   // Identity-stable per Session: the row effect depends on this reader, and a
   // fresh closure each render would re-hide the same rows on every refresh.
   const commandKeyReaders = new Map<string, () => readonly string[]>()
@@ -977,21 +1101,17 @@ export function apply(ctx: Context): void {
     if (existing !== undefined) return existing
     const read = (): readonly string[] => {
       const snapshot = ctx.uiConversation.binding(id as SessionId).target('chat').getSnapshot()
-      if (snapshot === undefined) return []
+      if (snapshot === undefined || snapshot.nodes.size === 0) {
+        warnUnassembled(id)
+        return []
+      }
       const keys: string[] = []
       for (const value of snapshot.nodes.values()) {
-        if (value.kind !== 'command') continue
-        // Chat nodes carry their facts under `data`, one level below the union
-        // discriminant the row key is built from.
-        const data = value.data as { name?: unknown; args?: unknown; commandId?: unknown } | null
-        if (typeof data?.commandId !== 'string' || data.name !== 'redo') continue
-        // A command is a log-only event, so it sits outside the replaced surface
-        // interval — its own seq proves nothing. What ties the card to a rewind
-        // is the target it retracted, and that target is shadowed by the replace it wrote.
-        // consumed it was rewritten.
-        const target = Number(String(data.args ?? '').trim())
-        if (!Number.isSafeInteger(target) || !isSupersededSeq(id, target)) continue
-        keys.push(`command${data.commandId}`)
+        const key = hideCommandCard(
+          { kind: value.kind, data: value.data },
+          (seq) => isSupersededSeq(id, seq),
+        )
+        if (key !== undefined) keys.push(key)
       }
       return keys
     }
@@ -1046,7 +1166,7 @@ export function apply(ctx: Context): void {
         }
         return later
       },
-      arm: async (target, images) => {
+      arm: async (target, images, restore) => {
         if (isSupersededSeq(sessionId, target)) return { ok: false, code: 'superseded' }
         const binding = clientSessions(ctx).binding(sessionId as SessionId)
         if (binding === undefined) return { ok: false, code: 'not-open' }
@@ -1078,7 +1198,7 @@ export function apply(ctx: Context): void {
         // "the command matched" — a refused arm must not refill the composer.
         const verdict = classifyCommandRun(await remoteCommands(ctx).commands.execute(
           sessionId as SessionId,
-          `/redo ${String(target)}`,
+          restore ? `/redo ${String(target)} files` : `/redo ${String(target)}`,
           [],
         ))
         if (!verdict.ok) return verdict
@@ -1088,7 +1208,7 @@ export function apply(ctx: Context): void {
         rangeFeed(sessionId).markPending(target)
         return { ok: true, draftIds: drafts.map(draft => draft.id) }
       },
-      resend: async (target, parts) => {
+      resend: async (target, parts, restore) => {
         if (isSupersededSeq(sessionId, target)) return { ok: false, code: 'superseded' }
         const binding = clientSessions(ctx).binding(sessionId as SessionId)
         if (binding === undefined) return { ok: false, code: 'not-open' }
@@ -1114,9 +1234,29 @@ export function apply(ctx: Context): void {
         if (wire.some(part => part === undefined)) return { ok: false, code: 'attachment' }
         // A fresh id per attempt: the Host de-duplicates a repeated rpcId, so a
         // second redo of the same message must not reuse the first one's.
-        const requestId = `redo:${String(target)}:${uuid()}` as unknown as PromptRequestId
+        const requestId = `redo:${String(target)}:${restore ? 'files:' : ''}${uuid()}` as unknown as PromptRequestId
         const result = await session.prompt(wire as unknown as PromptParts, 'queue', undefined, requestId)
         return result.ok ? { ok: true } : { ok: false, code: 'rejected', message: result.error.message }
+      },
+
+      changedFiles: (target) => {
+        const binding = clientSessions(ctx).binding(sessionId as SessionId)
+        if (binding === undefined) return false
+        // The window hands over transport envelopes; the derivation reads events.
+        const events: SurfaceEventLike[] = []
+        for (const entry of binding.eventSource.getSnapshot().entries) {
+          if (entry.type === 'event') events.push(entry.event)
+        }
+        return turnChangedFiles(events, target)
+      },
+      restoreFiles: async (target) => {
+        const verdict = classifyCommandRun(await remoteCommands(ctx).commands.execute(
+          sessionId as SessionId,
+          `/redo ${String(target)} restore`,
+          [],
+        ))
+        if (!verdict.ok) return { ok: false, code: 'command', message: verdict.message }
+        return { ok: true }
       },
     }),
   }, RedoUserMessage))

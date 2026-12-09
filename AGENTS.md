@@ -209,6 +209,10 @@ node scripts/trim-fixture.mjs <session|fixture.json> <fromSeq> <toSeq> <out>  # 
    它先核对 tag 与 `package.json` 一致、`npm pack --dry-run` 看产物，再 `npm publish --provenance`。
    仓库里**不存任何 token**。
 
+**发布成功 ≠ registry 立即可见**：带 provenance 的发布会停在 npm 的 `Your package is being processed`
+队列里（0.6.0 实测约 4 分钟），这期间 `npm view` / `registry.npmjs.org/<pkg>/<version>` 仍然是 404，
+`dist-tags.latest` 也还是旧版本。别把它当失败去重发；按 registry 的 `/dsh-redo/<version>` 直接轮询即可。
+
 **这个工作流文件被 npm 侧的 trusted publisher 按路径绑定**（org `Imzl-zl`、repo `dsh-redo`、
 workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置里同步改，否则发布 403。
 首次配置那一次需要网页端 2FA，属于一次性的。

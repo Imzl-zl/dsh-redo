@@ -1,16 +1,18 @@
 /**
- * Net for "which command cards a rewind takes off the screen".
+ * Net for "which command cards a retraction takes off the screen".
  *
  * Two failures matter here, and they pull in opposite directions:
  *
  * - **Leaving a card behind.** A successful retraction still shows its `/redo`
  *   card if the rule misses it, which reads as "the command did nothing".
- * - **Hiding a card that reported something.** A cancelled arm writes a card and
- *   rewrites nothing; hiding it would erase the only trace that the click landed.
+ * - **Hiding a card that reported something.** A refused `/redo` writes a card
+ *   and rewrites nothing; hiding it would erase the only trace that the click
+ *   landed, and the refusal text is the only explanation the user gets.
  *
  * The file restore is the tricky case: it never writes to the log, so nothing
  * shadows its target, and a rule keyed only on "was the target retracted" leaves
- * the card up forever — with the handler's raw text as the visible message.
+ * the card up forever — with the handler's raw text as the visible message. The
+ * row reports that outcome inline, so the card is noise.
  */
 
 import assert from 'node:assert/strict'
@@ -42,9 +44,11 @@ test('the file restore hides its card even though nothing was retracted', () => 
   assert.equal(hideCommandCard(card('42 restore'), shadowed()), commandCardKey('abc'))
 })
 
-test('the combined choice hides its card once the rewind landed', () => {
+test('the combined retraction-and-restore hides its card once the retraction landed', () => {
+  // `42 files` retracts the conversation and restores the files in one command,
+  // so its card is meaningful only when the target really left the context.
   assert.equal(hideCommandCard(card('42 files'), shadowed(42)), commandCardKey('abc'))
-  assert.equal(hideCommandCard(card('42 files'), shadowed()), undefined, 'arming alone hides nothing yet')
+  assert.equal(hideCommandCard(card('42 files'), shadowed()), undefined, 'a refused retraction leaves its card')
 })
 
 test('cards from other commands and other node kinds are never touched', () => {
@@ -53,7 +57,9 @@ test('cards from other commands and other node kinds are never touched', () => {
 })
 
 test('a malformed or missing target is left alone rather than guessed', () => {
-  for (const args of ['', '   ', 'abc', '0x10', '1e3', 'off']) {
+  // `/redo off` no longer exists, but a card from an older session can still be
+  // in the log, and it must not be read as a target either.
+  for (const args of ['', '   ', 'abc', '0x10', '1e3', 'restore']) {
     assert.equal(hideCommandCard(card(args), shadowed(0, 16, 1000)), undefined, `args ${JSON.stringify(args)}`)
   }
 })

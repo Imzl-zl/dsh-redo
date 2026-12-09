@@ -14,6 +14,11 @@
  * `client/sessions/session.ts`), which is why the caller asks
  * `commands.execute` for the full acknowledgment and classifies it here.
  *
+ * The success text matters for one caller: a file restore reports its counts
+ * only through that text (see `parseRestoreSummary` in `../protocol.ts`), so
+ * {@link commandRunText} hands it back without the caller reaching into the
+ * acknowledgment shape.
+ *
  * Kept free of React and of the client Context so the mapping is unit-testable
  * on its own, and so the bridge test can feed it a real Host refusal.
  *
@@ -24,7 +29,7 @@
 export interface CommandResultLike {
   /** `'error'` means the handler refused or threw; nothing was rewritten. */
   readonly kind: 'success' | 'error'
-  /** The handler's own text for a refusal. */
+  /** The handler's own text: the refusal reason, or a success summary. */
   readonly text?: string
 }
 
@@ -62,4 +67,18 @@ export function classifyCommandRun(run: CommandRun): CommandVerdict {
   // replacement was never written, so the composer must not be refilled.
   if (run.value.result.kind === 'error') return { ok: false, code: 'rejected', message: run.value.result.text }
   return { ok: true }
+}
+
+/**
+ * Read the handler's own text off one run, whatever the outcome.
+ *
+ * The counts a restore writes are only ever in this text, so the success branch
+ * needs it too — `classifyCommandRun` answers *whether* the handler agreed, not
+ * what it said.
+ *
+ * @param run - the acknowledgment `commands.execute` returned.
+ * @returns the handler text, or undefined when the call never reached a handler.
+ */
+export function commandRunText(run: CommandRun): string | undefined {
+  return run.ok ? run.value?.result.text : undefined
 }

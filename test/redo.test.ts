@@ -1,18 +1,25 @@
 /**
  * Regression net for the host half.
  *
- * Two entry points, one append each, and **no turn written by this plugin**:
+ * A retraction is **immediate and permanent**: clicking it writes the surface
+ * replacement right away, so a reload cannot bring the retracted conversation
+ * back. The host half gets there without writing a turn of its own, which is the
+ * constraint everything here is shaped by:
  *
- * - `/redo <seq>` only arms the next human prompt. It writes nothing, because a
- *   Turn opened from the command would carry a number the loop's own counter
- *   never sees; the loop's next turn then reused it and the next history load
- *   refused the whole session (`turn/start does not open the expected turn`).
- * - `agent/pre-step` records the armed target (or the `redo:<seq>:<uuid>` request
- *   id a retry carries), and `agent/request` writes the replacement inside the
- *   turn+step **the loop opened** — the only public, legal moment.
+ * - the plugin may not append `turn/start` (its number would not advance the
+ *   loop's private counter, and the next history load would refuse the whole
+ *   session);
+ * - so `/redo <seq>` queues one sentinel through `agent.followup` and waits for
+ *   the loop's own turn;
+ * - `agent/pre-step` enters that turn with the sentinel alone;
+ * - `agent/request` runs with the step open, the sentinel not yet appended and
+ *   no request header written — it appends the replacement and cancels the turn
+ *   with `dsh-redo/retract`, which makes `prepareRequest` throw one line later.
  *
- * The last test reads what both halves wrote back with the release V4 validator,
- * which is the code that answers a GUI history load.
+ * The resulting log is: `turn/start`, `step/start`, one empty `system/message`
+ * that replaces the tail, `step/end`, `turn/end(aborted)`. The last tests hand
+ * exactly that to the release V4 validator, which is the code a GUI history load
+ * runs.
  */
 
 import assert from 'node:assert/strict'
@@ -20,399 +27,34 @@ import test from 'node:test'
 
 import type { Context } from '@deepseek-ai/cordis'
 import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 
 import { apply } from '../src/index.ts'
-
-/** A message source as the loop hands it to `agent/pre-step`. */
-interface FakeSource {
-  readonly kind: string
-  readonly rpcId?: string
-}
-
-interface FakeMessage {
-  readonly source: FakeSource
-}
-
-/** One recorded append, whatever the event type. */
-interface RecordedAppend {
-  readonly type: string
-  readonly data: {
-    readonly turn?: number
-    readonly step?: number
-    readonly message?: {
-      readonly id: string
-      readonly role: string
-      readonly content: readonly unknown[]
-      readonly source: { readonly kind: string }
-    }
-  }
-  readonly options?: {
-    readonly surfaceOp: {
-      readonly op: string
-      readonly startSeq: number
-      readonly endSeq: number
-    }
-    readonly sourceEventSeqs: readonly number[]
-  }
-}
-
-/** One already-committed event the log holds before the plugin runs. */
-interface LoggedEvent {
-  readonly type: string
-  readonly data: unknown
-}
-
-type Handler = (payload: unknown, next: () => Promise<void>) => unknown
-
-/** One registered command, as the fake registry keeps it. */
-interface FakeCommand {
-  readonly name: string
-  readonly handler: (invocation: unknown) => unknown
-}
-
-/** Minimal stand-in for the agent's session surface and log. */
-interface FakeSession {
-  readonly surface: { readonly nodes: readonly number[] }
-  readonly appends: RecordedAppend[]
-  readonly log: readonly LoggedEvent[]
-  eventAt(seq: number): unknown
-  snapshotEvents(): readonly LoggedEvent[]
-  append(type: string, data: unknown, options?: unknown): void
-}
-
-interface FakeAgent {
-  readonly session: FakeSession
-}
-
-/** Minimal stand-in for the command registry `ctx.commands`. */
-interface FakeCommands {
-  readonly registered: Map<string, FakeCommand>
-  register(command: FakeCommand): () => void
-}
-
-/** Minimal stand-in for the cordis context. */
-interface FakeCtx {
-  readonly handlers: Map<string, Handler[]>
-  readonly commands: FakeCommands
-  on(event: string, handler: Handler): () => void
-  effect(factory: () => (() => void) | void, label?: string): void
-}
-
-/** Build a session whose surface is `nodes`, appends recorded in order. */
-function fakeSession(
-  nodes: readonly number[],
-  events: ReadonlyMap<number, unknown>,
-  log: readonly LoggedEvent[] = [],
-): FakeSession {
-  const appends: RecordedAppend[] = []
-  return {
-    surface: { nodes },
-    appends,
-    log,
-    eventAt(seq) { return events.get(seq) },
-    snapshotEvents() { return log },
-    append(type, data, options) {
-      appends.push({ type, data, options } as RecordedAppend)
-    },
-  }
-}
-
-function fakeCtx(): FakeCtx {
-  const handlers = new Map<string, Handler[]>()
-  const registered = new Map<string, FakeCommand>()
-  return {
-    handlers,
-    commands: {
-      registered,
-      register(command) {
-        registered.set(command.name, command)
-        return () => { registered.delete(command.name) }
-      },
-    },
-    on(event, handler) {
-      const list = handlers.get(event) ?? []
-      list.push(handler)
-      handlers.set(event, list)
-      return () => { handlers.delete(event) }
-    },
-    effect(factory) { factory() },
-  }
-}
-
-/** Install the plugin on a fresh context and agent. */
-function harness(
-  nodes: readonly number[],
-  events: ReadonlyMap<number, unknown>,
-  log: readonly LoggedEvent[] = [],
-) {
-  const ctx = fakeCtx()
-  const session = fakeSession(nodes, events, log)
-  const agent: FakeAgent = { session }
-  // The plugin registers hooks, effects, and one command, and only reads
-  // `session` off the agent, so this cast is the whole test seam.
-  apply(ctx as unknown as Context)
-  return { ctx, session, agent }
-}
-
-/** Fire one hook, waiting for its `next()` continuation like the host does. */
-async function emit(ctx: FakeCtx, event: string, payload: unknown): Promise<void> {
-  const list = ctx.handlers.get(event)
-  assert.ok(list !== undefined && list.length > 0, `no handler registered for ${event}`)
-  for (const handler of list) {
-    await handler(payload, async () => {})
-  }
-}
-
-/** Run one registered command the way the dispatcher does. */
-async function runCommand(ctx: FakeCtx, agent: FakeAgent, rawInput: string): Promise<unknown> {
-  const command = ctx.commands.registered.get('redo')
-  assert.ok(command !== undefined, 'the /redo command was not registered')
-  // The handler awaits the snapshot probe, so the dispatcher always awaits it.
-  return await command.handler({ agent, rawInput, commandId: 'test', attachments: [], signal: new AbortController().signal })
-}
-
-/** A retry prompt as the client mints it: `redo:<targetSeq>:<uuid>`. */
-function redoMessage(target: number): FakeMessage {
-  return { source: { kind: 'user', rpcId: `redo:${String(target)}:5f2b1c0e-8a44-4d7f-9c1e-2b6a3d5e7f90` } }
-}
-
-/** An ordinary composer prompt: the composer mints its own request id. */
-const HUMAN_PROMPT: FakeMessage = {
-  source: { kind: 'user', rpcId: 'b0b0b0b0-1111-4222-8333-444455556666' },
-}
-
-/** Injected context the loop also claims; it is not a human prompt. */
-const CONTEXT_MESSAGE: FakeMessage = { source: { kind: 'runtime-context', rpcId: '' } }
-
-/** The event a real committed user message carries. */
-const USER_EVENT = { type: 'user/message', data: { source: { kind: 'user' } } }
-
-/** One full step of a claimed prompt, as the loop drives it. */
-async function claimedStep(
-  ctx: FakeCtx,
-  agent: FakeAgent,
-  messages: readonly FakeMessage[],
-  turn: number,
-  step = 1,
-): Promise<void> {
-  await emit(ctx, 'agent/pre-step', { agent, messages, turn, step })
-  await emit(ctx, 'agent/request', { agent, turn, step })
-}
-
-/** Narrow the single replacement append, failing loudly on zero or many. */
-function onlyMessageAppend(session: FakeSession): RecordedAppend {
-  const messages = session.appends.filter(append => append.type === 'system/message')
-  assert.equal(messages.length, 1, 'expected exactly one message append')
-  const append = messages[0]
-  assert.ok(append !== undefined)
-  return append
-}
-
-// ---------------------------------------------------------------------------
-// arming writes nothing
-// ---------------------------------------------------------------------------
-
-test('the command only arms: the click writes nothing to the log', async () => {
-  const { ctx, agent, session } = harness([1, 4, 12, 20, 33], new Map([[12, USER_EVENT]]))
-
-  assert.deepEqual(await runCommand(ctx, agent, ' 12'), { kind: 'success' })
-  assert.deepEqual(session.appends, [], 'arming must not open a Turn or write a replacement')
-})
-
-test('the replacement lands inside the step the loop claimed, not in a Turn of ours', async () => {
-  const nodes = [1, 4, 12, 20, 33]
-  const target = 12
-  const { ctx, agent, session } = harness(nodes, new Map([[target, USER_EVENT]]))
-
-  await runCommand(ctx, agent, String(target))
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 7)
-
-  assert.deepEqual(session.appends.map(append => append.type), ['system/message'])
-  const message = onlyMessageAppend(session)
-  assert.deepEqual(message.data.turn, 7)
-  assert.deepEqual(message.data.step, 1)
-
-  const shadowed = nodes.slice(nodes.indexOf(target))
-  assert.deepEqual(message.options?.surfaceOp, {
-    op: 'replace',
-    startSeq: shadowed[0],
-    endSeq: shadowed.at(-1),
-  })
-  assert.deepEqual([...(message.options?.sourceEventSeqs ?? [])], shadowed)
-})
-
-test('the replacement is an empty system node and never a user message', async () => {
-  const { ctx, agent, session } = harness([1, 9, 17], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
-
-  const message = onlyMessageAppend(session)
-  assert.equal(message.data.message?.role, 'system')
-  assert.deepEqual([...(message.data.message?.content ?? [])], [])
-  assert.notEqual(message.data.message?.source.kind, 'user')
-})
-
-test('one arm drives exactly one send', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
-
-  assert.equal(session.appends.length, 1, 'the second send must be an ordinary one')
-})
-
-test('an expired arm is consumed without rewriting anything', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'] })
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  t.mock.timers.tick(6 * 60 * 1000)
-
-  return claimedStep(ctx, agent, [HUMAN_PROMPT], 2).then(() => {
-    assert.equal(session.appends.length, 0)
-    return claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
-  }).then(() => {
-    assert.equal(session.appends.length, 0, 'a stale arm cannot rewrite a later message')
-  })
-})
-
-test('injected context never consumes the arm', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  await claimedStep(ctx, agent, [CONTEXT_MESSAGE], 2)
-  assert.equal(session.appends.length, 0)
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 3)
-  assert.equal(session.appends.length, 1)
-})
-
-test('`off` disarms without writing anything', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  assert.deepEqual(await runCommand(ctx, agent, 'off'), { kind: 'success' })
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
-
-  assert.equal(session.appends.length, 0)
-})
-
-test('a disposed agent drops its arm', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  await emit(ctx, 'agent/disposed', { agent })
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
-
-  assert.equal(session.appends.length, 0)
-})
-
-// ---------------------------------------------------------------------------
-// the retry path keeps its own target
-// ---------------------------------------------------------------------------
-
-test('a retry request id names its own target and outranks the arm', async () => {
-  const { ctx, agent, session } = harness([1, 9, 17], new Map([[9, USER_EVENT], [17, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  await claimedStep(ctx, agent, [redoMessage(17)], 4)
-
-  const message = onlyMessageAppend(session)
-  assert.deepEqual(message.options?.surfaceOp, { op: 'replace', startSeq: 17, endSeq: 17 })
-})
-
-test('a malformed redo request id is ignored instead of rewinding', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  // `redo::uuid` has no target; `Number()` would read it as 0, the protected head.
-  await claimedStep(ctx, agent, [{ source: { kind: 'user', rpcId: 'redo::5f2b1c0e' } }], 2)
-
-  assert.equal(session.appends.length, 0)
-})
-
-test('a redo prompt is scoped to the step that claimed it', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await emit(ctx, 'agent/pre-step', { agent, messages: [redoMessage(9)], turn: 2, step: 1 })
-  await emit(ctx, 'agent/request', { agent, turn: 2, step: 2 })
-
-  assert.equal(session.appends.length, 0)
-})
-
-test('the plan is consumed once, so a repeated request does not rewind again', async () => {
-  const { ctx, agent, session } = harness([1, 9], new Map([[9, USER_EVENT]]))
-
-  await claimedStep(ctx, agent, [redoMessage(9)], 2)
-  await emit(ctx, 'agent/request', { agent, turn: 2, step: 1 })
-
-  assert.equal(session.appends.length, 1)
-})
-
-// ---------------------------------------------------------------------------
-// refusals
-// ---------------------------------------------------------------------------
-
-test('the command refuses a target that left the context, the head, and non-user nodes', async () => {
-  const { ctx, agent, session } = harness(
-    [0, 9, 12],
-    new Map<number, unknown>([[9, { type: 'system/message', data: {} }], [12, USER_EVENT]]),
-  )
-
-  assert.equal((await runCommand(ctx, agent, '99') as { kind: string }).kind, 'error')
-  assert.match((await runCommand(ctx, agent, '99') as { text: string }).text, /no longer part/)
-  assert.match((await runCommand(ctx, agent, '0') as { text: string }).text, /first message/)
-  assert.match((await runCommand(ctx, agent, '9') as { text: string }).text, /only a message you sent/)
-  assert.equal((await runCommand(ctx, agent, 'abc') as { kind: string }).kind, 'error')
-  assert.equal((await runCommand(ctx, agent, '1e3') as { kind: string }).kind, 'error')
-  assert.deepEqual(session.appends, [])
-})
-
-test('a target that left the context before the send fails the turn instead of writing', async () => {
-  const nodes = [1, 9]
-  const { ctx, agent, session } = harness(nodes, new Map([[9, USER_EVENT]]))
-
-  await runCommand(ctx, agent, '9')
-  // Another window rewrote the session meanwhile: the surface no longer holds 9.
-  ;(nodes as number[]).splice(1, 1)
-
-  await assert.rejects(
-    () => claimedStep(ctx, agent, [HUMAN_PROMPT], 2),
-    /no longer part of the active context/,
-  )
-  assert.equal(session.appends.length, 0)
-})
-
-// ---------------------------------------------------------------------------
-// The host's own reader over what the plugin wrote
-// ---------------------------------------------------------------------------
-
-/** One surface event of the synthetic stored log. */
-interface StoredEvent {
-  readonly seq: number
-  readonly time: number
-  readonly type: string
-  readonly data: unknown
-  readonly surfaceOp?: string | { readonly op: string, readonly startSeq: number, readonly endSeq: number }
-  readonly sourceEventSeqs?: readonly number[]
-}
-
-/** The event types this fixture uses; the reader interprets every one of them. */
+import { RETRACT_HOOK } from '../src/protocol.ts'
+import {
+  createFakeContext, createLoop, runRedo, StubSession,
+  type LoopOptions, type StubEvent,
+} from './support/fake-loop.ts'
+
+const HEADER = { id: 'session-redo-test', version: 4, createdAt: 1, cwd: 'D:\\test' }
+
+/** What the release reader interprets; a type it does not know is ignored. */
 const KNOWN_TYPES = new Set([
   'turn/start', 'turn/end', 'step/start', 'step/end',
   'system/message', 'user/message', 'assistant/message',
+  'agent/inbox/spliced',
 ])
 
-/** The stored header the reader needs; identity matters only for delivery events. */
-const HEADER = { id: 'session-redo-test', version: 4, createdAt: 1, cwd: 'D:\\test' }
+/** Seq of the human message a retraction starts from. */
+const FIRST_USER = 3
 
 /**
- * A synthetic stored V4 log the release reader accepts, plus the surface the
- * plugin reads off it.
+ * A stored V4 log the release reader accepts: one answered turn.
+ * @returns the events, rebuilt into a surface by {@link StubSession}.
  */
-function storedLog(): { events: StoredEvent[], surface: readonly number[] } {
-  const events: StoredEvent[] = []
-  const push = (type: string, data: unknown, extra: Omit<Partial<StoredEvent>, 'seq'> = {}): void => {
+function storedLog(): StubEvent[] {
+  const events: StubEvent[] = []
+  const push = (type: string, data: unknown, extra: Omit<Partial<StubEvent>, 'seq'> = {}): void => {
     events.push({ seq: events.length, time: 1, type, data, ...extra })
   }
   push('turn/start', { turn: 1 })
@@ -436,56 +78,282 @@ function storedLog(): { events: StoredEvent[], surface: readonly number[] } {
   }, { surfaceOp: 'append' })
   push('step/end', { turn: 1, step: 1 })
   push('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-  return { events, surface: [2, 3, 4] }
-}
-
-/**
- * Build the log a real send would leave: the loop opens turn 2 and claims the
- * new prompt, the plugin's replacement lands at `agent/request`, and the new
- * message is appended after it.
- * @param stored - events the log already held.
- * @param replacement - the single append the plugin made.
- * @returns the log a cold read would see.
- */
-function materializeSend(stored: readonly StoredEvent[], replacement: RecordedAppend): StoredEvent[] {
-  const events = [...stored]
-  const push = (type: string, data: unknown, extra: Omit<Partial<StoredEvent>, 'seq'> = {}): void => {
-    events.push({ seq: events.length, time: 1, type, data, ...extra })
-  }
-  push('turn/start', { turn: 2 })
-  push('step/start', { turn: 2, step: 1 })
-  push('system/message', replacement.data, {
-    surfaceOp: replacement.options?.surfaceOp,
-    sourceEventSeqs: replacement.options?.sourceEventSeqs,
-  })
-  push('user/message', {
-    turn: 2,
-    step: 1,
-    role: 'user',
-    content: [{ type: 'text', text: 'edited' }],
-    source: { kind: 'user', rpcId: '22222222-2222-4222-8222-222222222222' },
-  }, { surfaceOp: 'append' })
-  push('assistant/message', {
-    turn: 2,
-    step: 1,
-    message: { role: 'assistant', source: { kind: 'assistant' }, content: [{ type: 'text', text: 'again' }] },
-  }, { surfaceOp: 'append' })
-  push('step/end', { turn: 2, step: 1 })
-  push('turn/end', { turn: 2, reason: { kind: 'completed' } })
   return events
 }
 
-test('a send-time retraction leaves a log the release validator accepts', async () => {
+/** Install the plugin on a fake context and one loop over a fresh session. */
+function harness(stored: readonly StubEvent[] = storedLog(), options: LoopOptions = {}) {
+  const { context, dispatch, commands } = createFakeContext()
+  // The plugin registers hooks, effects, and one command; the absent services
+  // (`fs`, `dshHomePath`) are exactly the composition a plain retraction needs.
+  apply(context as unknown as Context)
+  const session = new StubSession('session-redo-test', stored)
+  const loop = createLoop(session, dispatch, { lastTurn: 1, ...options })
+  return { context, dispatch, commands, session, loop }
+}
+
+/** What one action appended, without the durable inbox bookkeeping. */
+function newEvents(session: StubSession, from: number): StubEvent[] {
+  return session.events.slice(from).filter(event => event.type !== 'agent/inbox/spliced')
+}
+
+/** A composer message, as the Host hands it to the loop. */
+function humanPrompt(id: string): UserMessage {
+  return {
+    id,
+    role: 'user',
+    content: [{ type: 'text', text: 'hello again' }],
+    source: { kind: 'user', rpcId: `${id}-rpc` },
+  } as unknown as UserMessage
+}
+
+// ---------------------------------------------------------------------------
+// The retraction itself
+// ---------------------------------------------------------------------------
+
+test('the command retracts immediately, inside a turn the loop opened', async () => {
+  const { commands, session, loop } = harness()
+  const from = session.events.length
+
+  const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(result.kind, 'success')
+  const events = newEvents(session, from)
+  assert.deepEqual(events.map(event => event.type), [
+    'turn/start', 'step/start', 'system/message', 'step/end', 'turn/end',
+  ])
+  const replacement = events[2] as StubEvent
+  // The loop's own counter advanced, so this turn number is the one a cold read
+  // expects next.
+  assert.deepEqual((events[0] as StubEvent).data, { turn: 2 })
+  const data = replacement.data as { turn: number, step: number, message: Record<string, unknown> }
+  assert.equal(data.turn, 2)
+  assert.equal(data.step, 1)
+  assert.equal(data.message.role, 'system')
+  assert.deepEqual(data.message.content, [])
+  assert.deepEqual(data.message.source, { kind: 'system-prompt' })
+  assert.deepEqual(replacement.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 4 })
+  assert.deepEqual([...(replacement.sourceEventSeqs ?? [])], [3, 4])
+  // The command reports the replacement's own seq, so a caller can point at the
+  // authoritative event instead of the command record.
+  assert.equal(result.sourceEventSeq, replacement.seq)
+  assert.deepEqual([...session.surface.nodes], [2, replacement.seq])
+  // And the caller only sees the success once the turn is closed.
+  assert.equal(loop.agent.status, 'idle')
+})
+
+test('the retraction closes as an aborted turn with the retraction cause', async () => {
+  const { commands, session, loop } = harness()
+  const from = session.events.length
+
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  const closing = newEvents(session, from).at(-1) as StubEvent
+  assert.deepEqual(closing.data, {
+    turn: 2,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: RETRACT_HOOK } },
+  })
+})
+
+test('no model request is made and no sentinel reaches the log', async () => {
+  const { commands, session, loop } = harness()
+  const from = session.events.length
+
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  const types = session.events.slice(from).map(event => event.type)
+  assert.equal(types.includes('request/header'), false, 'a cancelled turn writes no request header')
+  assert.equal(types.includes('user/message'), false, 'the sentinel must never be appended')
+  assert.equal(types.includes('assistant/message'), false)
+  for (const event of session.events) {
+    assert.notEqual(
+      (event.data as { source?: { kind?: string } }).source?.kind,
+      'redo-retract',
+      'the sentinel source kind must not survive into the log',
+    )
+  }
+})
+
+test('the inbox is drained of the sentinel and nothing else', async () => {
+  const { commands, loop } = harness()
+
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.deepEqual(loop.agent.inbox.nextTurn, [])
+  assert.deepEqual(loop.agent.inbox.nextStep, [])
+})
+
+test('a failed turn reports back instead of hanging the command', async () => {
+  // No model route: `preStep` throws between `turn/start` and the listener, so
+  // the hook that would have settled the retraction never runs.
+  const { commands, session, loop } = harness(storedLog(), { noModel: true })
+  const from = session.events.length
+
+  const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /nothing was retracted/)
+  const events = newEvents(session, from)
+  assert.equal(events.some(event => event.type === 'step/start'), false)
+  assert.equal(events.some(event => event.type === 'system/message'), false)
+  const closing = events.at(-1) as StubEvent
+  assert.equal((closing.data as { reason: { kind: string } }).reason.kind, 'error')
+})
+
+test('a prompt-assembly failure also reports back instead of hanging', async () => {
+  const { commands, session, loop } = harness(storedLog(), { failBeforePreStep: true })
+  const from = session.events.length
+
+  const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(result.kind, 'error')
+  assert.equal(newEvents(session, from).some(event => event.type === 'system/message'), false)
+})
+
+// ---------------------------------------------------------------------------
+// Refusals write nothing at all
+// ---------------------------------------------------------------------------
+
+test('a target that is not rewritable is refused before any turn starts', async () => {
   const stored = storedLog()
-  const { ctx, agent, session } = harness(stored.surface, new Map(stored.events.map(event => [event.seq, event])))
+  // Turn the human message into a system node so `not-user` is reachable.
+  ;(stored[FIRST_USER] as StubEvent).type = 'system/message'
+  const { commands, session, loop } = harness(stored)
+  const from = session.events.length
 
-  await runCommand(ctx, agent, '3')
-  await claimedStep(ctx, agent, [HUMAN_PROMPT], 2)
+  for (const raw of ['99', '0x10', '1e3', 'abc', '']) {
+    const result = await runRedo(commands, loop.agent, raw)
+    assert.equal(result.kind, 'error', `${raw} must be refused`)
+  }
+  assert.equal((await runRedo(commands, loop.agent, '0')).kind, 'error')
+  const notUser = await runRedo(commands, loop.agent, String(FIRST_USER))
+  assert.match(notUser.text ?? '', /only a message you sent/)
+  assert.deepEqual(session.events.slice(from), [], 'a refusal must not open a turn')
+  assert.equal(loop.agent.status, 'idle')
+})
 
-  const readBack = materializeSend(stored.events, onlyMessageAppend(session))
+test('a target that already left the context is refused', async () => {
+  const { commands, session, loop } = harness()
+
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+  const from = session.events.length
+  const again = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(again.kind, 'error')
+  assert.match(again.text ?? '', /no longer part of the conversation/)
+  assert.deepEqual(session.events.slice(from), [])
+})
+
+test('a queued prompt blocks the retraction', async () => {
+  // The loop claims one `next-turn` message per turn: retracting in front of a
+  // queued prompt would either swallow that prompt or retract a later turn.
+  const { commands, session, loop } = harness()
+  loop.agent.inbox.nextTurn.push(humanPrompt('queued'))
+  const from = session.events.length
+
+  const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /already queued/)
+  assert.deepEqual(session.events.slice(from), [])
+})
+
+test('a session that is still answering blocks the retraction', async () => {
+  const { commands, session, loop } = harness()
+  loop.agent.status = 'running'
+  const from = session.events.length
+
+  const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /still answering/)
+  assert.deepEqual(session.events.slice(from), [])
+})
+
+// ---------------------------------------------------------------------------
+// Races with the user's own messages
+// ---------------------------------------------------------------------------
+
+test('a message that races the sentinel into the same batch is never swallowed', async () => {
+  // Manual mode: the command enqueues the sentinel but the driver has not run,
+  // so a second wake can land in the same claimed batch.
+  const { commands, session, loop } = harness(storedLog(), { manual: true })
+  const from = session.events.length
+  const settled = runRedo(commands, loop.agent, String(FIRST_USER))
+  // `next-step` is claimed before the queued turn's message, so this message
+  // sits in front of the sentinel in exactly one batch.
+  loop.agent.inbox.nextStep.push(humanPrompt('rival'))
+
+  await loop.runTurn()
+  const result = await settled
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /nothing was retracted/)
+  const types = newEvents(session, from).map(event => event.type)
+  assert.equal(types.includes('system/message'), false, 'no replacement may be written')
+  assert.equal(types.includes('user/message'), true, "the user's own message must still be sent")
+  assert.equal(types.includes('assistant/message'), true)
+})
+
+// ---------------------------------------------------------------------------
+// Nothing is armed any more
+// ---------------------------------------------------------------------------
+
+test('an ordinary send after a retraction is an ordinary turn', async () => {
+  const { commands, session, loop } = harness()
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+  const from = session.events.length
+
+  loop.agent.send(humanPrompt('next'), 'next-turn', true)
+  await loop.agent.whenIdle()
+
+  const added = newEvents(session, from)
+  assert.deepEqual(added.map(event => event.type), [
+    'turn/start', 'step/start', 'user/message', 'assistant/message', 'step/end', 'turn/end',
+  ])
+})
+
+// ---------------------------------------------------------------------------
+// The host's own reader over what the plugin wrote
+// ---------------------------------------------------------------------------
+
+/**
+ * Run the release reader over the whole log, failing with its own message.
+ * @param session - the session the plugin wrote into.
+ */
+function assertColdRead(session: StubSession): void {
   assert.doesNotThrow(
-    () => { assertReleasedV4Relationships({ header: HEADER, events: readBack, inheritedEventCount: 0 } as never, KNOWN_TYPES) },
+    () => {
+      assertReleasedV4Relationships(
+        { header: HEADER, events: session.events, inheritedEventCount: 0 } as never,
+        KNOWN_TYPES,
+      )
+    },
     'the host refused the log the plugin wrote',
   )
+}
+
+test('a retraction leaves a log the release validator accepts', async () => {
+  const { commands, session, loop } = harness()
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assertColdRead(session)
 })
+
+test('a retraction after a completed send is also accepted', async () => {
+  // Two retractions in a row exercise the surface bookkeeping: the second one
+  // shadows the first replacement's turn, which is the case the reader is
+  // strictest about (`sourceEventSeqs` must name the current surface span).
+  const { commands, session, loop } = harness()
+  assert.equal((await runRedo(commands, loop.agent, String(FIRST_USER))).kind, 'success')
+
+  loop.agent.send(humanPrompt('follow-up'), 'next-turn', true)
+  await loop.agent.whenIdle()
+  const sent = session.events.filter(event => event.type === 'user/message').at(-1) as StubEvent
+  const second = await runRedo(commands, loop.agent, String(sent.seq))
+  assert.equal(second.kind, 'success', second.text)
+
+  assertColdRead(session)
+})
+
+

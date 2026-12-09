@@ -57,7 +57,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.ts\" \"test/*.test.mjs\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "preversion": "npm run typecheck && npm test",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
@@ -80,6 +80,9 @@
     "@types/node": "^24.0.0",
     "@types/react": "^18.3.0",
     "esbuild": "^0.25.0",
+    "jsdom": "^31.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "typescript": "^5.9.0"
   }
 }

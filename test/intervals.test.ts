@@ -17,13 +17,19 @@
  * shadowed surface node, and the row for that node has to disappear too; treating
  * it as an exclusive bound would leave exactly one orphan message on screen,
  * which is the bug this whole path exists to avoid.
+ *
+ * The same window answers what a retraction costs: how many Turns after the
+ * message are still on the surface (`countLaterTurns`, counted in Turns so a
+ * goal round is not dropped from the count) and whether any of them touched the
+ * workspace (`turnChangedFiles`, which is what offers the file restore).
  */
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  covers, deriveIntervals, deriveRetractionTurns, turnChangedFiles, type SurfaceEventLike,
+  countLaterTurns, covers, deriveIntervals, deriveRetractionTurns, turnChangedFiles,
+  type SurfaceEventLike,
 } from '../src/client/intervals.ts'
 
 /** One event as the client's event window hands it over. */
@@ -70,6 +76,44 @@ function promptRefresh(seq: number, startSeq: number, endSeq: number): SurfaceEv
     step: 1,
     message: { id: 'prompt', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'new prompt' }] },
   })
+}
+
+/** A Turn boundary, as the Host writes it. */
+function turnStart(seq: number, turn: number): SurfaceEventLike {
+  return at(seq, 'turn/start', undefined, { turn })
+}
+
+/** The close of a Turn. */
+function turnEnd(seq: number, turn: number): SurfaceEventLike {
+  return at(seq, 'turn/end', undefined, { turn })
+}
+
+/** A message the composer sent: upstream renders it as a `user` cell. */
+function human(seq: number, turn: number): SurfaceEventLike {
+  return at(seq, 'user/message', 'append', {
+    turn, source: { kind: 'user', rpcId: `rpc-${seq}` }, content: [{ type: 'text', text: 'hello' }],
+  })
+}
+
+/** A goal round: a `user/message` upstream renders as no `user` cell at all. */
+function goal(seq: number, turn: number): SurfaceEventLike {
+  return at(seq, 'user/message', 'append', {
+    turn,
+    source: { kind: 'goal', goalId: 'g', revision: 1, round: turn },
+    content: [{ type: 'text', text: '<goal_round>' }],
+  })
+}
+
+/** An answer, so the Turn has a surface node a rewind can cover. */
+function answer(seq: number, turn: number): SurfaceEventLike {
+  return at(seq, 'assistant/message', 'append', {
+    turn, step: 1, message: { id: `answer-${seq}`, role: 'assistant', content: [] },
+  })
+}
+
+/** The replacement this plugin writes, inside the Turn that carries it. */
+function rewriteIn(seq: number, turn: number, startSeq: number, endSeq: number): SurfaceEventLike {
+  return at(seq, 'system/message', rewind(startSeq, endSeq), { ...EMPTY_SYSTEM, turn })
 }
 
 test('reads the interval a rewind shadowed', () => {
@@ -241,4 +285,123 @@ test('an unknown seq is never reported as changing files', () => {
     at(3, 'workspace/changes', undefined, { turn: 1 }),
   ]
   assert.equal(turnChangedFiles(window, 99), false)
+})
+
+test('a later turn that changed files offers the file choice too', () => {
+  // The restore covers every Turn from the target onward, so the choice has to
+  // appear when any of those Turns touched the workspace — not only when the
+  // Turn holding the message did. Otherwise the most expensive loss (the later
+  // Turns' edits) would be restored without the user ever being told.
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+    turnStart(4, 4),
+    human(5, 4),
+    at(6, 'workspace/changes', undefined, { turn: 4 }),
+    answer(7, 4),
+    turnEnd(8, 4),
+  ]
+  assert.equal(turnChangedFiles(window, 2), true, 'the target Turn changed nothing, the Turn after it did')
+  assert.equal(turnChangedFiles(window, 5), true, 'its own Turn changed files')
+})
+
+test('a later turn an earlier rewind removed does not offer the file choice', () => {
+  // Turn 4 changed files, then a rewind removed it from the conversation. The
+  // restore may only put back what the current surface still holds, so a Turn
+  // that is already off the screen must not claim its edits back.
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+    turnStart(4, 4),
+    human(5, 4),
+    at(6, 'workspace/changes', undefined, { turn: 4 }),
+    answer(7, 4),
+    turnEnd(8, 4),
+    turnStart(9, 5),
+    rewriteIn(10, 5, 5, 7),
+    human(11, 5),
+    turnEnd(12, 5),
+  ]
+  assert.equal(turnChangedFiles(window, 2), false, 'every surface node of Turn 4 is inside the interval')
+})
+
+// ---------------------------------------------------------------------------
+// countLaterTurns: how many Turns a retraction takes with it
+// ---------------------------------------------------------------------------
+
+test('a later goal turn counts as a turn the retraction would drop', () => {
+  // A goal round renders no `user` cell, so counting this plugin's own bubbles
+  // under-reports: the confirmation would promise to drop one turn and drop two.
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+    turnStart(4, 4),
+    goal(5, 4),
+    answer(6, 4),
+    turnEnd(7, 4),
+    turnStart(8, 5),
+    human(9, 5),
+    turnEnd(10, 5),
+  ]
+  assert.equal(countLaterTurns(window, 2), 2)
+})
+
+test('a later turn an earlier rewind removed is not counted', () => {
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+    turnStart(4, 4),
+    human(5, 4),
+    answer(6, 4),
+    turnEnd(7, 4),
+    turnStart(8, 5),
+    rewriteIn(9, 5, 5, 6),
+    human(10, 5),
+    turnEnd(11, 5),
+  ]
+  assert.equal(countLaterTurns(window, 2), 1, 'only Turn 5 is still on screen')
+})
+
+test('a later turn holding nothing but a replacement is not counted', () => {
+  // A retraction Turn carries no conversation: promising to drop it would make
+  // the confirmation lie about what the user loses.
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+    turnStart(4, 4),
+    rewriteIn(5, 4, 2, 2),
+    turnEnd(6, 4),
+  ]
+  assert.equal(countLaterTurns(window, 2), 0)
+})
+
+test('a window that opens inside the target turn still counts the turns after it', () => {
+  // A long conversation pages its history in, so the window can open after the
+  // target Turn's `turn/start`. The Host resolves a row's Turn from its own
+  // `data.turn` first (`payloadCoordinates`); a rule that only followed
+  // boundaries would call the target unresolvable and drop the count.
+  const events: SurfaceEventLike[] = [
+    human(300, 7),
+    answer(301, 7),
+    turnStart(302, 8),
+    human(303, 8),
+    turnEnd(304, 8),
+  ]
+  assert.equal(countLaterTurns(events, 301), 1)
+})
+
+test('an unknown target cannot say how many turns would be dropped', () => {
+  // `undefined`, not 0: a window that never held the message must not tell the
+  // user that dropping it costs nothing.
+  const window = [
+    turnStart(1, 3),
+    human(2, 3),
+    turnEnd(3, 3),
+  ]
+  assert.equal(countLaterTurns(window, 99), undefined)
 })

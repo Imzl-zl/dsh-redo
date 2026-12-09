@@ -11,17 +11,23 @@
  * - an oversized or irregular side is **masked**, never silently skipped — the
  *   report names it so the UI can say what it left alone;
  * - a symlink is skipped instead of being written through;
- * - a conflict is reported unless the caller allowed overwriting.
+ * - a conflict is reported unless the caller allowed overwriting;
+ * - retracting an earlier Turn also undoes every later one, so the merge keeps
+ *   the **earliest** pre-state of each path (a file a later Turn created is
+ *   absent in that Turn's snapshot, and the restore deletes it);
+ * - deciding what a restore will do writes nothing, so the UI can ask before the
+ *   destructive half runs.
  */
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { listTurns, readTurnSnapshot, TurnCapture } from '../src/record.ts'
-import { restoreSnapshot } from '../src/restore.ts'
+import { listTurns, readSnapshotRange, readTurnSnapshot, TurnCapture } from '../src/record.ts'
+import { mergeSnapshots, applyRestorePlan, planRestore, restoreSnapshot } from '../src/restore.ts'
 import { capturePath, sweepObjects, type StoreConfig } from '../src/snapshot.ts'
 
 /** A throwaway store and workspace for one test. */
@@ -43,6 +49,29 @@ async function fixture(options: { maxBytes?: number } = {}): Promise<{
 /** Build a recorder for one Turn. */
 function recorder(config: StoreConfig): TurnCapture {
   return new TurnCapture(config, 'session-1', 3, () => {})
+}
+
+/**
+ * Run one Turn the way the host does: capture every path first, then write.
+ * @param config - store root.
+ * @param sessionId - owning Session.
+ * @param turn - Turn number.
+ * @param paths - paths the Turn's tools touch.
+ * @param writes - the writes the tools then perform.
+ */
+async function runTurn(
+  config: StoreConfig,
+  sessionId: string,
+  turn: number,
+  paths: readonly string[],
+  writes: readonly (readonly [string, string])[],
+): Promise<void> {
+  const capture = new TurnCapture(config, sessionId, turn, () => {})
+  for (const path of paths) capture.capture(path)
+  await capture.settled()
+  for (const [path, content] of writes) await writeFile(path, content)
+  const stored = await capture.close()
+  assert.ok(stored !== undefined, `turn ${turn} captured nothing`)
 }
 
 test('a captured existing file restores its exact bytes', async () => {
@@ -268,6 +297,159 @@ test('an irregular path is masked rather than captured as a file', async () => {
     await mkdir(directory)
     const outcome = await capturePath(directory, f.config)
     assert.deepEqual(outcome, { ok: false, reason: 'irregular' })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('capturedDigests exposes the copies this turn holds, and only those', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'digest.txt')
+    const created = join(f.workspace, 'never-existed.txt')
+    await writeFile(path, 'first bytes')
+    const capture = new TurnCapture(f.config, 'session-digests', 7, () => {})
+    assert.deepEqual([...capture.capturedDigests()], [], 'a turn that captured nothing holds nothing')
+
+    capture.capture(path)
+    await capture.settled()
+    // Derived from the bytes rather than from the store, so the digest is not
+    // just the implementation restating itself.
+    const expected = createHash('sha256').update('first bytes').digest('hex')
+    assert.deepEqual([...capture.capturedDigests()], [expected])
+
+    // An `absent` side protects no bytes at all.
+    capture.capture(created)
+    await capture.settled()
+    assert.deepEqual([...capture.capturedDigests()], [expected])
+
+    // A write the Turn performs after the capture does not change what it holds:
+    // the point of the set is the pre-Turn copy, which the restore will read.
+    await writeFile(path, 'second bytes')
+    assert.deepEqual([...capture.capturedDigests()], [expected], 'the captured copy is still the first bytes')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('restoring from an earlier turn merges every later turn\'s pre-state', async () => {
+  const f = await fixture()
+  try {
+    const one = join(f.workspace, 'one.txt')
+    const two = join(f.workspace, 'two.txt')
+    const three = join(f.workspace, 'three.txt')
+    await writeFile(one, 'one v1')
+    // Turn 2 edits a file that already existed.
+    await runTurn(f.config, 'session-merge', 2, [one], [[one, 'one v2']])
+    await writeFile(two, 'two v1')
+    // Turn 4 edits a different existing file, and edits `one` again: its own
+    // pre-state for `one` is turn 2's output, which must not win the merge.
+    await runTurn(f.config, 'session-merge', 4, [one, two], [[one, 'one v3'], [two, 'two v2']])
+    // Turn 5 creates a file, which its own snapshot records as absent.
+    await runTurn(f.config, 'session-merge', 5, [three], [[three, 'three v1']])
+
+    const range = await readSnapshotRange(f.config, 'session-merge', 2)
+    assert.deepEqual(range.map(stored => stored.turn), [2, 4, 5], 'ascending, only turns with an index')
+    assert.deepEqual((await readSnapshotRange(f.config, 'session-merge', 4)).map(stored => stored.turn), [4, 5])
+    assert.deepEqual(await readSnapshotRange(f.config, 'session-merge', 9), [], 'a turn without an index is not a snapshot')
+
+    const merged = mergeSnapshots(range)
+    assert.ok(merged !== undefined)
+    assert.equal(merged.turn, 2, 'the earliest turn is the state being restored to')
+    assert.deepEqual(merged.entries.map(entry => entry.path), [one, two, three], 'first-seen order, one entry per path')
+    // The merge is defined on Turn order, not on the order the caller found them.
+    assert.deepEqual(mergeSnapshots([...range].reverse()), merged)
+    assert.equal(mergeSnapshots([]), undefined)
+
+    const report = await restoreSnapshot(merged, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [one, two], 'every later turn\'s edits are undone')
+    assert.deepEqual(report.removed, [three], 'a file a later turn created did not exist before turn 2')
+    assert.deepEqual(report.skipped, [])
+    assert.equal(await readFile(one, 'utf8'), 'one v1')
+    assert.equal(await readFile(two, 'utf8'), 'two v1')
+    await assert.rejects(readFile(three, 'utf8'), { code: 'ENOENT' })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('planRestore names what it cannot restore without touching the workspace', async () => {
+  const f = await fixture({ maxBytes: 4 })
+  try {
+    const big = join(f.workspace, 'big.txt')
+    const lost = join(f.workspace, 'lost-copy.txt')
+    const fine = join(f.workspace, 'fine.txt')
+    const created = join(f.workspace, 'created.txt')
+    await writeFile(big, 'much longer than four bytes')
+    await writeFile(lost, 'ok')
+    await writeFile(fine, 'yes')
+    const capture = new TurnCapture(f.config, 'session-plan', 1, () => {})
+    for (const path of [big, lost, fine, created]) capture.capture(path)
+    await capture.settled()
+    await writeFile(created, 'the turn made this')
+    const stored = await capture.close()
+    assert.ok(stored !== undefined)
+
+    // Drop only `lost-copy.txt`'s copy: a sweep that missed the digest leaves
+    // the index naming bytes that are gone.
+    const lostSide = stored.entries.find(entry => entry.path === lost)?.side
+    const fineSide = stored.entries.find(entry => entry.path === fine)?.side
+    assert.equal(lostSide?.kind, 'file')
+    assert.equal(fineSide?.kind, 'file')
+    if (fineSide?.kind !== 'file') assert.fail('expected a stored copy for fine.txt')
+    await sweepObjects(f.config, new Set([fineSide.digest]))
+
+    const plan = await planRestore(stored, f.config)
+    assert.equal(plan.turn, 1)
+    assert.deepEqual(
+      plan.skipped.map(skip => [skip.path, skip.reason]),
+      [[big, 'masked'], [lost, 'missing-copy']],
+    )
+    assert.deepEqual(plan.ready.map(entry => entry.path), [fine, created])
+    // Classifying is read-only: the file the turn created is still there, and
+    // every path still holds the bytes the turn left.
+    assert.equal(await readFile(created, 'utf8'), 'the turn made this')
+    assert.equal(await readFile(big, 'utf8'), 'much longer than four bytes')
+    assert.equal(await readFile(lost, 'utf8'), 'ok')
+    assert.equal(await readFile(fine, 'utf8'), 'yes')
+
+    // Applying the same classification is the restore, so the two cannot drift.
+    const report = await restoreSnapshot(stored, { config: f.config, overwrite: true })
+    assert.deepEqual(report.skipped, plan.skipped)
+    assert.deepEqual(report.restored, [fine])
+    assert.deepEqual(report.removed, [created])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('applyRestorePlan applies the plan it is given instead of classifying again', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'a.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close()
+    assert.ok(stored !== undefined)
+
+    // One classification, one apply: this is the shape the host uses when it
+    // pre-flights a retraction before asking the loop for a turn, and a second
+    // derivation inside the apply would silently override that pre-flight.
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.skipped, [])
+    const digest = createHash('sha256').update('original').digest('hex')
+    await rm(join(f.config.root, 'objects', digest), { force: true })
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    // Re-planning would report `missing-copy` and write nothing at all; applying
+    // the given plan reaches the read and reports the failure, which is the
+    // honest difference between "decided" and "done".
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(item => item.reason), ['failed'])
+    assert.equal(await readFile(path, 'utf8'), 'changed by the turn')
   } finally {
     await f.cleanup()
   }

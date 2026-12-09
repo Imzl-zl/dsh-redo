@@ -13,8 +13,10 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   占位、真版本进审核、几分钟后自动成为 `latest`；`npm publish` 要求 2FA 时给的网页链接会被 npm
   打成 `***`，所以只能网页建临时 granular token 并用 `--//registry.npmjs.org/:_authToken=…` 传入
   （`NODE_AUTH_TOKEN` 会被 `~/.npmrc` 的 web token 盖掉），发完**立刻在网页删掉**。
-- **测试渠道**：`redo-test` profile 固定走本地 Cherry 免费网关（`http://127.0.0.1:23333/v1`，
-  模型 `8497f00c-73d9-4f57-8634-78cb69e0f81a:auto`，key 用凭据里的 `CHERRY_API_KEY`）；测试不要走官方渠道。
+- **测试渠道**：`redo-test` profile **不许走官方渠道**。它的 `cordis.patch.yml` 当前把默认模型指到本地
+  magpie 网关（`http://127.0.0.1:3425/v1`，key 用凭据里的 `MAGPIE_GATEWAY_KEY`，默认模型是一个
+  `free/...`-系路由）；历史记录里的本地 Cherry 网关 `http://127.0.0.1:23333/v1` 现在没有在监听。
+  用哪个都行，只要不是官方额度；以运行时打印的 URL 和模型选择器为准。
 - **`redo-test\node_modules\dsh-redo` 必须是指向本仓库的链接**（junction / `link:`），不能是克隆或拷贝：
   宿主只从 profile 的 `node_modules` 解析插件，一份克隆会停在"装的那天"，改完代码也不生效——2026-10-29
   就因为那里是一份 10/26 的克隆，把"改完了"误当成"隔离实例里生效了"。宿主加载的是 `lib/`，所以链接后仍要
@@ -25,6 +27,13 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   DSH ↔ vendored cordis 绑定：`0.2.0-rc.1`→`4.0.4`、`0.2.1-rc.5`→`4.0.5`、`0.2.2-rc.1`/`0.2.2-rc.2`→`4.1.0`。
   `0.2.0-rc.1` 上 `renderFactorySlot` 和 `UserContentData` 还不存在（类型直接过不了），扩展点下界是
   `0.2.1-rc.2`；当前插件还依赖 `Session.readAttachment(ImageAttachmentRef)`，所以已验证范围从 `0.2.2-rc.1` 开始。
+  `ctx.sessions.scope(SessionId)` 与 `SessionInput.focus()`（回填后自动聚焦用）在 `0.2.2-rc.1` 就存在，已在本机
+  用 `scripts/pin-dsh-deps.mjs` 装 rc.1 实跑过 `typecheck` + `test`。
+- **滚版本，不写兼容垫片**：需要更新的宿主 API 只在**更新**的 rc 里有时，直接抬高 `engines.dsh` 下界并同步
+  `.github/workflows/ci.yml` 的矩阵版本；源码里**一律不写**版本判断、`try/catch` 探测分支或双路径垫片。理由：
+  DSH 的 rc 之间没有语义化保证，探测分支会在某个 rc 上静默走错路，而抬高下界让不兼容的组合在安装/启动时
+  就被 DSH 自己挡掉。历史范围变更见 [CHANGELOG](CHANGELOG.md)（`0.4.1` 把下界从 `0.2.0-rc.1` 抬到
+  `0.2.1-rc.2`，`0.4.2` 又抬到 `0.2.2-rc.1`）。
 - **插件对宿主零运行时依赖**：`src` 里对 `@deepseek-ai/*` 全是 `import type`，构建产物 `lib/*.js` 里出现
   0 次。这保证不需要把宿主包打进插件，但不代表宿主 API 跨版本兼容；修改公共 API 参数或行为时，必须重新验证并收窄 `engines.dsh`。
 - 结论与接入点调研见 [docs/research/2026-10-24-edit-resend-seams.md](docs/research/2026-10-24-edit-resend-seams.md)；
@@ -47,30 +56,52 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 ## 插件协议（已实现并实测）
 
-两条入口，同一个追加，**都不开 turn**：
+三条路径，同一个追加，**都不开 turn**：
 
-- **编辑＝登记 + 发送时替换**：客户端调宿主命令 `/redo <seq>`，命令**只登记**目标（一个事件都不写），
-  客户端立刻把那条消息从界面隐藏、原文回填 composer。用户发送时，`agent/pre-step` 认领到这条人类消息
-  就消费登记（含过期判断），`agent/request` 在 loop 已打开的 step 里写
-  `system/message(replace target..surface 尾)`；新的用户消息在这之后落盘，所以不会被遮蔽。
+- **撤回＝先只读预检，再借 loop 的一轮并当场取消**：`/redo <seq>` 是客户端在背后调的命令。它校验空闲态
+  （`agent.status === 'idle'`、`agent.inbox.nextTurn` 为空）与目标合法后，**先**对 `files` 变体做只读预检
+  （`readSnapshotRange` → `mergeSnapshots` → `planRestore`）：没有快照（shell-only）、超限 / 符号链接 / 副本
+  缺失，都在**调用 `agent.followup(哨兵)` 之前**直接返回 `{kind:'error'}`——一个事件都不写、不开任何 turn。
+  预检通过后 `agent.followup(哨兵)` 唤醒 loop 让它自己开 `turn/start`+`step/start`；`agent/pre-step` 认出哨兵
+  （`source.kind === 'redo-retract'`）只让它进入这一步；`agent/request` 在 step 已打开、哨兵尚未落盘时用
+  **同一份已算好的 plan**（`applyRestorePlan`）落盘，再写 `system/message(replace target..surface 尾)`，随即
+  `agent.cancel({kind:'hook', reason:'dsh-redo/retract'}, {keepInbox:true})`。
+  `prepareRequest` 下一行 `signal.throwIfAborted()` 抛错，于是哨兵不落盘、零模型请求、不触发 `agent/error`，
+  该轮收成 `aborted`（原因为 `RETRACT_HOOK`）。命令 `await whenIdle()` 后返回带 `sourceEventSeq` 的 success。
+  **没有登记状态**：旧的 `armed`/`ARM_TTL_MS`/`/redo off` 全部删除。
 - **重新生成**：客户端把目标写进 prompt 的 `requestId`：`redo:<targetSeq>:<uuid>`（每击一次必须换 uuid，Host 会按 rpcId 去重）；
   `agent/pre-step` 从认领到的消息上读回来，`agent/request` 在已打开的 step 内写同样的替换。
-  要连文件一起恢复时，uuid 前多一段 `files:`（`redo:<seq>:files:<uuid>`）；少了它，retry 路径没法请求恢复。
-- **文件恢复＝快照 + 同 step 还原**：`fs/write-intent` / `edit-intent` / `delete-intent` 在**真正改盘前**
+  **文件恢复不在这条路上**：request id 里没有 `files:` 段了（`REDO_REQUEST_ID` 是 `/^(\d+):/`），
+  要恢复文件时客户端先调 `/redo <seq> files`，成功后用**普通 prompt**（不带 `redo:`）发原内容。
+  这样“严格文件恢复”只有一处实现，宿主不会再有第二套更宽松的恢复路径。
+- **仅恢复文件**：`/redo <seq> restore`，只动文件、零事件。
+- **文件恢复＝快照 + 多轮合并**：`fs/write-intent` / `edit-intent` / `delete-intent` 在**真正改盘前**
   按 Turn 捕获整文件（`src/snapshot.ts` 内容寻址存到 `$DSH_HOME/redo/snapshots`，`src/record.ts` 每轮落一份索引）。
-  用户选了「撤回并恢复文件」时，`agent/request` 里**先还原、再写替换**；顺序不能反：先写替换的话，还原一失败
-  就留下「对话已撤、文件还留着这一轮的工作」两个事实。
+  撤回到 targetTurn 时还原**该轮及之后每一轮**的快照：按轮次升序合并每个路径的最早前态（后轮新建的文件前态是
+  `absent`，还原即删除），一次应用、一份报告。顺序不能反：先还原、再写替换，否则还原失败会留下
+  「对话已撤、文件还留着这一轮的工作」两个事实。
+  - **两档严格度，且预检在开 turn 之前**：撤回（`files`）是严格档——`planRestore` 先做不写盘分类，任何注定
+    恢复不了的路径（超限 / 符号链接 / 副本缺失）在**命令**里就拒绝（不开 turn、零事件）；预检通过后落盘阶段
+    若仍失败（I/O 突发），也拒绝撤回并把计数带回结果，那时才走 cancel 兜底。仅恢复文件是宽松档——部分成功
+    + 报告，好过什么都不做。
+  - **分类只有一处、副本只算一次**：`planRestore` 只读盘分类，`applyRestorePlan(plan)` 只落盘应用；
+    `restoreSnapshot` 只是两者串联的便捷入口。撤回把预检拿到的 plan 带进 `retraction`，`agent/request` 直接
+    应用它——旧实现里 `restoreRange` 与 `restoreSnapshot` 各调一次 `planRestore`，同一批副本被读了两遍。
+  - **shell 改的文件撤不回来**：这种轮次没有索引，命令明说「没有快照，终端命令的改动无法恢复」，
+    不假装成功、也不误报"命令没挂载"。
   - **监听必须 `{ prepend: true }` 且自己调 `next()`**：`fs-observation-policy` 独占这个单槽决策位
     且**不调 `next()`**，注册在它后面的监听永远不执行。
   - **捕获必须在 intent 瀑布里 `await` 完成**：`next()` 只返回写入*决策*，工具是在瀑布结算后才落盘；
     只启动不等待会与写入竞争，把**新**字节存进快照，让每次还原都变成空操作（开发时踩过）。
-  - 覆盖范围与 Claude Code 的 `/rewind` 一致：`write`/`edit`/`apply_patch`/`str_replace_editor`；
-    **shell 改的文件撤不回来**，UI 上要能说明。
+  - 覆盖范围与 Claude Code 的 `/rewind` 一致：`write`/`edit`/`apply_patch`/`str_replace_editor`。
   - 快照必须持久：官方 `workspace-changes` 把捕获放在 `tmpdir()` 并随 Session 释放丢弃，展示够用，
     还原则重启即失效，所以这里自己存 `$DSH_HOME`。
   - **保留策略可配置**（`Config`，见下）：加载时扫一次 + 每轮结束扫一次，先删索引、再按幸存索引引用的
     digest 删副本——共享 digest 只要还有索引引用就不能删。清理**绝不在写路径上**：删掉一个撤回正要读的
     索引，会毁掉用户最可能去撤回的那一轮。`stat` 失败按「刚写过」处理，宁可下次再收也不误删。
+  - **跨会话并发**：清理只看盘上的索引，而进行中的 Turn 还没有索引，所以必须把所有活跃 `TurnCapture`
+    已写出的 digest（`capturedDigests()`，先 `settled()`）当保护集传进 `sweepRetention` 的第 4 个参数；
+    否则会话 A 收尾时会把会话 B 正在写的副本删掉。会话目录按**该会话自己的幸存数**判断删除。
   - 配置用**手写 standard-schema**（`Config = {'~standard': {validate}}`），不引 schemastery：
     cordis 的 `resolveConfig` 只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。
     越界、非整数、非数字一律**抛错**而不是静默取默认值（`keepTurns` 1..10000、`keepDays` 1..3650、
@@ -83,20 +114,22 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   - 还原不能做成 `/redo-restore` 之类的独立命令；
   - 「这一轮改了文件吗」也不能靠探针命令去问，否则用户会在对话里看到一张自己没问过的卡片。
     改用**客户端从自己的事件窗口读**：官方 `workspace-changes` 每轮改动后追加一条 `workspace/changes`，
-    没改动就不写，正好是 UI 需要的判据，零往返、零噪音（`turnChangedFiles`，`src/client/intervals.ts`）。
+    没改动就不写（`turnChangedFiles`，`src/client/intervals.ts`）。
   - 事件窗口的 entry 是**传输信封** `{type:'event', event}`，不是事件本身；把信封当事件读会让所有判断
     恒为 false（实测踩过：`types` 全是 `'event'`）。必须 `if (entry.type === 'event') events.push(entry.event)`。
-  - 用户只点按钮；`/redo` 是客户端在背后调的传输细节（其 `files` 后缀也属于同一个调用，不是给用户敲的语法）。
+  - 用户只点按钮；`/redo` 是客户端在背后调的传输细节（其 `files` / `restore` 后缀也属于同一个调用）。
 - 替换节点是**空 content 的 `system/message`**，节点 0 之外都能改；不要换成空 `user/message`（`deriveEventMessage`
   对 user 直接返回 `event.data`，空内容照样发给 provider）或空 `developer/message`（时间线多一行空上下文）。
 - requestId 里的目标必须按**纯数字**解析（`/^(\d+):/`）。用 `Number()` 会把 `redo::uuid` 读成目标 `0`、
   `0x10` 读成 `16`——畸形 id 于是去改写受保护的头节点，从"无操作"变成宿主抛错。`test/redo.test.ts` 锁着这一条。
-- 登记是**有破坏性的状态**：过期的登记不能改写一条无关的消息，所以 `ARM_TTL_MS`（5 分钟）兜底，且**无论是否过期
-  都消费掉**。客户端本地隐藏用同一个 TTL；日志里的替换一旦落盘，隐藏改由事件窗口接管。
-- 为什么写入点必须是 `agent/request`：它是 step 已打开、而这次发送的用户消息**尚未落盘**的唯一时刻——
+- **为什么写入点必须是 `agent/request`**：它是 step 已打开、而这次发送的用户消息**尚未落盘**的唯一时刻——
   早了没有 step 坐标，晚了新的消息会被一起遮蔽。
+- **失败怎么回话**：哨兵被同批的别的东西抢走、用户的消息挤进同一批、模型路由缺失、prompt 装配抛错、agent 被
+  dispose——每一条都必须让 `/redo` 干净地拿到错误（`Promise.race([retraction.settled, whenIdle])`），
+  不能挂住命令、也不能留下悬挂的 plan。
 
-## 编辑为什么是「消息上的点击 + 输入框里的发送」
+
+## 为什么走的是「消息上的按钮 + 宿主命令」
 
 - composer 提交时的 requestId 由 `Session.beginSubmission` 内部铸（`randomUUID()`），`BeginSubmissionInput`
   **不接受**外部注入；prompt 复用的就是这个 id，所以提交那一刻没有钩子能把它换成 `redo:`。
@@ -104,8 +137,8 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `ctx.conversation.createDrafts(sessionId, files, uploadImages)` 生成——该方法在导出的
   `ConversationController` 上，**不在** `IConversation` 里，所以客户端做了一次结构性窄转换
   （`ConversationDraftsFace`），失败即禁用按钮而不是静默丢图。
-- 采用的通道：`ctx.commands`（宿主命令注册）——客户端点一下 = 调 `/redo <seq>` **登记**，立刻本地隐藏该行、
-  把内容回填 composer；替换由 `agent/request` 在发送那一轮里写。纯公开扩展点，不需要 RPC，也不需要改 composer。
+- 采用的通道：`ctx.commands`（宿主命令注册）——客户端点一下 = 调 `/redo <seq>`，命令当场完成撤回并把结果
+  交回来；客户端读完这个结果才回填 composer。纯公开扩展点，不需要 RPC，也不需要改 composer。
 - **排除** monkeypatch `beginSubmission`/`prompt`：提交回显 `pendingSubmissions` 是按 requestId 关联退休的，
   换掉 id 会留下永不退休的幽灵气泡。
 - **排除** 草稿里埋零宽标记：插件在 composer 序列化路径上没有挂点，标记会原样进 provider。
@@ -113,41 +146,54 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 ## 交互
 
-- 气泡下的操作行按原生顺序：`时间`、`复制`、`重新生成`（原样重发，一键，不经过输入框）、`编辑重发`（回填输入框）。
-- `编辑重发` = **登记 + 回填 + 发送时替换**：先调 `/redo <seq>`（宿主只记下目标，一个事件都不写），客户端立刻把
-  该行隐藏，再把文字经 `inputActions.setDraft` 放回 composer、图片经 `readAttachment` → `File` → `createDrafts`
-  → `addAttachments` 挂成草稿。用户改完发送的是**普通消息**，替换在发送那一轮里落盘。
-  图片仍要在调命令**之前**读回：登记失败就不该动 composer。
-- **本地隐藏有到期时间**：登记 5 分钟不用就作废，客户端本地隐藏跟着失效、消息重新出现——因为日志里确实还没撤。
-  替换落盘后，隐藏改由事件窗口（`surface replace`）接管，刷新也不会回来。
-- 中段撤回先在行内确认（「之后的 N 轮对话会离开上下文」）；**输入框本来非空时再问一句是否替换**。
+- 气泡下的操作行：`时间`、`复制`、`重新生成`、`撤回`（三个动作按钮）。**撤回是回退箭头 ↶，不是垃圾桶**：
+  它删的是"这条消息及其之后"，语义是「回到这条消息之前」；垃圾桶会被读成"只删这一条"（用户看到过就提过）。
+- **撤回**＝立即、永久：点一下先展开行内确认（无文件改动 `取消 / 仅撤回对话`；有文件改动
+  `取消 / 仅撤回对话 / 仅恢复文件 / 撤回并恢复文件`，并注明「仅还原文件工具改动，终端命令改动无法自动还原」）。
+  成功后**先**把焦点交回 composer（`focusComposer`：`ctx.sessions.scope(sessionId)` →
+  `actx.get('conversation').input.for(actx).focus()`，与上游 `QueueDock.tsx` 拿 `SessionInput` 的路子一致；
+  `scope`/`input` 不可用时静默跳过，不抛错），**再**经 `inputActions.setDraft` 回填原文、图片经
+  `readAttachment` → `File` → `createDrafts` → `addAttachments` 挂成草稿。
+  **顺序不能反**：`focus()` 是 Lexical 的 focus，会恢复 composer「上一次的光标」——刚提交完是 0，所以放到
+  `setDraft` 之后会把光标拽回开头；放前面则 `setDraft` 内部的 `root.selectEnd()` 把光标落到末尾（真机实测）。
+  **图片字节在读命令之前校验**（读不出来就什么都不做），`createDrafts` 在命令成功之后才建——撤回被拒时不能
+  在草稿区留一张没主人的图。
+- **重新生成**：无后续轮次且无文件改动时一键直发（原样重发，不经过输入框，走 `redo:<seq>:<uuid>` 单轮快速通道）；
+  否则同样的确认框，主按钮是「重新生成」。
+  - **「重新生成并恢复文件」不再是 prompt 里的 `files:` 标志**：客户端先把图片字节读到手里，再调
+    `/redo <seq> files`（预检 + 严格恢复 + 永久撤回），成功后才用**普通 prompt**发原内容。恢复失败时行内报错、
+    对话与文件都不动、不发新请求；`prompt` 在撤回之后才失败时，`resend` 把已读到的字节重新挂成草稿返回，
+    行内回填原文——否则这条消息已经被撤掉，文字就真的丢了。
+- **仅恢复文件**成功后短暂显示「已恢复 N 个文件，删除 N 个，跳过 N 个」。
+- 「之后还有几轮」按**轮**数（`countLaterTurns`），不是数本插件的气泡：goal 轮、通知唤醒的轮没有 `user` 气泡，
+  只数气泡会在后接 9 轮 goal 时显示成 0，于是不弹确认直接撤回。
 - **被撤回的那一轮整轮从时间线撤掉**，不是变暗：消息、回答、工具卡、过程行、用量行一起消失。只变暗会让它
   读起来像「又发了一遍」，正是插件要避免的效果。
 - 撤掉靠两层：插件自己的 `user` cell（被遮蔽就渲染空 div），加上挂载后按 `data-chat-turn` 隐藏**整个 Turn**
-  ——回答/工具卡/用量行是官方 cell 渲染的，插件碰不到它们的组件。`MutationObserver` 负责补上晚到的行
-  （撤回 turn 的用量行在 turn 关闭后才渲染）。
-- **撤回自己也要藏（旧版遗留）**：0.3.x 的命令会自己开一个只装替换的 turn，flow 会给它渲染一行空的「已完成」，
-  所以有了 `deriveRetractionTurns`。0.4 起插件不再开 turn，这个派生**恒为空**；保留它是为了任何以后在 turn 里
-  写替换的路径，并在测试里锁住「只有 replace 没有 user 的 turn」这条识别规则。
-- 区间和撤回 turn **都不靠客户端记账**：都用会话自己的事件窗口（`binding.eventSource`）里的
-  `surfaceOp: replace` 与 turn 边界反推（`src/client/intervals.ts`）。刷新后依然撤掉，没有 localStorage。
-- 命令卡是 log-only 事件，seq 落在 replace 区间的**外面**（区间端点是 surface 节点的 seq），所以不能用
-  seq 判断，只能看它撤回的目标。
-- 生成期间重发/编辑置灰：不走 queue，避免重发出现在输入框上方的「排队消息」里。
+  ——回答/工具卡/用量行是官方 cell 渲染的，插件碰不到它们的组件。`MutationObserver` 负责补上晚到的行。
+- **只有一个隐藏 effect**（`hiddenTurns()` + 引用计数 `TURN_MARKS`）。`deriveHiddenTurns` 同时覆盖三类轮次：
+  被区间覆盖的轮、只装替换的撤回轮（`deriveRetractionTurns`）、以及被 `RETRACT_HOOK` 中止的失败撤回轮
+  （它没写替换，只剩一条过程行）。用户自己按停止的轮次**不许**被藏。
+- 区间和隐藏轮次 **都不靠客户端记账**：都用会话自己的事件窗口（`binding.eventSource`）里的
+  `surfaceOp: replace`、turn 边界和 `turn/end` 的取消原因反推（`src/client/intervals.ts`）。刷新后依然撤掉，
+  没有 localStorage、没有 TTL。
+- 命令卡是 log-only 事件，seq 落在 replace 区间的**外面**，所以不能用 seq 判断，只能看它撤回的目标。
+- 生成期间按钮置灰：重发不走 queue，避免出现在输入框上方的「排队消息」里。
 - 图片：存的图走 `session.readAttachment` 重新挂成草稿，不再由插件前端弹窗自己编码；文件块仍不可重发。
-- 已知缺口：`InputActions` 上没有 `focus()`（只在 `SessionInput` 上），回填后不会自动把焦点交给 composer。
 
 ## 命令
 
 ```sh
 npm install
-npm test            # node --test：宿主半不变式，直接跑 TS 源码，不需要构建
+npm test            # node --test "test/*.test.ts" "test/*.test.mjs"：直接跑 TS/JS 源码，不需要构建
 npm run build       # lib/index.js + lib/client.js
 npm run typecheck
 node scripts/dump-session.mjs <session.v4.jsonl.zstd>            # 解码会话日志
 node scripts/check-sessions.mjs <会话目录或文件>                  # 用上游 V4 校验器逐份冷读，报第一处坏事件
 node scripts/repair-session.mjs <session.v4.jsonl.zstd>           # 修 turn 号撞车：从第一处错位起整体后移，备份+校验后才写盘
-node scripts/pin-dsh-deps.mjs <dsh> <cordis>                      # 把 devDeps 钉到某个 DSH 版本（复验 engines.dsh 范围用，用完 git checkout 还原）
+node scripts/pin-dsh-deps.mjs <dsh> <cordis>                      # 把 devDeps 钉到某个 DSH 版本（复验 engines.dsh 范围用，用完还原 package.json/package-lock.json）
+node scripts/hidden-turns.mjs <session.v4.jsonl.zstd>             # 用真实日志回放「哪些轮会离开屏幕」
+node scripts/trim-fixture.mjs <session|fixture.json> <fromSeq> <toSeq> <out>  # 裁成 fixture，只保留事件结构字段（27 KB / 256 事件）
 ```
 
 上游源码仍**未安装依赖**；需要跑上游测试时才 `pnpm install`。
@@ -180,27 +226,68 @@ workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置�
 
 ## 已验证
 
-自动化 `npm test` 80 项（宿主 15 / 区间推导 16 / 回填判定 6 / 会话日志解码 4 / 图片编辑与重发 5 /
-快照与还原 9 / 钩子接线 2 / 撤回+恢复流程 5 / 保留策略与配置 9 / 命令卡片规则 8），跑在 TS 源码上，不需要构建；
+自动化 `npm test` 148 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 23 / 隐藏轮次规则 15 / 撤回+恢复路径 9 /
+快照与还原 15 / 保留策略 11 / 钩子接线 2 / 命令卡片 8 / 命令结果映射 9 / 行组件 DOM 19 / 注入面隐藏 4 /
+客户端附件与焦点 15 / 会话日志解码 4；其中 1 项符号链接用例在 Windows 上跳过），跑在 TS 源码上，不需要构建；
 CI 的 `build` 跑 `typecheck` → `test` → `build`，`compatibility` 矩阵对 `engines.dsh` 下界（`0.2.2-rc.1` +
-cordis `4.1.0`）跑 `typecheck` → `test`；出现新的 DSH 上界时再加一行。变异检验与手工验证记录见
-[docs/design.md](docs/design.md#验证)。
+cordis `4.1.0`）跑 `typecheck` → `test`；本轮已在本机用 `pin-dsh-deps.mjs` 按该下界实跑过一次，全绿。
+出现新的 DSH 上界时再加一行。变异检验记录见 [docs/design.md](docs/design.md#验证)。
 
-**真机验证（2026-12-03，`redo-test` profile + spark-x2.6 免费网关，Web GUI 端口 3457）**：
+**真机验证（2026-12-09 收口轮，`redo-test` profile + 本地 magpie 免费路由 `workbuddy-2/hy4flash-free`，
+端口 3471，Chrome DevTools 驱动；6 份测试会话跑 `check-sessions.mjs` → **0 refused**）**：
 
-- **撤回+恢复文件**：发送「用 write 改写 demo.txt」→ 快照落盘记录到原始 16 字节内容 → 点「编辑重发」→
-  确认区出现「这一轮改动了文件」+「撤回并恢复文件」→ 把指令改成无害内容后发送 → 文件从
-  `MODIFIED BY AGENT`（18 字节）恢复为 `ORIGINAL CONTENT`（16 字节）。
-- **保留策略生效**：在 profile 写入 `keepTurns: 2`，种下 4 轮索引后重启宿主，`turn 1/2` 与其独占副本被清掉，
-  只剩 `turn 3/4`（3 个对象），且宿主正常启动、未抛配置错误——证明配置确实从 profile 读到并经手写校验器通过。
-- **三选一齐全**：确认框出现 `取消 / 仍然重新生成 / 只恢复文件 / 撤回并恢复文件` 四个按钮。点「只恢复文件」后
-  文件从 `AFTER-FINAL` 回到 `BEFORE-FINAL`（12 字节），对话**一个事件都没有新增**，且那张
-  `redo: restored 1, removed 0, skipped 0` 命令卡片被隐藏（`data-dsh-redo-hidden` 生效、`display: none`）。
-- 这一轮验证中修掉了五个真 bug：
-  1. `inject` 可选依赖语法导致插件从不加载（fiber 停在 `pending`）；
-  2. 捕获未 `await` 导致快照存到**新**字节、还原恒为空操作；
-  3. 事件窗口取信封未解包（`entry.event`）导致"这一轮改没改文件"恒为 false；
-  4. **卡片隐藏被 `if (!hidden) return` 挡住**：「只恢复文件」不撤回任何消息，所以 `hidden` 恒为 false，
-     整个隐藏效果根本不执行；必须拆成独立 effect、只依赖卡片列表；
-  5. 空 `args` 的命令卡片被 `Number('')` 读成 seq 0（受保护头节点），必须 `^\d+$` 严格校验后才比较。
+- **shell-only 的撤回被拒 = 零 turn**：发「只使用 pwsh…创建 `.verify/shell-only.txt` = `CHANGED-BY-SHELL`」→
+  点「撤回」→ 确认框四键齐全 → 点「撤回并恢复文件」：行内报错
+  `redo: turn 1 has no file snapshots; files changed by terminal commands cannot be restored`，文件仍是
+  `CHANGED-BY-SHELL`，对话原样；日志只多 `command/run` + `command/done`，**没有 `turn/start`、没有 `turn/end`、
+  没有 `system/message`**。再点「仅恢复文件」：同样原文报错、同样零 turn。
+- **撤回 + 自动聚焦**：撤回一条普通消息后不点输入框，`document.activeElement` 就是 composer 的 contenteditable，
+  且选区在**文本末尾**（`anchorOffset` = 末节点长度）；不点输入框直接键入的字符追加在末尾。刷新后该轮仍隐藏。
+- **带图片消息撤回**：上传 8×8 PNG + 文字发送 → 撤回 → 文字回填、图片以 blob 预览挂回草稿区
+  （`yTDIAG_thumbnail`），焦点与光标同前；对话里 0 张图。
+- **重新生成**：无后续轮次且无文件改动时一键直发（**没有确认框**），新回答落地、旧轮隐藏、仍只有 1 个用户气泡。
+  有文件改动（write 工具把 `.verify/regen3.txt` 从 A1 改成 A2）时确认框给四键；点「重新生成并恢复文件」后
+  40 ms 采样到 `A2 13:09:46.787 → A1 13:09:49.920 → A2 13:10:00.820`：**先还原、再发新请求**，新一轮按同一指令
+  又写了一次；全程无行内报错。
+- **挂着 goal 的会话撤回**：普通一轮 + `/goal …goal_complete`（goal 轮没有用户气泡）→ 确认框说
+  「这条消息和它之后的 **1 轮**会一起被撤掉」（goal 轮被计入）→ 撤回后普通轮与 goal 轮一起隐藏（0 个可见用户
+  气泡），等 6 s 无新轮、刷新后仍隐藏、再等 6 s 仍无新轮（goal 未被自动续跑）。日志尾：`command/run` → spliced →
+  `turn/start` → spliced → `step/start` → `system/message replace 8..44` → `step/end` →
+  `turn/end{aborted, reason:{hook,"dsh-redo/retract"}}` → `command/done`，**零 `request/header`**。
+- **这一轮真机反馈直接改了两处**：撤回图标从垃圾桶换成回退箭头 ↶（垃圾桶读起来像"删掉这一条"）；
+  `focusComposer()` 从「回填之后」挪到「回填之前」（Lexical 的 focus 会恢复上一次的光标 = 0，放后面会把光标拽回开头）。
+
+**前一轮真机验证（2026-12-09，端口 3467，同一 profile/网关）**：
+
+- **即时撤回（不发新消息）**：新建会话发「用 write 创建 .verify/demo.txt = ORIGINAL CONTENT」→ 回答完成后
+  点「撤回」→ 确认区出现「这条消息和它的回答会从时间线撤掉」+「这条消息或之后的轮次改动了文件」+
+  「仅还原文件工具改动，终端命令改动无法自动还原」+ `取消/仅撤回对话/仅恢复文件/撤回并恢复文件` 四键 →
+  点「仅撤回对话」：消息与回答立刻消失，原文已回填输入框；**刷新页面后仍然消失**。
+  该会话日志：`command/run` → `agent/inbox/spliced`(插入哨兵) → `turn/start{turn:2}` → `agent/inbox/spliced`(claim)
+  → `step/start` → `system/message replace 8..23 src=[8,9,10,11,12,18,20,23] content=0` → `step/end` →
+  `turn/end{aborted, reason:{hook, "dsh-redo/retract"}}` → `command/done`，**没有 `request/header`、没有
+  user/message、没有 assistant/message**。
+- **哨兵不闪排队条**：撤回后以 10 ms 间隔轮询 2 秒，`[data-queue-dock]` 一次都没出现；哨兵从插入到被 claim
+  之间没有任何一帧被渲染。
+- **多轮合并恢复**：三轮分别 edit demo.txt→MODIFIED-A、write b.txt→BEE、edit b.txt→BEE2；从第一轮点
+  「撤回并恢复文件」→ `demo.txt` 回到 `ORIGINAL CONTENT`（16 字节，取自早轮前态），`b.txt` 被删除
+  （后轮新建 → 前态 absent）；三条消息全部离开时间线，原文回填。
+- **仅恢复文件**：再发一轮把 demo.txt 改成 MODIFIED-B，点「撤回」→「仅恢复文件」→ 文件回到
+  `ORIGINAL CONTENT`，对话**一个事件都没有新增**，那张 `redo: restored 1, removed 0, skipped 0` 命令卡片
+  `display: none`，行内短暂显示「已恢复 1 个文件，删除 0 个，跳过 0 个」，4 秒后自己消失。
+- 上述会话（`session-af0188fd-c5b6-4ffc-96f7-7b27c080b916`，144 事件）
+  跑 `node scripts/check-sessions.mjs` → **OK，0 refused**；`test/redo.test.ts` 也在同一形状上跑
+  `assertReleasedV4Relationships`。
+- **goal-round-driver 交互（当时只读源码确认；本轮收口已在真机上挂 goal 验过，见上）**：它只在 claim 到
+  goal 轮消息时介入（`submitted === undefined` 时直接 `next()`），而 claim 一次只取一条 `next-turn`，
+  所以我们这一批要么是哨兵、要么是 goal 轮，不会是两者；收到非 `disposed` 的 `turn/end(aborted)` 时若没有
+  claimed/admitted 的 goal attempt，它会调用 `disarm(state)`（`ctx.goals.disarm`，解除自动续跑权限、durable
+  goal 仍保留为 active），`drivable(goal)` 随后返回 false，不会在撤回后立刻自动再跑一轮。撤回本身也会在
+  `inbox.nextTurn` 非空时直接拒绝，避免和已排队的 goal 轮抢同一轮。
+- 这一轮验证中确认/修掉的宿主侧要点：
+  1. `prepareRequest` 在 `agent/request` 之后紧接 `signal.throwIfAborted()`——撤回正是靠这一点"写了替换又不多发一次请求"；
+  2. 命令必须在 `whenIdle()` 之后再返回一次，保证返回时那一轮已经闭合；
+  3. `planRestore` 先不写盘分类，让"恢复不了"在动盘之前就能拒绝撤回；
+  4. 保留策略把活跃捕获的 digest 也当作保护集，跨会话并发不再误删。
+
 

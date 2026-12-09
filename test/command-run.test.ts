@@ -1,27 +1,39 @@
 /**
- * Regression net for the composer-deciding half of an edit click.
+ * Regression net for the composer-deciding half of a retraction click.
  *
- * The click is only honest when the Host actually rewrote the surface. Two
+ * The click is only honest when the Host actually wrote the replacement. Two
  * shapes have to be told apart, and the difference is invisible to
  * `Session.command()`:
  *
- * - the handler succeeded → a replacement is in the log → refill the composer;
- * - the handler refused (`busy` while a Turn is open, `missing` once the target
- *   left the context, `head`, `not-user`) → the log is untouched → the composer
- *   must stay exactly as it was.
+ * - the handler succeeded → a replacement is in the log → the composer may be
+ *   refilled and the images staged;
+ * - the handler refused (a session that is still answering, a target that left
+ *   the context, the protected head, a non-user node) → the log is untouched →
+ *   the composer must stay exactly as it was.
  *
- * The last two tests drive the **real** `/redo` handler and feed its own result
- * to the classifier, so "a refusal can never read as success" is asserted
- * against the production refusal text rather than a re-typed constant.
+ * The success text carries one more thing: the counts a file restore reports,
+ * which is the only channel that outcome has. The last tests drive the **real**
+ * `/redo` handler and feed its own result to both readers, so a refusal can never
+ * read as success and a restore summary is parsed from production text.
  */
 
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import type { Context } from '@deepseek-ai/cordis'
 
 import { apply } from '../src/index.ts'
-import { classifyCommandRun } from '../src/client/command-run.ts'
+import { classifyCommandRun, commandRunText } from '../src/client/command-run.ts'
+import { parseRestoreSummary } from '../src/protocol.ts'
+import { TurnCapture } from '../src/record.ts'
+import type { StoreConfig } from '../src/snapshot.ts'
+import {
+  createFakeContext, createLoop, runRedo, StubSession,
+  type StubEvent,
+} from './support/fake-loop.ts'
 
 // ---------------------------------------------------------------------------
 // The mapping itself
@@ -32,7 +44,7 @@ test('a successful handler is the only shape that refills the composer', () => {
 })
 
 test('a handler refusal is reported with the host text it came with', () => {
-  const text = 'redo: the session is still generating; retract once the turn has ended'
+  const text = 'redo: the session is still answering; retract once the turn has ended'
   assert.deepEqual(
     classifyCommandRun({ ok: true, value: { result: { kind: 'error', text } } }),
     { ok: false, code: 'rejected', message: text },
@@ -50,65 +62,137 @@ test('a transport failure carries the RPC message', () => {
   )
 })
 
+test('the handler text is readable on both outcomes', () => {
+  assert.equal(commandRunText({ ok: true, value: { result: { kind: 'success', text: 'redo: restored 1, removed 0, skipped 0' } } }),
+    'redo: restored 1, removed 0, skipped 0')
+  assert.equal(commandRunText({ ok: true, value: { result: { kind: 'error', text: 'nope' } } }), 'nope')
+  assert.equal(commandRunText({ ok: true, value: undefined }), undefined)
+  assert.equal(commandRunText({ ok: false, error: { message: 'down' } }), undefined)
+})
+
 // ---------------------------------------------------------------------------
 // The bridge: the real /redo handler's own result
 // ---------------------------------------------------------------------------
 
-/** Minimal stand-in for the agent's session: only what `/redo` touches. */
-function fakeSession(nodes: readonly number[], events: ReadonlyMap<number, unknown>) {
-  const appends: string[] = []
-  return {
-    appends,
-    surface: { nodes },
-    eventAt(seq: number) { return events.get(seq) },
-    append(type: string) { appends.push(type) },
+/** One answered Turn, so a target exists. */
+function storedLog(): StubEvent[] {
+  const events: StubEvent[] = []
+  const push = (type: string, data: unknown, extra: Omit<Partial<StubEvent>, 'seq'> = {}): void => {
+    events.push({ seq: events.length, time: 1, type, data, ...extra })
   }
+  push('turn/start', { turn: 1 })
+  push('step/start', { turn: 1, step: 1 })
+  push('system/message', {
+    turn: 1,
+    step: 1,
+    message: { id: 'head', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'system' }] },
+  }, { surfaceOp: 'append' })
+  push('user/message', {
+    turn: 1,
+    step: 1,
+    role: 'user',
+    content: [{ type: 'text', text: 'first' }],
+    source: { kind: 'user', rpcId: 'first-rpc' },
+  }, { surfaceOp: 'append' })
+  push('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', source: { kind: 'assistant' }, content: [{ type: 'text', text: 'answer' }] },
+  }, { surfaceOp: 'append' })
+  push('step/end', { turn: 1, step: 1 })
+  push('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return events
 }
 
-/**
- * Run the real `/redo` handler once against a session whose surface holds
- * `nodes` (after the optional `mutate`).
- * @param mutate - rewrite the surface before the click, as another window would.
- * @returns the handler's normalized result, untouched.
- */
-async function runRedoUntilSettled(mutate?: (nodes: number[]) => void): Promise<{ kind: string, text?: string }> {
-  const registered = new Map<string, { handler: (invocation: unknown) => unknown }>()
-  const ctx = {
-    commands: { register: (command: never) => { registered.set((command as { name: string }).name, command as never); return () => {} } },
-    on: () => () => {},
-    effect: (factory: () => unknown) => { factory() },
-  }
-  apply(ctx as unknown as Context)
-
-  const command = registered.get('redo')
-  assert.ok(command !== undefined, 'the /redo command was not registered')
-  const nodes = [1, 9]
-  mutate?.(nodes)
-  const session = fakeSession(nodes, new Map([[9, { type: 'user/message', data: { source: { kind: 'user' } } }]]))
-  // The handler awaits the snapshot probe, so a caller must await it too.
-  return await command.handler({
-    agent: { session },
-    rawInput: '9',
-    commandId: 'test',
-    attachments: [],
-    signal: new AbortController().signal,
-  }) as { kind: string, text?: string }
+/** Install the plugin over one temp home and a loop over a fresh session. */
+function harness(root: string) {
+  const services = new Map<string, unknown>([
+    ['dshHomePath', (...segments: string[]) => join(root, ...segments)],
+    ['fs', { processPath: (target: { path?: string }) => target.path }],
+  ])
+  const { context, dispatch, commands } = createFakeContext(services)
+  apply(context as unknown as Context)
+  const session = new StubSession('session-command', storedLog())
+  const loop = createLoop(session, dispatch, { lastTurn: 1 })
+  return { commands, session, loop }
 }
 
 test("the plugin's own refusal never reaches the composer as success", async () => {
-  // The target left the context (another window rewrote the session): the Host
-  // refuses the arm, and the composer must stay exactly as it was.
-  const result = await runRedoUntilSettled(nodes => { nodes.splice(1, 1) })
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-command-'))
+  try {
+    const { commands, session, loop } = harness(root)
+    // Another window retracted meanwhile: the surface no longer holds seq 3.
+    const nodes = session.surface.nodes as number[]
+    nodes.splice(1, 1)
 
-  assert.equal(result.kind, 'error', 'the host must refuse a target that left the context')
-  const verdict = classifyCommandRun({ ok: true, value: { result } as never })
-  assert.equal(verdict.ok, false, 'a refusal must never refill the composer')
-  assert.equal(verdict.ok === false && verdict.message, result.text)
+    const result = await runRedo(commands, loop.agent, '3')
+
+    assert.equal(result.kind, 'error', 'the host must refuse a target that left the context')
+    const verdict = classifyCommandRun({ ok: true, value: { result } as never })
+    assert.equal(verdict.ok, false, 'a refusal must never refill the composer')
+    assert.equal(verdict.ok === false && verdict.message, result.text)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
-test('a legal target settles as success', async () => {
-  const result = await runRedoUntilSettled()
+test('a legal target settles as success and reports the replacement', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-command-'))
+  try {
+    const { commands, session, loop } = harness(root)
 
-  assert.equal(result.kind, 'success')
-  assert.deepEqual(classifyCommandRun({ ok: true, value: { result } as never }), { ok: true })
+    const result = await runRedo(commands, loop.agent, '3')
+
+    assert.equal(result.kind, 'success')
+    assert.deepEqual(classifyCommandRun({ ok: true, value: { result } as never }), { ok: true })
+    assert.equal(typeof result.sourceEventSeq, 'number')
+    assert.equal(session.events[result.sourceEventSeq as number]?.type, 'system/message')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a restore-only run reports counts the client can read', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-command-counts-'))
+  try {
+    const file = join(root, 'code.js')
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    await writeFile(file, 'original')
+    const capture = new TurnCapture(config, 'session-command', 1, () => {})
+    capture.capture(file)
+    await capture.settled()
+    await capture.close()
+    await writeFile(file, 'written by turn 1')
+    const { commands, loop } = harness(root)
+    const before = loop.session.events.length
+
+    const result = await runRedo(commands, loop.agent, '3 restore')
+
+    assert.equal(result.kind, 'success', result.text)
+    assert.deepEqual(parseRestoreSummary(commandRunText({ ok: true, value: { result } as never })), {
+      restored: 1, removed: 0, skipped: 0,
+    })
+    assert.deepEqual(loop.session.events.slice(before), [], 'restore-only must not touch the log')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a refused restore keeps the host reason intact', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-command-nofiles-'))
+  try {
+    const { commands, loop } = harness(root)
+
+    const result = await runRedo(commands, loop.agent, '3 restore')
+
+    assert.equal(result.kind, 'error')
+    assert.match(result.text ?? '', /no file snapshots/)
+    // The client must show that reason rather than a generic "no such command".
+    const verdict = classifyCommandRun({ ok: true, value: { result } as never })
+    assert.equal(verdict.ok, false)
+    assert.equal(verdict.ok === false && verdict.code, 'rejected')
+    assert.equal(verdict.ok === false && verdict.message, result.text)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

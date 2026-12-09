@@ -1,0 +1,1740 @@
+{
+  "events": [
+    {
+      "type": "turn/start",
+      "seq": 9,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 10
+    },
+    {
+      "type": "step/start",
+      "seq": 11,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "system/message",
+      "seq": 12,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "message": {
+          "content": [
+            {
+              "type": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 13,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 14,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 15,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 16,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 17,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 18
+    },
+    {
+      "type": "request/context",
+      "seq": 19
+    },
+    {
+      "type": "session/title",
+      "seq": 20
+    },
+    {
+      "type": "session/title-llm-request",
+      "seq": 21
+    },
+    {
+      "type": "session/title",
+      "seq": 22
+    },
+    {
+      "type": "assistant/message",
+      "seq": 23,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 24,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "goal/change",
+      "seq": 25
+    },
+    {
+      "type": "tool/result",
+      "seq": 26,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 27,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 28,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 29,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 30,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "todo/write",
+      "seq": 31
+    },
+    {
+      "type": "tool/result",
+      "seq": 32,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 33,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 34,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 35,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 36,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 37,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 38,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 39,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 40,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 41,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 42,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 43,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 44,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "system/message",
+      "seq": 45,
+      "surfaceOp": {
+        "op": "replace",
+        "startSeq": 12,
+        "endSeq": 12
+      },
+      "data": {
+        "turn": 1,
+        "step": 5,
+        "message": {
+          "content": [
+            {
+              "type": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "request/header",
+      "seq": 46
+    },
+    {
+      "type": "developer/message",
+      "seq": 47,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 48,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 49,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 50,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 51,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 52,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 53,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 54,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 55,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 56,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 57,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 58,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 59,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 60,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 61,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 62,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 63,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 64,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 65,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "subagent/catalog",
+      "seq": 66
+    },
+    {
+      "type": "tool/result",
+      "seq": 67,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 68,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 69,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 70,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 71,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "subagent/catalog",
+      "seq": 72
+    },
+    {
+      "type": "tool/result",
+      "seq": 73,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 74,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 75,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 76,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 77,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 78,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 79,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 80,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 81,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 82,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 83,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 84,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 85,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 86
+    },
+    {
+      "type": "tool/result",
+      "seq": 87,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 88,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 89
+    },
+    {
+      "type": "step/start",
+      "seq": 90,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 91,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "assistant/message",
+      "seq": 92,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 93,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 94,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 95,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 96,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 97
+    },
+    {
+      "type": "assistant/message",
+      "seq": 98,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 99,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 100,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 101,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 102
+    },
+    {
+      "type": "step/start",
+      "seq": 103,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 104,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "assistant/message",
+      "seq": 105,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 106,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 107,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 108,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 109,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 110,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 111,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 112,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 113,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 114,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 115,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 116,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 117,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 118
+    },
+    {
+      "type": "turn/start",
+      "seq": 119,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 120
+    },
+    {
+      "type": "step/start",
+      "seq": 121,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 122,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 123
+    },
+    {
+      "type": "assistant/message",
+      "seq": 124,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 125,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 126,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 127,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 128,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 129,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 130,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 131,
+      "data": {
+        "turn": 2,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 132
+    },
+    {
+      "type": "turn/start",
+      "seq": 133,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 134
+    },
+    {
+      "type": "step/start",
+      "seq": 135,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 136,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 137,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 138
+    },
+    {
+      "type": "assistant/message",
+      "seq": 139,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 140,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 141,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 142,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 143,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 144,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 145,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 146,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 147,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 148,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 149,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 150,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 151,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 152,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 153,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 154,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 155,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 156,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 157,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 158,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 159,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 160,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 161,
+      "data": {
+        "turn": 3,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 162
+    },
+    {
+      "type": "turn/start",
+      "seq": 163,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 164
+    },
+    {
+      "type": "step/start",
+      "seq": 165,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 166,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 167
+    },
+    {
+      "type": "assistant/message",
+      "seq": 168,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 169,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 170,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 171,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 172,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 173,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 174,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 175,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 176,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 177,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 178,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 179,
+      "data": {
+        "turn": 4
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 180,
+      "data": {
+        "turn": 4,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 181
+    },
+    {
+      "type": "turn/start",
+      "seq": 182,
+      "data": {
+        "turn": 5
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 183
+    },
+    {
+      "type": "step/start",
+      "seq": 184,
+      "data": {
+        "turn": 5
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 185,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 186
+    },
+    {
+      "type": "assistant/message",
+      "seq": 187,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 5
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 188,
+      "data": {
+        "turn": 5
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 189,
+      "data": {
+        "turn": 5,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 190
+    },
+    {
+      "type": "turn/start",
+      "seq": 191,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 192
+    },
+    {
+      "type": "step/start",
+      "seq": 193,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 194,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 195
+    },
+    {
+      "type": "assistant/message",
+      "seq": 196,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 197,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 198,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 199,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 200,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 201,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 202,
+      "data": {
+        "turn": 6
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 203,
+      "data": {
+        "turn": 6,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 204
+    },
+    {
+      "type": "turn/start",
+      "seq": 205,
+      "data": {
+        "turn": 7
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 206
+    },
+    {
+      "type": "step/start",
+      "seq": 207,
+      "data": {
+        "turn": 7
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 208,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 209
+    },
+    {
+      "type": "assistant/message",
+      "seq": 210,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 7
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 211,
+      "data": {
+        "turn": 7
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 212,
+      "data": {
+        "turn": 7,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 213
+    },
+    {
+      "type": "turn/start",
+      "seq": 214,
+      "data": {
+        "turn": 8
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 215
+    },
+    {
+      "type": "step/start",
+      "seq": 216,
+      "data": {
+        "turn": 8
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 217,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 218
+    },
+    {
+      "type": "assistant/message",
+      "seq": 219,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 8
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 220,
+      "data": {
+        "turn": 8
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 221,
+      "data": {
+        "turn": 8,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 222
+    },
+    {
+      "type": "turn/start",
+      "seq": 223,
+      "data": {
+        "turn": 9
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 224
+    },
+    {
+      "type": "step/start",
+      "seq": 225,
+      "data": {
+        "turn": 9
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 226,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 227
+    },
+    {
+      "type": "assistant/message",
+      "seq": 228,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 9
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 229,
+      "data": {
+        "turn": 9
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 230,
+      "data": {
+        "turn": 9,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "goal/change",
+      "seq": 231
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 232
+    },
+    {
+      "type": "turn/start",
+      "seq": 233,
+      "data": {
+        "turn": 10
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 234
+    },
+    {
+      "type": "step/start",
+      "seq": 235,
+      "data": {
+        "turn": 10
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 236,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "assistant/message",
+      "seq": 237,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 10
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 238,
+      "data": {
+        "turn": 10
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 239,
+      "data": {
+        "turn": 10,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    {
+      "type": "goal/change",
+      "seq": 240
+    },
+    {
+      "type": "command/run",
+      "seq": 241
+    },
+    {
+      "type": "command/done",
+      "seq": 242
+    },
+    {
+      "type": "model/selection",
+      "seq": 243
+    },
+    {
+      "type": "model/selection",
+      "seq": 244
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 245
+    },
+    {
+      "type": "turn/start",
+      "seq": 246,
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 247
+    },
+    {
+      "type": "step/start",
+      "seq": 248,
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "system/message",
+      "seq": 249,
+      "surfaceOp": {
+        "op": "replace",
+        "startSeq": 13,
+        "endSeq": 237
+      },
+      "data": {
+        "turn": 11,
+        "step": 1,
+        "message": {
+          "content": []
+        }
+      }
+    },
+    {
+      "type": "system/message",
+      "seq": 250,
+      "surfaceOp": {
+        "op": "replace",
+        "startSeq": 45,
+        "endSeq": 45
+      },
+      "data": {
+        "turn": 11,
+        "step": 1,
+        "message": {
+          "content": [
+            {
+              "type": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 251,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 252,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "user/message",
+      "seq": 253,
+      "surfaceOp": "append"
+    },
+    {
+      "type": "request/header",
+      "seq": 254
+    },
+    {
+      "type": "request/context",
+      "seq": 255
+    },
+    {
+      "type": "assistant/message",
+      "seq": 256,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 257,
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "job/registered",
+      "seq": 258
+    },
+    {
+      "type": "job/settled",
+      "seq": 259
+    },
+    {
+      "type": "tool/result",
+      "seq": 260,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "tool/call",
+      "seq": 261,
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 262,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "step/end",
+      "seq": 263,
+      "data": {
+        "turn": 11
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 264,
+      "data": {
+        "turn": 11,
+        "reason": {
+          "kind": "aborted",
+          "reason": {
+            "kind": "user"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -7,6 +7,84 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This plugin talks to a host that has no compatibility shims, so the DSH version each release was
 built against is recorded alongside it.
 
+## [Unreleased]
+
+Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); verified on the packaged `0.2.2-rc.5`.
+
+### Changed
+
+- **Retracting is now immediate and permanent.** `编辑重发` was a two-step dance: clicking it only *armed*
+  the host for five minutes, hid the row locally, and put the text back in the composer — the conversation
+  was actually rewritten by whatever the user sent next. If they changed their mind, the message came back
+  five minutes later, and the model still had it. `撤回` now rewrites the conversation *when you click it*:
+  the row, its answer, its tool cards and every later Turn leave the transcript and cannot come back, with
+  or without a reload.
+
+  Under the hood the command asks the loop for one turn instead of opening one itself: it queues a private
+  sentinel message through `agent.followup`, `agent/pre-step` enters that turn with the sentinel alone,
+  `agent/request` writes the surface replacement while the step is open and then cancels the turn with
+  `dsh-redo/retract`. The sentinel never lands, no model request is made, no error card appears, and the
+  turn closes `aborted`. The command waits for that turn before reporting success, so the click's outcome
+  is already durable when the UI hears about it.
+
+- **The action row is `复制 / 重新生成 / 撤回`.** 撤回 always asks first, because it is irreversible; when
+  the target Turn (or any Turn after it) changed files the confirmation offers `取消 / 仅撤回对话 /
+  仅恢复文件 / 撤回并恢复文件` and states that terminal-command edits cannot be restored. A successful
+  retraction puts the original text and images straight back into the composer — and **moves the keyboard
+  there with it**, so the next keystroke lands at the end of what was restored instead of needing a click.
+  The retract action's icon is a **rewind arrow** rather than a bin: the click returns the conversation to
+  before that message, and a bin read as "delete this one message".
+
+- **A refused file restore no longer leaves an empty `aborted` turn behind.** The strict restore is now
+  pre-checked *before* the loop is asked for a turn: a Turn with no snapshots (files changed by a terminal
+  command), an oversized file, a symlink or a missing copy returns an error without writing a single event.
+  The plan decided by that pre-check is the one the retraction applies, so each snapshot copy is classified
+  once instead of twice.
+
+- **`重新生成并恢复文件` runs the real restore first.** The click now calls `/redo <seq> files` — the one
+  place a strict restore exists — and sends the regenerated message only after it succeeded, as an ordinary
+  prompt. A restore that cannot happen reports inline, leaves the conversation and the files untouched, and
+  sends nothing, instead of logging a warning and handing the message to the model anyway. If the send
+  itself then fails, the content the retraction already removed is handed back to the composer as drafts.
+  Regenerating *without* the file restore keeps its one-turn fast path (`redo:<seq>:<uuid>`).
+
+### Fixed
+
+- **Restoring files covers every Turn the retraction removes, not just the target's.** Retracting from an
+  early message used to leave the later Turns' edits in the workspace. The snapshots of the target Turn and
+  every later Turn are now merged (earliest pre-state per path) and applied in one pass, so files a later
+  Turn created are deleted and files it edited get their old bytes back.
+- **A file restore that cannot fully succeed refuses the retraction instead of half-doing it.**
+  `planRestore` classifies every path without writing, so an oversized file, a symlink or a missing copy is
+  detected *before* the workspace is touched — and, since this release, before a turn is opened at all. A
+  write-time failure also refuses. The conversation keeps its messages and the reason comes back to the row.
+  Restore-only stays best-effort, because it changes nothing else and its report is visible.
+- **Silent partial rewinds are gone from the retry path.** The prompt request id no longer carries a
+  `files:` word, so the Host has no second, laxer restore to fall back on; the only way to regenerate with
+  a file restore is the pre-checked command above.
+- **Turns changed by terminal commands are reported, not faked.** A Turn whose files were changed by a shell
+  command has no snapshot at all; the command now says exactly that instead of "restored 0 files" or a
+  misleading "the retract command is not registered".
+- **`仅恢复文件` shows what it did.** The handler's counts (`restored / removed / skipped`) are parsed off the
+  command result and shown inline for a few seconds; failures pass the host's own reason through instead of
+  being flattened into "command not mounted".
+- **`之后还有 N 轮` counts Turns, not bubbles.** A goal round or a notice-woken Turn renders no user bubble,
+  so a session that continued with nine goal rounds reported `0` and retracted without asking. The count is
+  now read off the event window and includes every Turn that is still visible.
+- **A retraction hiding pass that duplicated work was removed.** There were two `useLayoutEffect`s hiding
+  Turns with the same reference counting; the `hidden`-gated one also depended on `retractionTurns`. There is
+  now one effect keyed on the derived hidden-Turn table plus the feed revision, and the command-card effect
+  re-runs when the log changes.
+- **Image drafts no longer leak when a retraction is refused.** The bytes are still read (and validated)
+  before the command, but `createDrafts` now runs only after the host accepted the retraction.
+- **A concurrent retention sweep can no longer delete another Session's in-flight snapshot copies.** The
+  sweep decides what to keep from the indexes on disk, and a Turn still running has none, so every live
+  `TurnCapture`'s already-written digests are passed in as a protection set. A Session whose indexes were all
+  swept also loses its own directory now — the check was global instead of per Session.
+- **Dead code removed:** the host-side `armed` latch, `ARM_TTL_MS`, `/redo off`, and the client's `PENDING` /
+  `PENDING_TTL_MS` / `isPendingSeq` / `markPending`, all of which existed only to hold a retraction open until
+  the next send.
+
 ## [0.5.0] - 2026-12-03
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); audited against `0.2.2-rc.5` and the unreleased

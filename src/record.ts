@@ -15,6 +15,10 @@
  * because later writes in the same Turn would otherwise overwrite the value the
  * restore needs.
  *
+ * The Turns *after* the target one are retracted too, so their own work has to
+ * be undone as well: {@link readSnapshotRange} lists them and `restore.ts`
+ * merges them into the one state the rewind goes back to.
+ *
  * @module dsh-redo/record
  */
 
@@ -111,6 +115,27 @@ export class TurnCapture {
   /** Resolves once every capture that started before this call has settled. */
   async settled(): Promise<void> {
     await Promise.all([...this.pending])
+  }
+
+  /**
+   * Digests of the copies this Turn holds.
+   *
+   * The index that names them only exists once the Turn closes, so a sweep that
+   * runs while the Turn is still open would find no reference to them; this set
+   * is how the caller tells the sweep to leave them alone. Only `file` sides
+   * carry bytes — an `absent` or masked side protects nothing.
+   *
+   * A capture still in flight contributes nothing: its digest is computed from
+   * bytes this recorder has not read back yet.
+   *
+   * @returns the digests captured so far, as a snapshot of the current set.
+   */
+  capturedDigests(): ReadonlySet<string> {
+    const digests = new Set<string>()
+    for (const side of this.sides.values()) {
+      if (side.kind === 'file') digests.add(side.digest)
+    }
+    return digests
   }
 
   /**
@@ -214,17 +239,48 @@ export async function listSessions(config: StoreConfig): Promise<string[]> {
   }
 }
 
+/**
+ * Read every stored snapshot from `fromTurn` onwards, ascending.
+ *
+ * Retracting an earlier message retracts every Turn after it, so the state to
+ * put back is each of those Turns' pre-states merged in Turn order; this is
+ * where that list comes from. Turns without an index are skipped rather than
+ * padded: a Turn that changed no files has no state to merge, and a sweep that
+ * runs between the listing and the read legitimately removes one.
+ *
+ * @param config - store root.
+ * @param sessionId - owning Session.
+ * @param fromTurn - first Turn number to include.
+ * @returns the stored snapshots, ascending by Turn.
+ */
+export async function readSnapshotRange(
+  config: StoreConfig,
+  sessionId: string,
+  fromTurn: number,
+): Promise<StoredSnapshot[]> {
+  const snapshots: StoredSnapshot[] = []
+  for (const turn of await listTurns(config, sessionId)) {
+    if (turn < fromTurn) continue
+    const stored = await readTurnSnapshot(config, sessionId, turn)
+    if (stored !== undefined) snapshots.push(stored)
+  }
+  return snapshots
+}
+
 /** What one retention sweep removed and what it kept. */
 export interface SweepReport {
   /** Turn indexes deleted because the Session held more than the configured count. */
   readonly expiredTurns: number
   /** Turn indexes deleted because the Session had not been written to for longer than the configured age. */
   readonly agedTurns: number
-  /** Content copies no surviving index references, deleted last. */
+  /** Content copies nothing still holds, deleted last. */
   readonly orphanCopies: number
-  /** Digests that remain reachable from a surviving index. */
+  /** Digests the sweep left in place: those a surviving index or a live capture still names. */
   readonly keptDigests: number
 }
+
+/** The empty protection set, shared so the default costs no allocation. */
+const NO_DIGESTS: ReadonlySet<string> = new Set()
 
 /**
  * Enforce the retention policy.
@@ -235,6 +291,12 @@ export interface SweepReport {
  * the indexes, from what the survivors actually reference, so a digest shared
  * by an expired Turn and a surviving one is never deleted.
  *
+ * Each Session's directory is judged on **its own** surviving indexes. The
+ * survivor set also holds every other Session's files, so asking whether *it* is
+ * empty makes a Session's directory depend on who else happens to be on disk:
+ * a Session that lost every Turn then keeps its (empty) directory whenever some
+ * other Session still has one.
+ *
  * A missing timestamp is treated as "just written": sweeping it away would lose
  * a snapshot the user can still reach, and the next sweep with a real mtime will
  * collect it.
@@ -242,12 +304,17 @@ export interface SweepReport {
  * @param config - store root.
  * @param policy - the resolved retention settings.
  * @param now - epoch milliseconds, injected so the sweep is testable.
+ * @param keep - digests a live in-memory capture still holds. A Turn writes its
+ *   index only when it closes, so a sweep can run while copies exist that
+ *   nothing on disk names yet; they are unioned into the keep set, because
+ *   deleting one turns the rewind of the running Turn into a no-op.
  * @returns what the sweep removed.
  */
 export async function sweepRetention(
   config: StoreConfig,
   policy: { readonly keepTurns: number, readonly keepDays: number },
   now: number = Date.now(),
+  keep: ReadonlySet<string> = NO_DIGESTS,
 ): Promise<SweepReport> {
   const cutoff = now - policy.keepDays * 24 * 60 * 60 * 1000
   const survivors = new Set<string>()
@@ -265,6 +332,8 @@ export async function sweepRetention(
     const newest = turns[turns.length - 1] as number
     const keepFrom = newest - policy.keepTurns + 1
     let lastWrite = 0
+    /** Indexes of *this* Session that survive, so its directory is judged on them alone. */
+    const kept: string[] = []
     for (const turn of turns) {
       const file = indexPath(config, sessionId, turn)
       let modified = now
@@ -275,36 +344,37 @@ export async function sweepRetention(
       }
       lastWrite = Math.max(lastWrite, modified)
       if (turn >= keepFrom) {
-        survivors.add(file)
+        kept.push(file)
         continue
       }
       await rm(file, { force: true })
       expiredTurns += 1
     }
     if (lastWrite > 0 && lastWrite < cutoff) {
-      for (const turn of turns) {
-        const file = indexPath(config, sessionId, turn)
-        if (!survivors.has(file)) continue
+      for (const file of kept) {
         await rm(file, { force: true })
-        survivors.delete(file)
         agedTurns += 1
       }
+      kept.length = 0
     }
-    if (survivors.size === 0) await rm(directory, { recursive: true, force: true }).catch(() => {})
+    for (const file of kept) survivors.add(file)
+    if (kept.length === 0) await rm(directory, { recursive: true, force: true }).catch(() => {})
   }
 
-  // Copies last, from what the surviving indexes reference.
-  const digests = new Set<string>()
+  // Copies last, from what the surviving indexes reference plus what a live
+  // capture cannot name on disk yet.
+  const referenced = new Set<string>()
   for (const file of survivors) {
     try {
       const stored = JSON.parse(await readFile(file, 'utf8')) as StoredSnapshot
       for (const entry of stored.entries) {
-        if (entry.side.kind === 'file') digests.add(entry.side.digest)
+        if (entry.side.kind === 'file') referenced.add(entry.side.digest)
       }
     } catch {
       // An unreadable index keeps no copy alive; its bytes go in this sweep.
     }
   }
-  const orphanCopies = await sweepObjects(config, digests)
-  return { expiredTurns, agedTurns, orphanCopies, keptDigests: digests.size }
+  const protectedDigests = new Set([...referenced, ...keep])
+  const orphanCopies = await sweepObjects(config, protectedDigests)
+  return { expiredTurns, agedTurns, orphanCopies, keptDigests: protectedDigests.size }
 }

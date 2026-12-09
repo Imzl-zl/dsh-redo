@@ -11,17 +11,27 @@
  * bounds how far back a rewind reaches, `keepDays` bounds how long a Session
  * nobody reopened stays. A shared digest must survive while any live index still
  * names it, which is why copies are swept last, from the survivors.
+ *
+ * Two things are also pinned because they are the failure modes a sweep has that
+ * no test of the policy itself would catch:
+ *
+ * - a Session is judged on **its own** surviving indexes. The survivor set also
+ *   holds every other Session's files, so consulting its size made an emptied
+ *   Session's fate depend on who else was on disk;
+ * - a digest held by a Turn that has **not closed yet** is protected through
+ *   `keep`. Its index is written when the Turn ends, so the sweep can run in the
+ *   window where the copy exists but nothing on disk names it.
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { resolveConfig, Config } from '../src/index.ts'
-import { listTurns, readTurnSnapshot, sweepRetention, TurnCapture } from '../src/record.ts'
-import type { StoreConfig } from '../src/snapshot.ts'
+import { listSessions, listTurns, readTurnSnapshot, sweepRetention, TurnCapture } from '../src/record.ts'
+import { capturePath, readCopy, type StoreConfig } from '../src/snapshot.ts'
 
 /** A throwaway store for one test. */
 async function store(): Promise<{ config: StoreConfig, cleanup: () => Promise<void> }> {
@@ -126,6 +136,84 @@ test('a copy no surviving index references is collected', async () => {
     assert.equal(report.expiredTurns, 1)
     assert.equal(report.orphanCopies, 1, 'the expired turn owned the only reference')
     assert.equal(report.keptDigests, 1)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a copy a live capture still holds survives a sweep with no index on disk', async () => {
+  const f = await store()
+  const sources = await mkdtemp(join(tmpdir(), 'dsh-redo-retention-live-'))
+  try {
+    const live = join(sources, 'live.txt')
+    const stale = join(sources, 'stale.txt')
+    await writeFile(live, 'live bytes')
+    await writeFile(stale, 'stale bytes')
+
+    // A Turn in flight: captured, index not written yet, because the index only
+    // appears when the Turn closes.
+    const capture = new TurnCapture(f.config, 'session-live', 1, () => {})
+    capture.capture(live)
+    await capture.settled()
+    // A copy whose Turn was already swept: nothing references this digest.
+    const orphan = await capturePath(stale, f.config)
+    assert.equal(orphan.ok, true)
+    if (!orphan.ok || orphan.side.kind !== 'file') assert.fail('expected a stored copy')
+    assert.deepEqual(await listTurns(f.config, 'session-live'), [], 'the live Turn has no index on disk')
+
+    const report = await sweepRetention(
+      f.config,
+      { keepTurns: 100, keepDays: 3650 },
+      Date.now(),
+      capture.capturedDigests(),
+    )
+    assert.equal(report.orphanCopies, 1, 'only the unreferenced copy goes')
+    assert.equal(report.keptDigests, 1)
+    const digests = capture.capturedDigests()
+    assert.equal(digests.size, 1)
+    const digest = [...digests][0] as string
+    assert.equal(await readFile(join(f.config.root, 'objects', digest), 'utf8'), 'live bytes')
+    await assert.rejects(readCopy(orphan.side, f.config), { code: 'ENOENT' }, 'an unprotected copy is still collected')
+  } finally {
+    await f.cleanup()
+    await rm(sources, { recursive: true, force: true })
+  }
+})
+
+test('a Session that lost every Turn loses only its own directory', async () => {
+  const f = await store()
+  try {
+    // The surviving Session is created first and named to sort first: the sweep
+    // walks Sessions in readdir order, and the old check only misfired when an
+    // emptied Session came after a surviving one, so both name order and
+    // creation order have to put it there.
+    await recordTurn(f.config, 1, 'kept bytes', 'session-a-keep')
+    await recordTurn(f.config, 2, 'kept newer bytes', 'session-a-keep')
+    await recordTurn(f.config, 1, 'dropped bytes', 'session-z-drop')
+
+    // Age one Session past `keepDays`. Only the age bound can empty a Session
+    // holding a single Turn, so the clock is moved on disk, not in the argument:
+    // both Sessions must see the same `now` for the test to mean anything.
+    const aged = join(f.config.root, 'index', encodeURIComponent('session-z-drop'), '1.json')
+    const old = new Date(Date.now() - 200 * 24 * 60 * 60 * 1000)
+    await utimes(aged, old, old)
+
+    const report = await sweepRetention(f.config, { keepTurns: 100, keepDays: 30 })
+    assert.equal(report.agedTurns, 1, 'the idle Session is released')
+    assert.deepEqual(await listSessions(f.config), ['session-a-keep'], 'the emptied directory is gone')
+    assert.equal(report.orphanCopies, 1, 'the released Session\'s copy leaves with it')
+
+    // The untouched Session still has its indexes and every byte they name.
+    assert.deepEqual(await listTurns(f.config, 'session-a-keep'), [1, 2])
+    for (const turn of [1, 2]) {
+      const stored = await readTurnSnapshot(f.config, 'session-a-keep', turn)
+      assert.ok(stored !== undefined)
+      const side = stored.entries[0]?.side
+      assert.equal(side?.kind, 'file')
+      if (side?.kind !== 'file') assert.fail(`turn ${turn} lost its copy reference`)
+      assert.equal((await readCopy(side, f.config)).toString(), turn === 1 ? 'kept bytes' : 'kept newer bytes')
+    }
+    assert.equal(report.keptDigests, 2)
   } finally {
     await f.cleanup()
   }

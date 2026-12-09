@@ -7,6 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This plugin talks to a host that has no compatibility shims, so the DSH version each release was
 built against is recorded alongside it.
 
+## [0.6.1] - 2026-12-09
+
+Built against DSH `0.2.2-rc.2` (cordis `4.1.0`).
+
+### Fixed
+
+- **A retraction went on screen only after the Session was reopened.** Closing a
+  view releases the Session, and the controller then destroys its `eventSource`
+  and running-state store; reopening mints a **new** Session with a new pair. The
+  plugin cached one feed per Session id and subscribed only "until it had a
+  subscription", so after a reopen it kept listening to the destroyed window:
+  the Host wrote the replacement, the new window published it, and nothing
+  republished the hidden-Turn table — the message, its error row and the `redo`
+  card stayed on screen until some unrelated remount happened to re-read the
+  window (which is why switching away and back "fixed" it). One watch per
+  Session now compares the binding's identity and re-takes both the event-window
+  and the running-state subscription whenever the Host replaces the generation,
+  so the row reacts to the retraction that just landed.
+
 ## [0.6.0] - 2026-12-09
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); verified on the packaged `0.2.2-rc.5`, and both ends of
@@ -405,7 +424,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.3...v0.4.4

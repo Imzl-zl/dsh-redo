@@ -308,6 +308,14 @@ function unmarkTurn(flow: Element, turn: string): void {
   }
 }
 
+/** One Session's live binding generation, as the row caches need to see it. */
+interface BindingWatch {
+  /** The binding published right now, or undefined while nothing retains it. */
+  readonly current: () => ClientBinding | undefined
+  /** Observe a generation change: a release, or a fresh re-materialization. */
+  readonly subscribe: (listener: () => void) => () => void
+}
+
 /** One Session's shadowed-set feed, identity-stable so every row shares it. */
 interface RangeFeed {
   /** Subscribe to shadowed-set changes. */
@@ -1064,11 +1072,20 @@ const CSS = `
  * the Session controller's client service, whose `binding()` this face names.
  */
 interface ClientSessionsFace {
-  binding(id: SessionId): {
-    readonly session: SessionFace
-    /** Loaded event window: where a retraction's shadowed interval is durable. */
-    readonly eventSource: SessionEventSource
-  } | undefined
+  binding(id: SessionId): ClientBinding | undefined
+  /**
+   * Observe one Session's retention.
+   *
+   * The controller drops a Session — and with it its event window and its
+   * running-state store — the moment the last view releases it, and mints a new
+   * one when a view comes back. This is the Host's own publication of that
+   * lifetime, so it is the one place that learns a cached subscription died with
+   * its generation.
+   */
+  retainInfo(id: SessionId): {
+    readonly getSnapshot: () => unknown
+    readonly subscribe: (listener: () => void) => () => void
+  }
   /**
    * Borrow the live Agent scope of one retained Session.
    *
@@ -1076,6 +1093,13 @@ interface ClientSessionsFace {
    * it is the only way to reach the composer's own `SessionInput`.
    */
   scope(id: SessionId): Context | undefined
+}
+
+/** One live Session binding: its running-state store and its loaded event window. */
+type ClientBinding = {
+  readonly session: SessionFace
+  /** Loaded event window: where a retraction's shadowed interval is durable. */
+  readonly eventSource: SessionEventSource
 }
 
 /**
@@ -1168,6 +1192,38 @@ export function apply(ctx: Context): void {
     return () => { style.remove() }
   }, 'dsh-redo: styles')
 
+  // Per-Session caches below are keyed by Session id, but nothing the Host gives
+  // this plugin is stable across a Session's lifetime: closing a view releases
+  // the Session, and reopening it re-materializes a **new** Session object with a
+  // new event window and a new running-state store. One watch per Session is the
+  // single place that notices that replacement, so every cached subscription is
+  // re-taken instead of listening to a corpse.
+  const bindingWatches = new Map<string, BindingWatch>()
+  /** Every subscription this plugin takes, torn down with the plugin. */
+  const watchStops: (() => void)[] = []
+  const bindingWatch = (id: string): BindingWatch => {
+    const existing = bindingWatches.get(id)
+    if (existing !== undefined) return existing
+    let current = clientSessions(ctx).binding(id as SessionId)
+    const listeners = new Set<() => void>()
+    const sync = (): void => {
+      const next = clientSessions(ctx).binding(id as SessionId)
+      if (next === current) return
+      current = next
+      for (const listener of [...listeners]) listener()
+    }
+    watchStops.push(clientSessions(ctx).retainInfo(id as SessionId).subscribe(sync))
+    const watch: BindingWatch = {
+      current: () => current,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    }
+    bindingWatches.set(id, watch)
+    return watch
+  }
+
   // Identity-stable running source per Session, so every row shares one
   // subscription instead of resubscribing on each render.
   const runningSources = new Map<string, {
@@ -1177,10 +1233,29 @@ export function apply(ctx: Context): void {
   const runningSource = (id: string) => {
     const existing = runningSources.get(id)
     if (existing !== undefined) return existing
-    const resolve = () => clientSessions(ctx).binding(id as SessionId)?.session
+    const watch = bindingWatch(id)
+    const listeners = new Set<() => void>()
+    const notify = (): void => {
+      for (const listener of [...listeners]) listener()
+    }
+    let subscribed: { readonly session: SessionFace; readonly stop: () => void } | undefined
+    /** Move the store subscription onto the Session the Host publishes now. */
+    const rebind = (): void => {
+      const session = watch.current()?.session
+      if (subscribed?.session === session) return
+      subscribed?.stop()
+      subscribed = session === undefined ? undefined : { session, stop: session.subscribe(notify) }
+      notify()
+    }
+    watchStops.push(watch.subscribe(rebind))
+    watchStops.push(() => { subscribed?.stop(); subscribed = undefined })
+    rebind()
     const source = {
-      subscribe: (listener: () => void) => resolve()?.subscribe(listener) ?? (() => {}),
-      isRunning: () => resolve()?.getSnapshot().running ?? false,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      isRunning: () => watch.current()?.session.getSnapshot().running ?? false,
     }
     runningSources.set(id, source)
     return source
@@ -1211,7 +1286,6 @@ export function apply(ctx: Context): void {
   // stays hidden across reloads instead of coming back with the message it
   // removed.
   const rangeFeeds = new Map<string, RangeFeed>()
-  const rangeStops: (() => void)[] = []
   const rangeFeed = (id: string): RangeFeed => {
     const existing = rangeFeeds.get(id)
     if (existing !== undefined) return existing
@@ -1240,20 +1314,34 @@ export function apply(ctx: Context): void {
       if (sameRanges && sameHidden) return
       notify()
     }
-    let unsubscribe: (() => void) | undefined
-    const read = () => {
-      const binding = clientSessions(ctx).binding(id as SessionId)
-      if (binding === undefined) return
+    const watch = bindingWatch(id)
+    // The window this feed currently listens on. Identity is the test, not
+    // "have I subscribed at all": a reopened Session publishes a different one,
+    // and a feed that kept the old subscription silently stopped hearing about
+    // every later retraction.
+    let subscribed: { readonly source: SessionEventSource; readonly stop: () => void } | undefined
+    const read = (): void => {
+      const binding = watch.current()
+      if (binding === undefined) {
+        // Released: that window is gone, and holding its listener would also
+        // keep this feed from ever subscribing to the next one.
+        subscribed?.stop()
+        subscribed = undefined
+        return
+      }
+      if (subscribed?.source !== binding.eventSource) {
+        subscribed?.stop()
+        // Subscribed before the read, so an append that lands between the two
+        // steps cannot be missed — a live retraction is exactly that append.
+        subscribed = { source: binding.eventSource, stop: binding.eventSource.subscribe(read) }
+      }
       // Both derivations read the same window; one snapshot keeps them from
       // describing two different moments if an event lands between the calls.
       const events = windowEvents(id)
       publish(deriveIntervals(events), deriveHiddenTurns(events))
-      if (unsubscribe === undefined) {
-        const stop = binding.eventSource.subscribe(read)
-        unsubscribe = stop
-        rangeStops.push(stop)
-      }
     }
+    watchStops.push(watch.subscribe(read))
+    watchStops.push(() => { subscribed?.stop(); subscribed = undefined })
     const feed: RangeFeed = {
       subscribe: (listener) => {
         // A cell can mount before its Session binding exists; every new
@@ -1271,8 +1359,8 @@ export function apply(ctx: Context): void {
     return feed
   }
   ctx.effect(() => () => {
-    for (const stop of rangeStops) stop()
-  }, 'dsh-redo: interval feeds')
+    for (const stop of watchStops) stop()
+  }, 'dsh-redo: session watches')
 
   /**
    * Report a chat Conversation that carries no nodes while the Session's own

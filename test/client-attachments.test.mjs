@@ -65,6 +65,9 @@ function setup({
   const calls = { order: [], reads: [], commands: [], drafts: [], prompts: [], focus: [] }
   const session = {
     getSnapshot: () => ({ running: false }),
+    // `SessionFace` publishes a running-state store; the redo actions subscribe
+    // to it eagerly now that a re-materialized Session has to be re-bound.
+    subscribe: () => () => {},
     async readAttachment(attachment) {
       calls.order.push(`read:${String(attachment.name)}`)
       calls.reads.push(attachment)
@@ -102,7 +105,9 @@ function setup({
       register(definition) { injected = definition.inject(sessionId) },
     },
     // `SessionBinding.eventSource` is a required field of the Host contract, so
-    // the stand-in carries an empty window rather than omitting it.
+    // the stand-in carries an empty window rather than omitting it; the
+    // retention publication is what tells the plugin a Session was replaced, so
+    // it is modelled too instead of left out.
     sessions: {
       binding: () => ({
         session,
@@ -110,6 +115,10 @@ function setup({
           getSnapshot: () => ({ entries: [] }),
           subscribe: () => () => {},
         },
+      }),
+      retainInfo: () => ({
+        getSnapshot: () => ({ referenceCount: 1, retainedBy: {} }),
+        subscribe: () => () => {},
       }),
       // A row can render before its Session is retained, which is why focus has
       // to survive an unresolved scope.

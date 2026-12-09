@@ -53,6 +53,12 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
    （`agent-loop/src/index.ts:569`）——插件插进去的 turn 它看不见，下一次轮次必然复用同一个号并把会话写坏
    （2026-10-29 就这样毁了一份 3700 事件的会话）。撤回只能写在 loop 已打开的 step 里（`agent/request`），
    编号天然一致。
+8. **宿主会销毁并重建 Session，`eventSource` 与运行态 store 都是新对象**：最后一个视图释放会话时引用计数归零 →
+   `retireScope` → `SessionManager.drop` 删掉实例（连同它的 `eventSource`）；再进入会话时 `materializeScope`
+   新建一个 Session。`retainInfo(id).subscribe` 是宿主自己的代次信号（引用计数离开/回到 0 时发布）。所以任何按
+   `sessionId` 缓存的订阅**必须按代次重挂**，只判断"订阅过没有"会让订阅永久挂在已销毁的窗口上：之后追加的
+   `system/message replace` 再也不触发重算，撤回的 UI 要等下一次重新进入/重挂才生效（2026-12-09 "撤回后 UI 不消失、
+   切走再回来才消失"，`test/client-hidden-turns.test.mjs` 的 re-materialize 用例锁住它）。
 
 ## 插件协议（已实现并实测）
 
@@ -230,8 +236,8 @@ workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置�
 
 ## 已验证
 
-自动化 `npm test` 148 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 23 / 隐藏轮次规则 15 / 撤回+恢复路径 9 /
-快照与还原 15 / 保留策略 11 / 钩子接线 2 / 命令卡片 8 / 命令结果映射 9 / 行组件 DOM 19 / 注入面隐藏 4 /
+自动化 `npm test` 150 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 23 / 隐藏轮次规则 15 / 撤回+恢复路径 9 /
+快照与还原 15 / 保留策略 11 / 钩子接线 2 / 命令卡片 8 / 命令结果映射 9 / 行组件 DOM 21 / 注入面隐藏 4 /
 客户端附件与焦点 15 / 会话日志解码 4；其中 1 项符号链接用例在 Windows 上跳过），跑在 TS 源码上，不需要构建；
 CI 的 `build` 跑 `typecheck` → `test` → `build`，`compatibility` 矩阵对 `engines.dsh` 下界（`0.2.2-rc.1` +
 cordis `4.1.0`）跑 `typecheck` → `test`；本轮已在本机用 `pin-dsh-deps.mjs` 按该下界实跑过一次，全绿。

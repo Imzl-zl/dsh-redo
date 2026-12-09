@@ -36,6 +36,60 @@ const react = await import('react')
 const jsxRuntime = await import('react/jsx-runtime')
 
 /**
+ * One Session event window, as the controller publishes it.
+ *
+ * The Host mints a **new** object every time it re-materializes a Session, and
+ * notifies its subscribers only while it is alive, so identity is the contract
+ * this file tests against.
+ * @param events - durable events the window holds.
+ * @returns the window publication stand-in.
+ */
+function makeSource(events) {
+  const listeners = new Set()
+  const source = {
+    entries: events,
+    getSnapshot: () => ({ entries: source.entries.map(event => ({ type: 'event', event })) }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    /** One live append: extend the window, then wake every subscriber. */
+    publish(next) {
+      source.entries = next
+      for (const listener of [...listeners]) listener()
+    },
+    /** @returns the number of live subscriptions, so a leak is assertable. */
+    get subscriptionCount() { return listeners.size },
+  }
+  return source
+}
+
+/**
+ * One Session's running-state store, replaced together with the Session.
+ * @param running - initial running state.
+ * @returns the store stand-in.
+ */
+function makeSession(running = false) {
+  const listeners = new Set()
+  const session = {
+    running,
+    getSnapshot: () => ({ running: session.running }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    async readAttachment() { return { ok: false, error: { message: 'not used' } } },
+    async prompt() { return { ok: true, value: { accepted: true } } },
+    /** Flip the running state, as the Host does when a Turn starts or closes. */
+    setRunning(next) {
+      session.running = next
+      for (const listener of [...listeners]) listener()
+    },
+  }
+  return session
+}
+
+/**
  * One mounted plugin: its registered slot definition and the injected actions.
  * @param events - durable events the Session's window publishes.
  * @returns the registered definition and the actions it injected.
@@ -72,20 +126,13 @@ function mount(events) {
   const { apply } = module.exports
 
   let injected
-  let notify = () => {}
   const sessionId = 'session-rewound'
-  const binding = {
-    session: {
-      getSnapshot: () => ({ running: false }),
-      subscribe: () => () => {},
-      async readAttachment() { return { ok: false, error: { message: 'not used' } } },
-      async prompt() { return { ok: true, value: { accepted: true } } },
-    },
-    eventSource: {
-      getSnapshot: () => ({ entries: events.map(event => ({ type: 'event', event })) }),
-      subscribe: (listener) => { notify = listener; return () => { notify = () => {} } },
-    },
-  }
+  // The Host's reference-count publication: it fires when the last view releases
+  // the Session and when a view retains it again.
+  let notifyRetention = () => {}
+  let source = makeSource(events)
+  let session = makeSession()
+  let binding = { session, eventSource: source }
   apply({
     effect() {},
     locale: { getLocale: () => ({ active: 'zh' }), register() {} },
@@ -93,7 +140,17 @@ function mount(events) {
       inject(_name, factory) { factory() },
       register(definition) { injected = definition.inject(sessionId) },
     },
-    sessions: { binding: () => binding },
+    sessions: {
+      binding: () => binding,
+      retainInfo: () => ({
+        getSnapshot: () => ({ referenceCount: 1, retainedBy: {} }),
+        subscribe: (listener) => {
+          notifyRetention = listener
+          return () => { notifyRetention = () => {} }
+        },
+      }),
+      scope: () => undefined,
+    },
     conversation: { createDrafts: () => [] },
     uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => ({ nodes: new Map() }) }) }) },
     remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
@@ -102,13 +159,28 @@ function mount(events) {
   return {
     actions: injected,
     dom,
-    /** Publish a new window, as the Session's event source does. */
+    /** @returns the window the current binding publishes. */
+    get source() { return source },
+    /** @returns the running-state store of the current binding. */
+    get session() { return session },
+    /**
+     * Release and re-materialize the Session, exactly as the controller does
+     * when a view is closed and reopened: a new Session, a new event window, and
+     * a retention publication — the old window never notifies again.
+     * @param next - events the new window already holds.
+     */
+    rebind(next) {
+      source = makeSource(next)
+      session = makeSession()
+      binding = { session, eventSource: source }
+      notifyRetention()
+    },
+    /**
+     * One live append on the window the current binding publishes.
+     * @param next - complete window after the append.
+     */
     publish(next) {
-      binding.eventSource = {
-        getSnapshot: () => ({ entries: next.map(event => ({ type: 'event', event })) }),
-        subscribe: (listener) => { notify = listener; return () => { notify = () => {} } },
-      }
-      notify()
+      source.publish(next)
     },
   }
 }
@@ -185,4 +257,89 @@ test('the reported session is kept as an event shape, not as a transcript', opti
   const path = fileURLToPath(new URL('./fixtures/reported-session.json', import.meta.url))
   const size = readFileSync(path).byteLength
   assert.ok(size < 200_000, `the fixture grew to ${String(size)} bytes; trim it back to its event shape`)
+})
+
+/**
+ * A Session whose two Turns are still on the surface.
+ * @returns the durable events, oldest first.
+ */
+function liveSession() {
+  let seq = 0
+  const events = []
+  const push = (type, surfaceOp, data) => {
+    const event = { type, seq: seq++, time: 1_700_000_000_000 + seq, ...surfaceOp === undefined ? {} : { surfaceOp }, ...data === undefined ? {} : { data } }
+    events.push(event)
+    return event
+  }
+  push('turn/start', undefined, { turn: 1 })
+  push('user/message', 'append', {
+    id: 'msg-1', role: 'user', source: { kind: 'user', rpcId: 'rpc-1' }, content: [{ type: 'text', text: 'first question' }],
+  })
+  push('assistant/message', 'append', { turn: 1, step: 1, message: { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } })
+  push('turn/end', undefined, { turn: 1, reason: { kind: 'completed' } })
+  push('turn/start', undefined, { turn: 2 })
+  push('user/message', 'append', {
+    id: 'msg-2', role: 'user', source: { kind: 'user', rpcId: 'rpc-2' }, content: [{ type: 'text', text: 'second question' }],
+  })
+  push('turn/end', undefined, { turn: 2, reason: { kind: 'completed' } })
+  return events
+}
+
+/**
+ * The same Session after `撤回`: Turn 3 appends the surface replacement, which
+ * is the only durable record that Turn 1 left the conversation.
+ * @param base - events of {@link liveSession}.
+ * @returns the window with the retraction appended.
+ */
+function retractedSession(base) {
+  let seq = base.length
+  const events = [...base]
+  const push = (type, surfaceOp, data) => {
+    const event = { type, seq: seq++, time: 1_700_000_000_000 + seq, ...surfaceOp === undefined ? {} : { surfaceOp }, ...data === undefined ? {} : { data } }
+    events.push(event)
+    return event
+  }
+  push('command/run', undefined, { commandId: 'cmd-1', name: 'redo', args: ' 1', source: { kind: 'user' } })
+  push('turn/start', undefined, { turn: 3 })
+  push('system/message', { op: 'replace', startSeq: base[1].seq, endSeq: base[2].seq }, {
+    message: { id: 'replacement', role: 'system', source: { kind: 'system-prompt' }, content: [] },
+  })
+  push('turn/end', undefined, { turn: 3, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'dsh-redo/retract' } } })
+  return events
+}
+
+// The reported bug: a view was closed and reopened, so the controller dropped
+// the Session and minted a new one with a new event window. The plugin's
+// per-Session table kept the subscription it took on the dead window, so a
+// retraction appended afterwards never republished the table: the message stayed
+// on screen until some unrelated remount read the window again.
+test('a retraction appended after the Session was re-materialized is still hidden', options, () => {
+  const target = 1
+  const base = liveSession()
+  const harness = mount(base)
+  assert.equal(harness.actions.isHidden(target), false, 'nothing has been retracted yet')
+
+  // Reopen the Session: new Session, new window, retention republication.
+  harness.rebind(base)
+  // The retraction then lands as a live append on the *new* window.
+  harness.publish(retractedSession(base))
+
+  assert.equal(harness.actions.isHidden(target), true, 'the retracted message must leave the conversation')
+  assert.deepEqual([...harness.actions.hiddenTurns()].sort((left, right) => left - right), [1, 3])
+})
+
+// The same defect on the other cached feed: the running flag stopped waking the
+// row after a reopen, so the action row kept whatever disabled state it had.
+test('the running flag keeps notifying after the Session was re-materialized', options, () => {
+  const harness = mount(liveSession())
+  const seen = []
+  const stop = harness.actions.subscribeRunning(() => seen.push(harness.actions.isRunning()))
+  harness.rebind(liveSession())
+  const before = seen.length
+
+  harness.session.setRunning(true)
+
+  assert.equal(seen.length > before, true, 'the row must be woken by the live Session, not the dead one')
+  assert.equal(harness.actions.isRunning(), true)
+  stop()
 })

@@ -236,12 +236,15 @@ workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置�
 
 ## 已验证
 
-自动化 `npm test` 150 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 23 / 隐藏轮次规则 15 / 撤回+恢复路径 9 /
-快照与还原 15 / 保留策略 11 / 钩子接线 2 / 命令卡片 8 / 命令结果映射 9 / 行组件 DOM 21 / 注入面隐藏 4 /
-客户端附件与焦点 15 / 会话日志解码 4；其中 1 项符号链接用例在 Windows 上跳过），跑在 TS 源码上，不需要构建；
+**2026-12-10 性能优化后**：自动化 `npm test` 173 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 25 /
+隐藏轮次规则 16 / 撤回+恢复路径 9 / 快照与还原 15 / 捕获分配与并发变化 13 / 保留策略 12 / 钩子接线 2 /
+命令卡片 8 / 命令结果映射 9 / 行组件 DOM 21 / 客户端窗口与订阅 10 / 客户端附件与焦点 15 / 会话日志解码 4）；
+本机 172 通过、0 失败、1 项原有 Windows 符号链接用例跳过，类型检查与构建通过，测试直接跑 TS 源码。
 CI 的 `build` 跑 `typecheck` → `test` → `build`，`compatibility` 矩阵对 `engines.dsh` 下界（`0.2.2-rc.1` +
-cordis `4.1.0`）跑 `typecheck` → `test`；本轮已在本机用 `pin-dsh-deps.mjs` 按该下界实跑过一次，全绿。
-出现新的 DSH 上界时再加一行。变异检验记录见 [docs/design.md](docs/design.md#验证)。
+cordis `4.1.0`）跑 `typecheck` → `test`。2026-12-09 已在本机用 `pin-dsh-deps.mjs` 按该下界实跑全绿；
+本次新增使用的事件窗口/Chat 快照契约源码已核对与下界一致，下界完整复验交给本次 CI 矩阵。
+出现新的 DSH 上界时再加一行。变异检验记录见 [docs/design.md](docs/design.md#验证)，
+本次测量口径与限制见 [docs/performance-2026-12-10.md](docs/performance-2026-12-10.md)。
 
 **真机验证（2026-12-09 收口轮，`redo-test` profile + 本地 magpie 免费路由 `workbuddy-2/hy4flash-free`，
 端口 3471，Chrome DevTools 驱动；6 份测试会话跑 `check-sessions.mjs` → **0 refused**）**：

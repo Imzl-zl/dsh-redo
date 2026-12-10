@@ -24,7 +24,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { deriveHiddenTurns, type SurfaceEventLike } from '../src/client/intervals.ts'
+import { deriveHiddenTurns, deriveIntervals, type SurfaceEventLike } from '../src/client/intervals.ts'
 import { RETRACT_HOOK } from '../src/protocol.ts'
 
 /** An event builder that numbers its events the way the log does. */
@@ -367,4 +367,26 @@ test('a window that opens inside a turn reads that turn the way the host renders
 
   // Turn 7's answer was rewound even though its `turn/start` is outside the window.
   assert.deepEqual(deriveHiddenTurns(events), [7])
+})
+
+test('a shared interval table saves a second full scan of the same window', () => {
+  const l = log()
+  l.turnStart(1)
+  const start = l.human().seq
+  const end = l.answer().seq
+  l.turnEnd(1)
+  l.turnStart(2)
+  l.rewrite(start, end)
+  l.turnEndRetracted(2)
+  let reads = 0
+  const events = l.events.map(event => new Proxy(event, {
+    get(target, key) { if (key === 'type') reads += 1; return Reflect.get(target, key) },
+  }))
+  const intervals = deriveIntervals(events)
+  reads = 0
+  assert.deepEqual(deriveHiddenTurns(events), [1, 2])
+  const full = reads
+  reads = 0
+  assert.deepEqual(deriveHiddenTurns(events, intervals), [1, 2])
+  assert.equal(full - reads, events.length, 'the already derived markers must not be collected again')
 })

@@ -139,9 +139,11 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
   硬编码成"命令没挂载"。
 - **隐藏的是整轮**：插件只接管 `user` 单元，回答/工具卡/用量行由官方 cell 渲染，所以被遮蔽的行挂载后
   会把所在 Turn 的容器行（`data-chat-turn`）一并隐藏，`MutationObserver` 补上晚到的行。
-- **只有一个隐藏 effect**：它读 `hiddenTurns()`（由事件窗口推导，含 goal 轮、只装替换的撤回轮、被 hook 中止的
-  失败撤回轮），用引用计数 `TURN_MARKS` 记录"哪些行还在认领这一轮"，最后一行卸载时才撤标记。
-  旧版另有一个只看本行是否被撤回的 effect，职责重复且会在同一批 DOM 上抢标记。
+- **一个 flow 只有一个 DOM 观察器**：Turn 与命令的两个 effect 只注册稳定 reader；`TURN_MARKS` 按 reader
+  引用计数，共享候选节点索引。`hiddenTurns()` 仍由事件窗口推导，含 goal 轮、只装替换的撤回轮及被 hook 中止的
+  失败撤回轮。初次查询整个 flow，之后只索引新增子树；最后一个 reader 释放时断开观察器并撤标记。
+  命令卡仅追加文本结果、没有新 revision 时也会刷新 reader；移除页面会释放候选节点，跨 flow 移动不会撤掉
+  目标 flow 已持有的隐藏标记。
 - 区间不靠客户端记账：从会话自己的事件窗口（`binding.eventSource`）读 `surface replace` 反推
   （`src/client/intervals.ts`，纯函数）。
 - **只认自己写的替换**：日志里的 `replace` 不都是撤回。压缩写 `user/message` + `compact-checkpoint`、
@@ -164,7 +166,7 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
 
 ## 验证
 
-**自动化**：`npm test` 148 项（1 项在 Windows 上因需要提权跳过），直接跑 TS 源码，不需要构建。
+**自动化**：173 项（172 通过，1 项在 Windows 上因创建符号链接需要提权跳过），直接跑 TS 源码，不需要构建。
 
 - `test/redo.test.ts`（14）：即时撤回只追加一条替换且落在 loop 自己的 turn/step；`sourceEventSeqs` 全覆盖；
   取消原因为 `dsh-redo/retract`、不写 `request/header`、哨兵不落盘；各种拒绝不碰日志；同批竞争不吞用户消息；
@@ -172,22 +174,26 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
 - `test/restore-flow.test.ts`（9）：多轮合并还原（目标轮 + 后轮的编辑/新建）；注定恢复不了时**不写替换、不动盘、
   零事件**（预检在开 turn 之前）；shell-only 轮次明说没有快照且零事件；预检通过但落盘失败时拒绝撤回；
   仅恢复文件写零事件并回传计数；重试路径不再带文件恢复。
-- `test/intervals.test.ts`（23）：区间推导、撤回轮识别、文件改动判定（目标轮及之后存活轮）、后续轮数。
-- `test/hidden-turns.test.ts`（15）：goal 轮 / 通知轮 / 只装替换的轮 / 被 hook 中止的轮都要离开屏幕；
-  harness 替换、用户自己停止的轮不许被藏。
-- `test/client-hidden-rows.test.mjs`（19）：真实行组件 + 真实 DOM，单 effect 隐藏与引用计数、确认流、回填顺序
-  （文本 → 草稿 → 焦点）、拒绝时不回填也不抢焦点、撤回后发送失败把内容退回 composer。
-- `test/client-hidden-turns.test.mjs`（4）：真实浏览器入口 + 真实事件窗口（含一份真实会话 fixture），
-  外加一条 fixture 体积棘轮（只保留事件结构字段）。
+- `test/intervals.test.ts`（25）：区间推导、撤回轮识别、文件改动判定、后续轮数；大区间表的查询开销及外部可变数组。
+- `test/hidden-turns.test.ts`（16）：goal / 通知 / 只装替换 / 被 hook 中止的轮都要离开屏幕；harness 替换、
+  用户自己停止的轮不许被藏；共享已推导的区间表避免重复扫描。
+- `test/client-hidden-rows.test.mjs`（21）：真实行组件 + 真实 DOM；共享观察、引用计数、迟到节点/文本结果、
+  跨 flow 移动、确认流、先焦点再回填、拒绝时不回填、撤回后发送失败把内容退回 composer。
+- `test/client-hidden-turns.test.mjs`（10）：生产浏览器入口、宿主窗口契约 stand-in 和真实会话 fixture；
+  窗口复用、流式增量过滤、命令快照缓存、运行态通知及 Session 重建后的订阅。
 - `test/client-attachments.test.mjs`（15）：读图 → 命令 → 建草稿的顺序；`重新生成并恢复文件` 先读字节、再跑
   `/redo <seq> files`、最后用不带 `redo:` 的普通 prompt 发送；拒绝则不发；发送失败把字节退回草稿；
   `focusComposer` 的 scope 解析与缺席跳过。
-- `test/retention.test.ts`（11）：两条保留边界的双向验证、活跃捕获保护、会话目录按自身幸存数删除。
+- `test/retention.test.ts`（12）：两条保留边界、活跃捕获保护、会话目录按自身幸存数删除，以及新鲜索引的统计短路。
 - `test/snapshot.test.ts`（15）：内容寻址、首写优先、掩码、缺失副本、`planRestore` 不写盘分类、多轮合并、
   `applyRestorePlan` 只应用给定计划（不再重新分类）。
+- `test/snapshot-performance.test.ts`（13）：真实文件的分配计数、句柄 stat 后/读取中增长和缩短、cap+1 拒绝、
+  二进制、异常传播与句柄关闭。
 - `test/wiring.test.ts`（2）：`prepend` 与"捕获必须 await"两条接线不变式。
 - `test/command-cards.test.ts`（8）/ `test/command-run.test.ts`（9）：卡片隐藏规则、命令结果 → 是否回填/计数解析。
 - `test/read-session.test.mjs`（4）：会话日志解码。
+
+本轮性能指标、复跑命令和测量边界见 [性能验证记录](performance-2026-12-10.md)。
 
 变异检验（每一种都会让测试变红）：把合并改成"最后一轮赢"、把 `agent/request` 的替换挪到 cancel 之后、
 `sourceEventSeqs` 少一个节点、把 abort 原因换成 `user`、去掉 `next-turn` 队列校验、`turnChangedFiles` 只看目标轮、

@@ -46,21 +46,43 @@ const jsxRuntime = await import('react/jsx-runtime')
  */
 function makeSource(events) {
   const listeners = new Set()
+  let entries = events.map(event => ({ type: 'event', event }))
+  let entriesReads = 0
+  let snapshot
+  const update = (next, change) => {
+    entries = next
+    snapshot = {
+      // Match the real SessionEventWindow: stable identity and lazy entries,
+      // with an exact delta and monotonically increasing revision.
+      get entries() { entriesReads += 1; return next },
+      revision: (snapshot?.revision ?? -1) + 1,
+      hasMore: false,
+      change,
+    }
+    for (const listener of [...listeners]) listener()
+  }
   const source = {
-    entries: events,
-    getSnapshot: () => ({ entries: source.entries.map(event => ({ type: 'event', event })) }),
+    getSnapshot: () => snapshot,
     subscribe: (listener) => {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    /** One live append: extend the window, then wake every subscriber. */
+    /** Replace or page the window, as the Host does on a cold read. */
     publish(next) {
-      source.entries = next
-      for (const listener of [...listeners]) listener()
+      const wrapped = next.map(event => ({ type: 'event', event }))
+      update(wrapped, { kind: 'replace', entries: wrapped })
     },
+    append(entry) { update([...entries, entry], { kind: 'append', entries: [entry] }) },
+    settle(entry) {
+      const next = entries.filter(candidate => candidate.type !== 'transient')
+      if (entry !== undefined) next.push(entry)
+      update(next, { kind: 'settle-assistant', attemptId: 'attempt', ...(entry === undefined ? {} : { entry }) })
+    },
+    get entriesReads() { return entriesReads },
     /** @returns the number of live subscriptions, so a leak is assertable. */
     get subscriptionCount() { return listeners.size },
   }
+  update(entries, { kind: 'replace', entries })
   return source
 }
 
@@ -133,6 +155,8 @@ function mount(events) {
   let source = makeSource(events)
   let session = makeSession()
   let binding = { session, eventSource: source }
+  let conversationSnapshot = { nodes: new Map() }
+  let nodeScans = 0
   apply({
     effect() {},
     locale: { getLocale: () => ({ active: 'zh' }), register() {} },
@@ -152,7 +176,7 @@ function mount(events) {
       scope: () => undefined,
     },
     conversation: { createDrafts: () => [] },
-    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => ({ nodes: new Map() }) }) }) },
+    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => conversationSnapshot }) }) },
     remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
   })
   assert.ok(injected, 'the production user slot must register its actions')
@@ -163,6 +187,14 @@ function mount(events) {
     get source() { return source },
     /** @returns the running-state store of the current binding. */
     get session() { return session },
+    get nodeScans() { return nodeScans },
+    setConversation(nodes) {
+      const table = new Map(nodes.map((node, index) => [String(index), node]))
+      const values = table.values.bind(table)
+      table.values = () => { nodeScans += 1; return values() }
+      // The real Chat builder mints a new snapshot after every node update.
+      conversationSnapshot = { nodes: table }
+    },
     /**
      * Release and re-materialize the Session, exactly as the controller does
      * when a view is closed and reopened: a new Session, a new event window, and
@@ -223,6 +255,61 @@ function rewoundGoalSession() {
 }
 
 const options = { timeout: 60_000 }
+
+// Operation counts are deterministic: no wall-clock threshold on a shared CI
+// runner. All queries still go through the production slot's real actions.
+test('one stable event window is unwrapped once across subscriptions and action reads', options, t => {
+  const harness = mount(retractedSession(liveSession()))
+  const { actions, source } = harness
+  const before = source.entriesReads
+  const stops = []
+  for (let row = 0; row < 100; row += 1) {
+    stops.push(actions.subscribeSuperseded(() => {}))
+    assert.equal(actions.isHidden(1), true)
+    assert.equal(actions.laterTurns(5), 0)
+    assert.equal(actions.changedFiles(5), false)
+  }
+  for (const stop of stops) stop()
+  const reads = source.entriesReads - before
+  t.diagnostic(`100 subscribers and 200 action reads: plugin event-window reads/unwraps=${reads}`)
+  assert.equal(reads, 0, 'unchanged windows must reuse their already unwrapped events')
+})
+
+test('command keys reuse a stable chat snapshot and invalidate for both nodes and rewinds', options, t => {
+  const harness = mount(liveSession())
+  const card = { kind: 'command', data: { name: 'redo', args: '1', commandId: 'r' } }
+  harness.setConversation([card])
+  for (let row = 0; row < 100; row += 1) assert.deepEqual([...harness.actions.shadowedCommandKeys()], [])
+  const stable = harness.nodeScans
+  harness.publish(retractedSession(liveSession()))
+  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandr'], 'rewind invalidates the same chat snapshot')
+  harness.setConversation([card, { kind: 'command', data: { name: 'redo', args: '5 restore', commandId: 'f' } }])
+  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandr', 'commandf'], 'a late restore command invalidates without a rewind')
+  harness.publish(liveSession())
+  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandf'], 'window replacement removes obsolete shadows')
+  t.diagnostic(`100 stable chat reads: node-table scans=${stable}`)
+  assert.equal(stable, 1, 'unchanged chat snapshots must not be rescanned per reader')
+})
+
+test('stream and unrelated log deltas do not materialize history, but retraction still does', options, t => {
+  const harness = mount(liveSession())
+  const { actions, source } = harness
+  const before = source.entriesReads
+  for (let frame = 0; frame < 100; frame += 1) {
+    source.append({ type: 'transient', event: {
+      type: 'assistant/live-chunk', seq: 7, data: { turn: 2, attemptId: 'attempt', chunk: { type: 'text', text: '.' } },
+    } })
+  }
+  source.append({ type: 'event', event: { type: 'workspace/changes', seq: 7, data: { turn: 2 } } })
+  source.settle({ type: 'event', event: { type: 'assistant/message', seq: 8, surfaceOp: 'append', data: { turn: 2 } } })
+  const reads = source.entriesReads - before
+  assert.equal(actions.changedFiles(5), true, 'the action must still see the skipped workspace delta')
+  harness.publish(retractedSession(liveSession()))
+  assert.equal(actions.isHidden(1), true, 'a real replace must refresh immediately')
+  assert.deepEqual([...actions.hiddenTurns()], [1, 3])
+  t.diagnostic(`100 stream frames + log + settlement: plugin event-window reads/unwraps=${reads}`)
+  assert.equal(reads, 0, 'irrelevant deltas must not force the lazy full window')
+})
 
 test('a rewound goal turn is reported as hidden although it has no user message', options, () => {
   const { actions } = mount(rewoundGoalSession())
@@ -326,6 +413,26 @@ test('a retraction appended after the Session was re-materialized is still hidde
 
   assert.equal(harness.actions.isHidden(target), true, 'the retracted message must leave the conversation')
   assert.deepEqual([...harness.actions.hiddenTurns()].sort((left, right) => left - right), [1, 3])
+})
+
+test('only changes to the running flag notify the message rows', options, t => {
+  const harness = mount(liveSession())
+  let notifications = 0
+  const stop = harness.actions.subscribeRunning(() => { notifications += 1 })
+  for (let frame = 0; frame < 100; frame += 1) harness.session.setRunning(false)
+  const unchanged = notifications
+  harness.session.setRunning(true)
+  assert.equal(harness.actions.isRunning(), true)
+  const started = notifications
+  for (let frame = 0; frame < 100; frame += 1) harness.session.setRunning(true)
+  harness.session.setRunning(false)
+  assert.equal(harness.actions.isRunning(), false)
+  const ended = notifications
+  stop()
+  t.diagnostic(`200 unchanged session publications: row notifications=${ended - 2}`)
+  assert.equal(unchanged, 0)
+  assert.equal(started, 1)
+  assert.equal(ended, 2)
 })
 
 // The same defect on the other cached feed: the running flag stopped waking the

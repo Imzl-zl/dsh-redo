@@ -24,7 +24,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import fs, { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -215,6 +216,38 @@ test('a Session that lost every Turn loses only its own directory', async () => 
     }
     assert.equal(report.keptDigests, 2)
   } finally {
+    await f.cleanup()
+  }
+})
+
+test('one fresh index proves freshness without statting every index in the session', async t => {
+  const f = await store()
+  let stats: ReturnType<typeof t.mock.method> | undefined
+  try {
+    await recordTurn(f.config, 1, 'shared bytes')
+    const first = await readTurnSnapshot(f.config, 'session-retention', 1)
+    assert.ok(first !== undefined)
+    // Real indexes, all referring to the real content-addressed copy just
+    // captured. This is the default 100-Turn retention scale, not a mock store.
+    for (let turn = 2; turn <= 100; turn += 1) {
+      await writeFile(join(f.config.root, 'index', 'session-retention', `${turn}.json`), JSON.stringify({ ...first, turn }))
+    }
+    stats = t.mock.method(fs, 'stat')
+    syncBuiltinESMExports()
+    const report = await sweepRetention(f.config, { keepTurns: 100, keepDays: 30 })
+    const calls = stats.mock.callCount()
+    assert.equal(report.expiredTurns, 0)
+    assert.equal(report.agedTurns, 0)
+    assert.equal(report.keptDigests, 1)
+    assert.equal((await listTurns(f.config, 'session-retention')).length, 100)
+    const side = first.entries[0]?.side
+    assert.ok(side?.kind === 'file')
+    assert.equal((await readCopy(side, f.config)).toString(), 'shared bytes')
+    t.diagnostic(`100 fresh indexes: stat calls=${calls}`)
+    assert.equal(calls, 1, 'one fresh timestamp makes the other age probes redundant')
+  } finally {
+    stats?.mock.restore()
+    syncBuiltinESMExports()
     await f.cleanup()
   }
 })

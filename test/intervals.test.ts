@@ -405,3 +405,31 @@ test('an unknown target cannot say how many turns would be dropped', () => {
   ]
   assert.equal(countLaterTurns(window, 99), undefined)
 })
+
+test('many rewinds are queried without rescanning the raw marker list', t => {
+  const markers = Array.from({ length: 1024 }, (_, index) => rewrite(10_000 + index, index * 4, index * 4 + 1))
+  // Reverse order is intentional: marker order is not range order, and the
+  // externally visible marker list must remain in its original order.
+  const intervals = deriveIntervals(markers.reverse())
+  assert.equal(intervals[0]?.from, 4092)
+  let reads = 0
+  for (const interval of intervals) {
+    const from = interval.from
+    Object.defineProperty(interval, 'from', { get() { reads += 1; return from } })
+  }
+  for (let index = 0; index < 200; index += 1) {
+    const seq = (index * 7919) % 4096
+    assert.equal(covers(intervals, seq), seq % 4 <= 1, `inclusive coverage at ${seq}`)
+  }
+  t.diagnostic(`1024 markers / 200 out-of-order queries: raw interval reads=${reads}`)
+  assert.ok(reads <= 2400, 'queries should use the derived lookup, not scan every raw marker')
+})
+
+test('caller-owned interval arrays stay live when the caller changes them', () => {
+  const intervals = [{ from: 10, to: 20 }, { from: 40, to: 50 }]
+  assert.equal(covers(intervals, 30), false)
+  intervals.push({ from: 29, to: 31 })
+  assert.equal(covers(intervals, 30), true)
+  intervals[2] = { from: 60, to: 70 }
+  assert.equal(covers(intervals, 30), false)
+})

@@ -89,6 +89,11 @@ function rewoundRangeOf(event: SurfaceEventLike): SupersededInterval | undefined
   return isRedoRewrite(event) ? replaceRangeOf(event.surfaceOp) : undefined
 }
 
+// Only arrays produced here are indexed: callers may change their own mutable
+// arrays between queries. Weak keys keep old event windows collectible.
+// Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+const INTERVAL_INDEXES = new WeakMap<readonly SupersededInterval[], readonly SupersededInterval[]>()
+
 /**
  * Whether a seq was removed from the conversation by a rewind.
  * @param intervals - the Session's derived intervals.
@@ -96,7 +101,17 @@ function rewoundRangeOf(event: SurfaceEventLike): SupersededInterval | undefined
  * @returns true when the seq sits inside one of the intervals.
  */
 export function covers(intervals: readonly SupersededInterval[], seq: number): boolean {
-  return intervals.some(interval => seq >= interval.from && seq <= interval.to)
+  const indexed = INTERVAL_INDEXES.get(intervals)
+  if (indexed === undefined) return intervals.some(interval => seq >= interval.from && seq <= interval.to)
+  let low = 0
+  let high = indexed.length
+  while (low < high) {
+    const middle = low + ((high - low) >>> 1)
+    if ((indexed[middle] as SupersededInterval).from <= seq) low = middle + 1
+    else high = middle
+  }
+  const interval = indexed[low - 1]
+  return interval !== undefined && seq <= interval.to
 }
 
 /**
@@ -114,6 +129,18 @@ export function deriveIntervals(events: readonly SurfaceEventLike[]): readonly S
   for (const event of events) {
     const range = rewoundRangeOf(event)
     if (range !== undefined) intervals.push(range)
+  }
+  if (intervals.length > 1) {
+    // Keep the public markers and their order intact, but answer coverage from
+    // their sorted union. Thousands of rewinds no longer cost a full scan for
+    // every surface row (or every command's target).
+    const merged: SupersededInterval[] = []
+    for (const interval of [...intervals].sort((left, right) => left.from - right.from)) {
+      const previous = merged[merged.length - 1]
+      if (previous === undefined || interval.from > previous.to) merged.push(interval)
+      else if (interval.to > previous.to) merged[merged.length - 1] = { from: previous.from, to: interval.to }
+    }
+    INTERVAL_INDEXES.set(intervals, merged)
   }
   return intervals
 }
@@ -383,10 +410,13 @@ function abortedByRetractHook(event: SurfaceEventLike): boolean {
  *   left (see {@link abortedByRetractHook}).
  *
  * @param events - loaded session events, oldest first.
+ * @param intervals - optional markers already derived from the same window.
  * @returns the Turn numbers to hide, ascending; empty when nothing was rewound.
  */
-export function deriveHiddenTurns(events: readonly SurfaceEventLike[]): readonly number[] {
-  const intervals = deriveIntervals(events)
+export function deriveHiddenTurns(
+  events: readonly SurfaceEventLike[],
+  intervals: readonly SupersededInterval[] = deriveIntervals(events),
+): readonly number[] {
   const hidden = new Set<number>()
   // One pass: every covered surface row is already in hand, so resolving each
   // Turn as the walk passes it costs nothing extra. The retraction Turn needs

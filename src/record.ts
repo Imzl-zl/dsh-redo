@@ -332,17 +332,22 @@ export async function sweepRetention(
     const newest = turns[turns.length - 1] as number
     const keepFrom = newest - policy.keepTurns + 1
     let lastWrite = 0
+    // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
     /** Indexes of *this* Session that survive, so its directory is judged on them alone. */
     const kept: string[] = []
     for (const turn of turns) {
       const file = indexPath(config, sessionId, turn)
-      let modified = now
-      try {
-        modified = (await stat(file)).mtimeMs
-      } catch {
-        // A stat failure must not delete anything; treat it as fresh.
+      if (lastWrite < cutoff) {
+        let modified = now
+        try {
+          modified = (await stat(file)).mtimeMs
+        } catch {
+          // A stat failure must not delete anything; treat it as fresh.
+        }
+        lastWrite = Math.max(lastWrite, modified)
       }
-      lastWrite = Math.max(lastWrite, modified)
+      // Once one timestamp is fresh, later ones cannot make the Session aged.
+      // Still visit every index for the independent Turn bound and copy refs.
       if (turn >= keepFrom) {
         kept.push(file)
         continue

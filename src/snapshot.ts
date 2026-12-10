@@ -107,9 +107,9 @@ function isBinary(bytes: Buffer): boolean {
  * Capture one path's current content into the store.
  *
  * The file is read through a handle opened once, so a concurrent rename cannot
- * make the size probe and the read disagree. At most `maxBytes + 1` bytes are
- * read: a file that grows past the cap during the read costs no more memory
- * than the cap.
+ * make the size probe and the read disagree. The size only hints at the initial
+ * allocation; reads and buffer growth are bounded by `maxBytes + 1`, including
+ * when the file grows past the cap during capture.
  *
  * @param absolute - absolute path to capture.
  * @param config - store root and byte cap.
@@ -128,10 +128,19 @@ export async function capturePath(absolute: string, config: StoreConfig): Promis
   let bytes: Buffer
   try {
     // A directory, socket, or device is not a file this store can represent.
-    if (!(await handle.stat()).isFile()) return { ok: false, reason: 'irregular' }
-    const probe = Buffer.allocUnsafe(config.maxBytes + 1)
+    const stat = await handle.stat()
+    if (!stat.isFile()) return { ok: false, reason: 'irregular' }
+    const limit = config.maxBytes + 1
+    // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+    // Size is only an allocation hint: EOF and the extra byte decide the result.
+    let probe = Buffer.allocUnsafe(Math.min(stat.size + 1, limit))
     let length = 0
-    while (length < probe.length) {
+    while (length < limit) {
+      if (length === probe.length) {
+        const grown = Buffer.allocUnsafe(Math.min(probe.length * 2, limit))
+        probe.copy(grown, 0, 0, length)
+        probe = grown
+      }
       const { bytesRead } = await handle.read(probe, length, probe.length - length, length)
       if (bytesRead === 0) break
       length += bytesRead

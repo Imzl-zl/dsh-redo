@@ -7,6 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This plugin talks to a host that has no compatibility shims, so the DSH version each release was
 built against is recorded alongside it.
 
+## [Unreleased]
+
+## [0.6.2] - 2026-12-10
+
+Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); `engines.dsh` unchanged.
+
+### Changed
+
+- Reuse each immutable event-window unwrap and skip full-history derivation for consecutive transient or unrelated log deltas; window replacements, paging and Session re-materialization still replay durable events.
+- Share one DOM observer and candidate index per chat flow instead of two observers per message; retain late command/usage hiding and release marks with the last reader.
+- Index derived rewind ranges for binary coverage queries while preserving the original marker order; reuse the already derived table when computing hidden Turns.
+- Cache command-card keys by chat snapshot plus rewind revision, and notify message rows only when the running flag changes.
+- Allocate file-capture buffers from the handle's size hint and grow as needed, still reading through EOF or the real cap-plus-one byte.
+- Stop redundant index timestamp probes once a Session is proven fresh, without skipping Turn retention or surviving-copy reference reads.
+
+### Added
+
+- Offline baseline comparison in `scripts/bench-performance.mjs` and performance/regression evidence in `docs/performance-2026-12-10.md`.
+
 ## [0.6.1] - 2026-12-09
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`).
@@ -424,7 +443,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.4.4...v0.5.0

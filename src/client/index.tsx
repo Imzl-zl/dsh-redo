@@ -47,7 +47,7 @@ import {
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionEventSource, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionEventSource, SessionEventWindow, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   ChatNodeViewProps, UserContentAttachment, UserContentData, UserMessageNode,
@@ -265,47 +265,125 @@ const HIDDEN_TURNS = new Map<string, readonly number[]>()
  */
 const ASSEMBLY_WARNED = new Set<string>()
 
-/**
- * Flow elements hidden by the hidden-Turn table, with how many rows claim each.
- *
- * Every user row in one flow runs the hiding effect, so a mark belongs to the
- * flow rather than to one row: a row that unmounts must not bring back a Turn
- * its sibling is still hiding. The count is what keeps the two independent.
- */
-const TURN_MARKS = new WeakMap<Element, Map<string, number>>()
+/** One observer and candidate index per flow, shared by all mounted user cells. */
+interface FlowMarks {
+  readonly sources: Record<'turn' | 'command', Map<() => readonly (number | string)[], number>>
+  readonly items: Set<Element>
+  readonly marked: Set<Element>
+  readonly observer: MutationObserver
+  readonly refresh: (added?: readonly Element[]) => void
+}
+// Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+const TURN_MARKS = new WeakMap<Element, FlowMarks>()
+const FLOW_ITEMS = '[data-chat-turn], [data-chat-node-key]'
+const FLOW_SLOT = '[data-slot="conversation.chat.flow"]'
 
 /**
- * Hide every flow element carrying `turn`, claiming the mark for one row.
- * @param flow - the Chat flow element.
- * @param turn - Turn number, already known to be digits.
- * @returns the elements this call marked.
+ * Retain a visibility reader. Shared readers are counted, and different readers
+ * contribute a union: releasing one cell cannot undo a surviving cell's marks.
+ * The initial index costs one flow query; mutations only inspect added subtrees.
  */
-function markTurn(flow: Element, turn: string): readonly Element[] {
-  const claims = TURN_MARKS.get(flow) ?? new Map<string, number>()
-  TURN_MARKS.set(flow, claims)
-  claims.set(turn, (claims.get(turn) ?? 0) + 1)
-  const items = [...flow.querySelectorAll(`[data-chat-turn="${turn}"]`)]
-  for (const item of items) item.setAttribute('data-dsh-redo-hidden', '')
-  return items
+function markTurn(flow: Element, kind: 'turn' | 'command', read: () => readonly (number | string)[]): void {
+  let state = TURN_MARKS.get(flow)
+  if (state === undefined) {
+    const sources: FlowMarks['sources'] = { turn: new Map(), command: new Map() }
+    const items = new Set<Element>()
+    const marked = new Set<Element>()
+    let turns = new Set<string>()
+    let commands = new Set<string>()
+    const releaseMark = (item: Element): void => {
+      if (!marked.delete(item)) return
+      const currentFlow = item.closest(FLOW_SLOT)
+      // A moved row may already be claimed by its destination's observer. The
+      // old flow releases only its own claim, never the destination's mark.
+      if (currentFlow !== null && currentFlow !== flow && TURN_MARKS.get(currentFlow)?.marked.has(item)) return
+      item.removeAttribute('data-dsh-redo-hidden')
+    }
+    const same = (left: Set<string>, right: Set<string>) =>
+      left.size === right.size && [...left].every(key => right.has(key))
+    const refresh = (added: readonly Element[] = []) => {
+      const nextTurns = new Set<string>()
+      const nextCommands = new Set<string>()
+      for (const get of sources.turn.keys()) {
+        for (const turn of get()) {
+          const key = String(turn)
+          if (/^\d+$/u.test(key)) nextTurns.add(key)
+        }
+      }
+      for (const get of sources.command.keys()) {
+        for (const key of get()) nextCommands.add(String(key))
+      }
+      const changed = !same(turns, nextTurns) || !same(commands, nextCommands)
+      turns = nextTurns
+      commands = nextCommands
+      for (const item of changed ? items : added) {
+        if (item.closest(FLOW_SLOT) !== flow) {
+          items.delete(item)
+          releaseMark(item)
+          continue
+        }
+        const nodeKey = item.getAttribute('data-chat-node-key')
+        const hide = turns.has(item.getAttribute('data-chat-turn') ?? '')
+          || (nodeKey !== null && [...commands].some(key => nodeKey.endsWith(key)))
+        if (hide && !marked.has(item)) {
+          item.setAttribute('data-dsh-redo-hidden', '')
+          marked.add(item)
+        } else if (!hide) releaseMark(item)
+      }
+    }
+    const candidates = (node: Element): Element[] => [
+      ...node.matches(FLOW_ITEMS) ? [node] : [],
+      ...node.querySelectorAll(FLOW_ITEMS),
+    ].filter(item => item.closest(FLOW_SLOT) === flow)
+    const observer = new MutationObserver(records => {
+      const added: Element[] = []
+      for (const record of records) {
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element)) continue
+          // Detached candidates no longer have a flow ancestor. Release their
+          // marks as well, so removed pages are not retained by the shared index.
+          for (const item of items) {
+            if (item !== node && !node.contains(item)) continue
+            items.delete(item)
+            releaseMark(item)
+          }
+        }
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue
+          for (const item of candidates(node)) {
+            items.add(item)
+            added.push(item)
+          }
+        }
+      }
+      // Even a text-only command result can change its live verdict without a
+      // revision. Unchanged tables visit only new candidates, never the flow.
+      refresh(added)
+    })
+    for (const item of flow.querySelectorAll(FLOW_ITEMS)) {
+      if (item.closest(FLOW_SLOT) === flow) items.add(item)
+    }
+    state = { sources, items, marked, observer, refresh }
+    TURN_MARKS.set(flow, state)
+    observer.observe(flow, { childList: true, subtree: true })
+  }
+  const readers = state.sources[kind]
+  readers.set(read, (readers.get(read) ?? 0) + 1)
+  state.refresh()
 }
 
-/**
- * Release one row's claim on `turn`; the mark leaves with the last claim.
- * @param flow - the Chat flow element.
- * @param turn - Turn number to release.
- */
-function unmarkTurn(flow: Element, turn: string): void {
-  const claims = TURN_MARKS.get(flow)
-  const held = claims?.get(turn) ?? 0
-  if (claims === undefined || held <= 0) return
-  if (held > 1) {
-    claims.set(turn, held - 1)
-    return
-  }
-  claims.delete(turn)
-  for (const item of flow.querySelectorAll(`[data-chat-turn="${turn}"]`)) {
-    item.removeAttribute('data-dsh-redo-hidden')
-  }
+/** Release one reader's claim; disconnect and clear marks after the last cell. */
+function unmarkTurn(flow: Element, kind: 'turn' | 'command', read: () => readonly (number | string)[]): void {
+  const state = TURN_MARKS.get(flow)
+  if (state === undefined) return
+  const readers = state.sources[kind]
+  const held = readers.get(read) ?? 0
+  if (held > 1) readers.set(read, held - 1)
+  else readers.delete(read)
+  state.refresh()
+  if (state.sources.turn.size !== 0 || state.sources.command.size !== 0) return
+  state.observer.disconnect()
+  TURN_MARKS.delete(flow)
 }
 
 /** One Session's live binding generation, as the row caches need to see it. */
@@ -612,33 +690,8 @@ function RedoUserMessage({
   useLayoutEffect(() => {
     const flow = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? null
     if (flow === null) return undefined
-    const claimed = new Set<string>()
-    const apply = () => {
-      for (const turn of hiddenTurns()) {
-        const key = String(turn)
-        if (!/^\d+$/u.test(key)) continue
-        // Claim once per Turn, but mark on every pass: a row of a retracted Turn
-        // can land after the first one, and the claim count belongs to the
-        // Turn, not to the rows it happened to find.
-        if (!claimed.has(key)) {
-          claimed.add(key)
-          markTurn(flow, key)
-        }
-        for (const item of flow.querySelectorAll(`[data-chat-turn="${key}"]`)) {
-          item.setAttribute('data-dsh-redo-hidden', '')
-        }
-      }
-    }
-    apply()
-    // Rows of a retracted Turn land after the first pass — the usage tail is
-    // appended once the turn closes — and the flow rebuilds rows later, so a
-    // one-shot pass would leave them on screen.
-    const observer = new MutationObserver(apply)
-    observer.observe(flow, { childList: true, subtree: true })
-    return () => {
-      observer.disconnect()
-      for (const key of claimed) unmarkTurn(flow, key)
-    }
+    markTurn(flow, 'turn', hiddenTurns)
+    return () => { unmarkTurn(flow, 'turn', hiddenTurns) }
   }, [hiddenTurns, revision])
 
   // The command card is a separate concern from the row: a file restore writes a
@@ -650,22 +703,8 @@ function RedoUserMessage({
   useLayoutEffect(() => {
     const flow = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? null
     if (flow === null) return undefined
-    const marked = new Set<Element>()
-    const apply = () => {
-      for (const key of shadowedCommandKeys()) {
-        for (const item of flow.querySelectorAll(`[data-chat-node-key$="${key}"]`)) {
-          item.setAttribute('data-dsh-redo-hidden', '')
-          marked.add(item)
-        }
-      }
-    }
-    apply()
-    const observer = new MutationObserver(apply)
-    observer.observe(flow, { childList: true, subtree: true })
-    return () => {
-      observer.disconnect()
-      for (const item of marked) item.removeAttribute('data-dsh-redo-hidden')
-    }
+    markTurn(flow, 'command', shadowedCommandKeys)
+    return () => { unmarkTurn(flow, 'command', shadowedCommandKeys) }
   }, [shadowedCommandKeys, revision])
 
   const [busy, setBusy] = useState(false)
@@ -1235,7 +1274,11 @@ export function apply(ctx: Context): void {
     if (existing !== undefined) return existing
     const watch = bindingWatch(id)
     const listeners = new Set<() => void>()
+    let running = watch.current()?.session.getSnapshot().running ?? false
     const notify = (): void => {
+      const next = watch.current()?.session.getSnapshot().running ?? false
+      if (next === running) return
+      running = next
       for (const listener of [...listeners]) listener()
     }
     let subscribed: { readonly session: SessionFace; readonly stop: () => void } | undefined
@@ -1272,14 +1315,25 @@ export function apply(ctx: Context): void {
    * @param id - Session whose window is read.
    * @returns the loaded events, oldest first; empty while the Session is unbound.
    */
-  const windowEvents = (id: string): readonly SurfaceEventLike[] => {
-    const binding = clientSessions(ctx).binding(id as SessionId)
-    if (binding === undefined) return []
+  type EventWindow = SessionEventWindow
+  // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+  // The Host's immutable snapshot is the cache key, not a Session id: replaced
+  // windows can be collected, and a re-materialized Session cannot reuse stale
+  // events. Both live derivation and click-time checks share the same unwrap.
+  const eventsByWindow = new WeakMap<EventWindow, readonly SurfaceEventLike[]>()
+  const eventsInWindow = (snapshot: EventWindow): readonly SurfaceEventLike[] => {
+    const existing = eventsByWindow.get(snapshot)
+    if (existing !== undefined) return existing
     const events: SurfaceEventLike[] = []
-    for (const entry of binding.eventSource.getSnapshot().entries) {
+    for (const entry of snapshot.entries) {
       if (entry.type === 'event') events.push(entry.event)
     }
+    eventsByWindow.set(snapshot, events)
     return events
+  }
+  const windowEvents = (id: string): readonly SurfaceEventLike[] => {
+    const binding = clientSessions(ctx).binding(id as SessionId)
+    return binding === undefined ? [] : eventsInWindow(binding.eventSource.getSnapshot())
   }
 
   // Shadowed-set feeds read each Session's own event window, so a retraction
@@ -1320,28 +1374,48 @@ export function apply(ctx: Context): void {
     // and a feed that kept the old subscription silently stopped hearing about
     // every later retraction.
     let subscribed: { readonly source: SessionEventSource; readonly stop: () => void } | undefined
+    let lastWindow: EventWindow | undefined
+    const affectsVisibility = (event: SurfaceEventLike): boolean => (
+      event.type === 'turn/start' || event.type === 'turn/end'
+      || event.type === 'user/message' || event.type === 'system/message'
+      || (event.surfaceOp !== undefined && covers(RANGES.get(id) ?? [], event.seq))
+    )
     const read = (): void => {
       const binding = watch.current()
       if (binding === undefined) {
-        // Released: that window is gone, and holding its listener would also
-        // keep this feed from ever subscribing to the next one.
+        // Release both the subscription and its last immutable window.
         subscribed?.stop()
         subscribed = undefined
+        lastWindow = undefined
         return
       }
       if (subscribed?.source !== binding.eventSource) {
         subscribed?.stop()
-        // Subscribed before the read, so an append that lands between the two
-        // steps cannot be missed — a live retraction is exactly that append.
+        lastWindow = undefined
+        // Subscribe before reading so a live retraction cannot be missed.
         subscribed = { source: binding.eventSource, stop: binding.eventSource.subscribe(read) }
       }
-      // Both derivations read the same window; one snapshot keeps them from
-      // describing two different moments if an event lands between the calls.
-      const events = windowEvents(id)
-      publish(deriveIntervals(events), deriveHiddenTurns(events))
+      const snapshot: EventWindow = binding.eventSource.getSnapshot()
+      if (snapshot === lastWindow) return
+      const previous = lastWindow
+      lastWindow = snapshot
+      // Only trust the exact delta when no publication was missed. Prepend,
+      // replacement and a new source always replay the full durable window.
+      // Transient chunks and unrelated log rows cannot affect these two tables;
+      // avoid even forcing the Host's lazy history array for those publications.
+      if (previous !== undefined && snapshot.revision === previous.revision + 1) {
+        const change = snapshot.change
+        if (change.kind === 'append'
+          && !change.entries.some(entry => entry.type === 'event' && affectsVisibility(entry.event))) return
+        if (change.kind === 'settle-assistant'
+          && (change.entry === undefined || !affectsVisibility(change.entry.event))) return
+      }
+      const events = eventsInWindow(snapshot)
+      const intervals = deriveIntervals(events)
+      publish(intervals, deriveHiddenTurns(events, intervals))
     }
     watchStops.push(watch.subscribe(read))
-    watchStops.push(() => { subscribed?.stop(); subscribed = undefined })
+    watchStops.push(() => { subscribed?.stop(); subscribed = undefined; lastWindow = undefined })
     const feed: RangeFeed = {
       subscribe: (listener) => {
         // A cell can mount before its Session binding exists; every new
@@ -1396,20 +1470,35 @@ export function apply(ctx: Context): void {
   const shadowedCommandKeys = (id: string): (() => readonly string[]) => {
     const existing = commandKeyReaders.get(id)
     if (existing !== undefined) return existing
+    let previous: unknown
+    let previousRevision = -1
+    let keys: readonly string[] = []
+    const clear = (): void => { previous = undefined; previousRevision = -1; keys = [] }
+    // Chat builders publish a new snapshot for every node update. A rewind can
+    // change the verdict even before that publication, so key on both facts.
+    // Never hold a released Session's node store in this reader's cache.
+    watchStops.push(bindingWatch(id).subscribe(clear))
+    watchStops.push(clear)
     const read = (): readonly string[] => {
       const snapshot = ctx.uiConversation.binding(id as SessionId).target('chat').getSnapshot()
       if (snapshot === undefined || snapshot.nodes.size === 0) {
+        clear()
         warnUnassembled(id)
-        return []
+        return keys
       }
-      const keys: string[] = []
+      const revision = rangeFeed(id).revision()
+      if (snapshot === previous && revision === previousRevision) return keys
+      const next: string[] = []
       for (const value of snapshot.nodes.values()) {
         const key = hideCommandCard(
           { kind: value.kind, data: value.data },
           (seq) => isSupersededSeq(id, seq),
         )
-        if (key !== undefined) keys.push(key)
+        if (key !== undefined) next.push(key)
       }
+      previous = snapshot
+      previousRevision = revision
+      keys = next
       return keys
     }
     commandKeyReaders.set(id, read)

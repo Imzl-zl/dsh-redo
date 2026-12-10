@@ -315,6 +315,109 @@ test('one row unmounting does not bring back a turn another row still hides', op
   assert.equal(hidden(target, 2), false, 'the last row leaving clears the mark')
 })
 
+test('a shared flow handles late turns and command cards without rescanning per mounted row', options, async t => {
+  const { dom, document, flowElement, anchor, entry } = flow([2, 3, 11])
+  const mark = 'data-dsh-redo-hidden'
+  const card = document.createElement('div')
+  card.dataset.chatNodeKey = 'scope:command-first'
+  flowElement.append(card)
+  const pending = document.createElement('div')
+  pending.dataset.chatNodeKey = 'scope:command-pending'
+  flowElement.append(pending)
+
+  // Count actual DOM operations, not elapsed time. StrictMode replays the
+  // initial setup/cleanup, so count *live* observers rather than constructors.
+  const active = new Set()
+  const proto = dom.window.MutationObserver.prototype
+  const { observe, disconnect } = proto
+  t.mock.method(proto, 'observe', function (element, ...args) {
+    if (element === flowElement) active.add(this)
+    return observe.call(this, element, ...args)
+  })
+  t.mock.method(proto, 'disconnect', function () {
+    active.delete(this)
+    return disconnect.call(this)
+  })
+  const queries = t.mock.method(flowElement, 'querySelectorAll')
+  let keys = ['command-first']
+  const props = rowProps({ hiddenTurns: () => [2, 3], shadowedCommandKeys: () => keys })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(anchor)
+  const render = count => root.render(react.createElement(react.StrictMode, null,
+    Array.from({ length: count }, (_, key) => react.createElement(entry.RedoUserMessage, { ...props, key }))))
+  await act(async () => { render(8) })
+  const live = active.size
+  const startup = queries.mock.callCount()
+  assert.equal(card.hasAttribute(mark), true)
+
+  // A restore-only command lands without changing the rewind revision. Its
+  // wrapper and a late usage row can arrive together inside an added subtree.
+  const page = document.createElement('section')
+  const usage = document.createElement('div')
+  usage.dataset.chatTurn = '3'
+  const late = document.createElement('div')
+  late.dataset.chatNodeKey = 'scope:command-late'
+  page.append(usage, late)
+  keys = [...keys, 'command-late']
+  await act(async () => { flowElement.append(page) })
+  assert.equal(usage.hasAttribute(mark), true)
+  assert.equal(late.hasAttribute(mark), true)
+  const afterPage = queries.mock.callCount()
+  await act(async () => { anchor.append(document.createTextNode('streaming')) })
+  const streaming = queries.mock.callCount() - afterPage
+  t.diagnostic(`8 rows: live observers=${live}, full-flow queries: mount=${startup}, late page=${afterPage - startup}, stream=${streaming}`)
+
+  // A command's verdict can change while its already-mounted card only gets a
+  // text result, with neither a new element nor a rewind revision publication.
+  assert.equal(pending.hasAttribute(mark), false)
+  keys = [...keys, 'command-pending']
+  await act(async () => { pending.append(document.createTextNode('restored')) })
+  assert.equal(pending.hasAttribute(mark), true)
+
+  await act(async () => { render(1) })
+  assert.equal(card.hasAttribute(mark), true)
+  assert.equal(usage.hasAttribute(mark), true)
+  await act(async () => { root.unmount() })
+  assert.equal(active.size, 0)
+  for (const item of [card, usage, late, pending]) assert.equal(item.hasAttribute(mark), false)
+  assert.equal(live, 1)
+  assert.ok(startup <= 2, 'at most one full-flow pass per StrictMode setup')
+  assert.ok(afterPage - startup <= 1, 'a new command may invalidate the command selection once')
+  assert.equal(streaming, 0, 'an unrelated text insertion does not rescan the flow')
+})
+
+test('moving a hidden row between retained flows preserves the destination claim', options, async () => {
+  const target = flow([2, 11])
+  const { document, flowElement, entry } = target
+  const otherFlow = document.createElement('div')
+  otherFlow.setAttribute('data-slot', 'conversation.chat.flow')
+  const otherAnchor = document.createElement('div')
+  otherFlow.append(otherAnchor)
+  document.body.append(otherFlow)
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const otherRoot = createRoot(otherAnchor)
+  const root = createRoot(target.anchor)
+  const props = rowProps({ hiddenTurns: () => [2] })
+  try {
+    await act(async () => { otherRoot.render(react.createElement(entry.RedoUserMessage, props)) })
+    await act(async () => { root.render(react.createElement(entry.RedoUserMessage, props)) })
+    const moved = flowElement.querySelector('[data-chat-turn="2"]')
+    assert.equal(moved.hasAttribute('data-dsh-redo-hidden'), true)
+    await act(async () => {
+      // Queue the destination observer first, then move the existing row.
+      otherAnchor.append(document.createTextNode('new result'))
+      otherFlow.append(moved)
+    })
+    assert.equal(moved.hasAttribute('data-dsh-redo-hidden'), true, 'the old flow must not clear the new flow\'s claim')
+    await act(async () => { root.unmount() })
+    assert.equal(moved.hasAttribute('data-dsh-redo-hidden'), true)
+    await act(async () => { otherRoot.unmount() })
+    assert.equal(moved.hasAttribute('data-dsh-redo-hidden'), false)
+  } finally {
+    await act(async () => { root.unmount(); otherRoot.unmount() })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------

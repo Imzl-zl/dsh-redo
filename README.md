@@ -6,7 +6,7 @@
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/v/dsh-redo?style=flat-square&color=CB3837" alt="npm version"></a>
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/dm/dsh-redo?style=flat-square" alt="npm downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="License: MIT"></a>
-    <img src="https://img.shields.io/badge/DSH-0.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.x">
+    <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.3.0-rc.1">
     <img src="https://img.shields.io/badge/platform-web-6B7280?style=flat-square" alt="Platform: web">
     <img src="https://img.shields.io/badge/plugin-cordis-8B5CF6?style=flat-square" alt="Plugin: cordis">
     <a href="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml"><img src="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -17,6 +17,8 @@
 
 ## 这是什么
 
+> **当前工作树尚未发布，双版本与全部安全边界待验证。**后续目标是**同一个插件版本、同一个安装包**兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`，不设 legacy 包或发行线。两版统一在轮末公共操作区明确选择原用户消息，确认/恢复在输入框上方；C2通过官方只读接口查询同一快照索引，执行仍严格预检。具体方案与未完成项见[实施计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)。下面安装契约与布局说明仍是当前源码状态，不能当成新方案已实现；没有真机/像素/Lexical证据。
+
 DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"的入口。**dsh-redo** 把这件事补上：选中任意一条
 自己发过的消息，**当场撤回**它和它之后的所有内容（模型上下文、界面、刷新之后都是如此），然后把原文放回输入框。
 
@@ -24,11 +26,13 @@ DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"�
 - 回答不满意或渠道抽风 → 重新生成，原样再来一次。
 - 想换个问法继续同一段对话 → 从任意一条消息撤回，后面的内容作废。
 
-## 功能
+## 当前源码功能（仍有主计划中的未闭合验收）
 
-- **撤回（立即生效、不可撤销）**：点一下先确认，确认后这条消息、它的回答、工具卡和之后的所有轮次一起从
-  对话里消失，模型上下文同步回到这条消息之前；原文和图片立刻放回**底部输入框**，**光标也一起回到输入框**
-  （可以直接接着打字）。想改完重发就直接发普通消息，不想发就不管它。
+- **撤回（立即生效、不可撤销）**：点一下先确认（确认区在输入框上方，不挤进消息图标行），确认后这条消息、
+  它的回答、工具卡和之后的所有轮次一起从对话里消失，模型上下文同步回到这条消息之前；原文和图片放回
+  **底部输入框**，**光标也一起回到输入框**（可以直接接着打字）。
+- **输入框有草稿时不会覆盖**：撤回后若输入框原本有内容、或你在操作期间输入了新内容，恢复内容会留在确认区，
+  由你点「采用恢复内容」才会写入。
 - **重新生成**：原样重发，一键，不经过输入框。
 - **文件也能回去**：撤回时可选「仅恢复文件」或「撤回并恢复文件」，把这一轮（以及之后每一轮）文件工具改过的
   内容还原、新建的文件删除。终端命令改的文件无法自动还原，界面会写明。**恢复不了就不会撤回**：命令先做只读
@@ -36,11 +40,11 @@ DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"�
   文件」同样先跑这条严格恢复，成功后才发新的请求。
 - **图片跟着走**：存的图读回字节、重新挂成草稿。
 - **破坏性操作有确认**：撤回永远先问一句；「之后还有几轮会被撤掉」按真实轮次数（含 goal 轮）说明。
-- **生成中禁用**：回答还在生成时按钮置灰，先把当前回答处理掉。
+- **生成中禁用**：回答还在生成时按钮置灰，先把当前回答处理掉；同一会话同时只允许一个破坏性操作。
 
 ## 安装
 
-需要 DSH `>= 0.2.2-rc.1 < 0.3.0`，在 Web GUI 里使用。发布物已含构建好的 `lib/`，不需要自己 build。
+需要 DSH `0.3.0-rc.1`（精确版本，cordis `4.2.0` / React `19.3.1`），在 Web GUI 里使用。发布物已含构建好的 `lib/`，不需要自己 build。
 
 ```sh
 dsh plugin --profile <profile> add dsh-redo
@@ -57,8 +61,9 @@ dsh plugin --profile <profile> add <本仓库绝对路径>
 
 ## 使用
 
-1. 鼠标移到任意一条**自己发的消息**上，气泡下方出现 `复制 / 重新生成 / 撤回`。
-2. **撤回**：确认后这条消息和之后的内容立刻消失，文字与图片回到输入框，光标也回到输入框。
+1. 鼠标移到任意一条**自己发的消息**上，气泡下方是官方的 `复制`，再加上本插件的 `重新生成`、`撤回` 两个图标。
+2. **撤回**：在输入框上方的确认区选 `仅撤回对话` 或 `撤回并恢复文件`；确认后这条消息和之后的内容立刻消失，
+   文字与图片回到输入框（输入框原本有草稿时改为「采用恢复内容」），光标也回到输入框。
 3. **重新生成**：有后续轮次或改过文件时先确认，否则一键直发；选「重新生成并恢复文件」时先把文件还原，
    再发新的请求。
 4. 输入框里改完按发送即可——那是一次普通发送。
@@ -75,14 +80,17 @@ dsh plugin --profile <profile> add <本仓库绝对路径>
   但用脚本回放日志仍能看到被撤回的那条文本。
 - **很久以前的重写可能不再隐藏**：界面上的隐藏依赖已加载的会话窗口；一次很早的替换若已落到窗口之外，
   刷新后旧消息会重新显示（模型上下文仍然正确）。
+- **快照索引证据由 C2 提供**：Host 经官方启动注入给出真实 store 根，浏览器经 Session 授权的文件只读通道读同一份索引；
+  面板按 `available` / `partial` / `no-snapshot` / `unknown` 说明证据，执行时仍由 Host 严格预检路径与副本。
 
 ## 兼容性
 
 | 项目 | 说明 |
 | --- | --- |
-| DSH | `>= 0.2.2-rc.1 < 0.3.0`，基于 `0.2.2-rc.2`（cordis `4.1.0`）验证 |
+| 当前声明 | `0.2.2-rc.5 || 0.3.0-rc.1`（精确 union；rc.5 = cordis `4.1.0` / React `18.3.1`，rc.1 = cordis `4.2.0` / React `19.3.1`） |
+| 验证方式 | 同一个 tarball（同一 SHA-256）分别装入两个隔离 profile，完成加载、turnTail 动作、`input.dock` 确认、撤回+恢复与重新生成 |
 | 平台 | Web GUI |
-| 扩展点 | keyed slot `conversation.chat.node`、`agent/pre-step`、`agent/request`、`ctx.commands` |
+| 扩展点 | `conversation.chat.turnTail`、`conversation.input.dock`、`agent/pre-step`、`agent/request`、`ctx.commands` |
 
 ## 开发
 

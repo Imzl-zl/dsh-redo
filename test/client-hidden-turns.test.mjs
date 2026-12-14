@@ -112,6 +112,29 @@ function makeSession(running = false) {
 }
 
 /**
+ * One Chat node store, in the shape the Host publishes.
+ *
+ * The shipped `ChatNodeStore` is a live reader: `get`, `source`,
+ * `bottomSource`, `turnDataSource`, `processSource` and `values`, and **no
+ * `size`**. This double offers `values` alone — the only member this plugin
+ * reads — because a `Map` here quietly lent the plugin a `size` that the real
+ * store does not have, which is how `nodes.size` survived on a store whose
+ * emptiness cannot be asked that way.
+ *
+ * @param nodes - materialized nodes, in the order the store should report them.
+ * @param onScan - called once per `values()` read, so a test can count traversals.
+ * @returns the store face.
+ */
+function chatNodeStore(nodes, onScan = () => {}) {
+  return {
+    values() {
+      onScan()
+      return nodes
+    },
+  }
+}
+
+/**
  * One mounted plugin: its registered slot definition and the injected actions.
  * @param events - durable events the Session's window publishes.
  * @returns the registered definition and the actions it injected.
@@ -138,6 +161,7 @@ function mount(events) {
     clearTimeout,
     queueMicrotask,
     MutationObserver: dom.window.MutationObserver,
+    AbortController: dom.window.AbortController ?? globalThis.AbortController,
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node,
@@ -147,22 +171,30 @@ function mount(events) {
   })
   const { apply } = module.exports
 
-  let injected
-  const sessionId = 'session-rewound'
-  // The Host's reference-count publication: it fires when the last view releases
+  const faces = new Map()
+  const slotNames = []
+  const sessionId = 'session-rewound'  // The Host's reference-count publication: it fires when the last view releases
   // the Session and when a view retains it again.
   let notifyRetention = () => {}
   let source = makeSource(events)
   let session = makeSession()
   let binding = { session, eventSource: source }
-  let conversationSnapshot = { nodes: new Map() }
+  let conversationSnapshot = { nodes: chatNodeStore([]) }
   let nodeScans = 0
   apply({
     effect() {},
-    locale: { getLocale: () => ({ active: 'zh' }), register() {} },
+    // No getLocale: the seats translate through the 	 the slot hands them, so
+    // a plugin that still resolved the locale itself would crash here.
+    locale: { register() {} },
     slots: {
       inject(_name, factory) { factory() },
-      register(definition) { injected = definition.inject(sessionId) },
+      register(definition) {
+        const face = definition.inject(sessionId)
+        slotNames.push(definition.name)
+        // Two registrations share the input dock, so the id is part of the key.
+        faces.set(`${definition.name}:${definition.id}`, face)
+        return () => {}
+      },
     },
     sessions: {
       binding: () => binding,
@@ -179,9 +211,15 @@ function mount(events) {
     uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => conversationSnapshot }) }) },
     remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
   })
-  assert.ok(injected, 'the production user slot must register its actions')
+  assert.ok(faces.has('conversation.chat.turnTail:redo-actions'), 'the Turn-tail actions seat must register')
+  assert.ok(faces.has('conversation.input.dock:redo-visibility'), 'the visibility seat must register')
+  assert.ok(faces.has('conversation.input.dock:redo-panel'), 'the confirmation panel must register')
   return {
-    actions: injected,
+    actions: faces.get('conversation.chat.turnTail:redo-actions'),
+    visibility: faces.get('conversation.input.dock:redo-visibility'),
+    panel: faces.get('conversation.input.dock:redo-panel'),
+    /** @returns every slot name the plugin registered, in order. */
+    get slotNames() { return slotNames },
     dom,
     /** @returns the window the current binding publishes. */
     get source() { return source },
@@ -189,11 +227,8 @@ function mount(events) {
     get session() { return session },
     get nodeScans() { return nodeScans },
     setConversation(nodes) {
-      const table = new Map(nodes.map((node, index) => [String(index), node]))
-      const values = table.values.bind(table)
-      table.values = () => { nodeScans += 1; return values() }
       // The real Chat builder mints a new snapshot after every node update.
-      conversationSnapshot = { nodes: table }
+      conversationSnapshot = { nodes: chatNodeStore(nodes, () => { nodeScans += 1 }) }
     },
     /**
      * Release and re-materialize the Session, exactly as the controller does
@@ -260,14 +295,14 @@ const options = { timeout: 60_000 }
 // runner. All queries still go through the production slot's real actions.
 test('one stable event window is unwrapped once across subscriptions and action reads', options, t => {
   const harness = mount(retractedSession(liveSession()))
-  const { actions, source } = harness
+  const { actions, visibility, source } = harness
   const before = source.entriesReads
   const stops = []
   for (let row = 0; row < 100; row += 1) {
-    stops.push(actions.subscribeSuperseded(() => {}))
-    assert.equal(actions.isHidden(1), true)
+    stops.push(visibility.subscribeSuperseded(() => {}))
+    assert.equal(visibility.hiddenTurns().includes(1), true)
     assert.equal(actions.laterTurns(5), 0)
-    assert.equal(actions.changedFiles(5), false)
+    assert.equal(actions.fileChanges(5), 'none')
   }
   for (const stop of stops) stop()
   const reads = source.entriesReads - before
@@ -279,21 +314,21 @@ test('command keys reuse a stable chat snapshot and invalidate for both nodes an
   const harness = mount(liveSession())
   const card = { kind: 'command', data: { name: 'redo', args: '1', commandId: 'r' } }
   harness.setConversation([card])
-  for (let row = 0; row < 100; row += 1) assert.deepEqual([...harness.actions.shadowedCommandKeys()], [])
+  for (let row = 0; row < 100; row += 1) assert.deepEqual([...harness.visibility.shadowedCommandKeys()], [])
   const stable = harness.nodeScans
   harness.publish(retractedSession(liveSession()))
-  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandr'], 'rewind invalidates the same chat snapshot')
+  assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandr'], 'rewind invalidates the same chat snapshot')
   harness.setConversation([card, { kind: 'command', data: { name: 'redo', args: '5 restore', commandId: 'f' } }])
-  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandr', 'commandf'], 'a late restore command invalidates without a rewind')
+  assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandr', 'commandf'], 'a late restore command invalidates without a rewind')
   harness.publish(liveSession())
-  assert.deepEqual([...harness.actions.shadowedCommandKeys()], ['commandf'], 'window replacement removes obsolete shadows')
+  assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandf'], 'window replacement removes obsolete shadows')
   t.diagnostic(`100 stable chat reads: node-table scans=${stable}`)
   assert.equal(stable, 1, 'unchanged chat snapshots must not be rescanned per reader')
 })
 
 test('stream and unrelated log deltas do not materialize history, but retraction still does', options, t => {
   const harness = mount(liveSession())
-  const { actions, source } = harness
+  const { actions, visibility, source } = harness
   const before = source.entriesReads
   for (let frame = 0; frame < 100; frame += 1) {
     source.append({ type: 'transient', event: {
@@ -303,17 +338,17 @@ test('stream and unrelated log deltas do not materialize history, but retraction
   source.append({ type: 'event', event: { type: 'workspace/changes', seq: 7, data: { turn: 2 } } })
   source.settle({ type: 'event', event: { type: 'assistant/message', seq: 8, surfaceOp: 'append', data: { turn: 2 } } })
   const reads = source.entriesReads - before
-  assert.equal(actions.changedFiles(5), true, 'the action must still see the skipped workspace delta')
+  assert.equal(actions.fileChanges(5), 'changed', 'the action must still see the skipped workspace delta')
   harness.publish(retractedSession(liveSession()))
-  assert.equal(actions.isHidden(1), true, 'a real replace must refresh immediately')
-  assert.deepEqual([...actions.hiddenTurns()], [1, 3])
+  assert.equal(visibility.hiddenTurns().includes(1), true, 'a real replace must refresh immediately')
+  assert.deepEqual([...visibility.hiddenTurns()], [1, 3])
   t.diagnostic(`100 stream frames + log + settlement: plugin event-window reads/unwraps=${reads}`)
   assert.equal(reads, 0, 'irrelevant deltas must not force the lazy full window')
 })
 
 test('a rewound goal turn is reported as hidden although it has no user message', options, () => {
-  const { actions } = mount(rewoundGoalSession())
-  const turns = actions.hiddenTurns()
+  const { actions, visibility } = mount(rewoundGoalSession())
+  const turns = visibility.hiddenTurns()
   assert.equal(turns.includes(2), true, `turn 2 must leave the screen; got [${turns.join(',')}]`)
   assert.equal(turns.includes(1), true, 'turn 1 is rewound too')
   assert.equal(turns.includes(3), false, 'the turn carrying the new message stays')
@@ -321,9 +356,9 @@ test('a rewound goal turn is reported as hidden although it has no user message'
 
 test('an untouched goal turn is not hidden', options, () => {
   const events = rewoundGoalSession().filter(event => event.type !== 'system/message')
-  const { actions } = mount(events)
+  const { actions, visibility } = mount(events)
   // The array comes from the plugin's own realm, so compare its contents.
-  assert.equal(actions.hiddenTurns().length, 0)
+  assert.equal(visibility.hiddenTurns().length, 0)
 })
 
 test('the reported session replays into the same answer', options, () => {
@@ -331,8 +366,8 @@ test('the reported session replays into the same answer', options, () => {
   const fixture = JSON.parse(readFileSync(
     fileURLToPath(new URL('./fixtures/reported-session.json', import.meta.url)), 'utf8',
   ))
-  const { actions } = mount(fixture.events)
-  const turns = [...actions.hiddenTurns()]
+  const { actions, visibility } = mount(fixture.events)
+  const turns = [...visibility.hiddenTurns()]
   assert.deepEqual(turns, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 })
 
@@ -404,15 +439,15 @@ test('a retraction appended after the Session was re-materialized is still hidde
   const target = 1
   const base = liveSession()
   const harness = mount(base)
-  assert.equal(harness.actions.isHidden(target), false, 'nothing has been retracted yet')
+  assert.equal(harness.visibility.hiddenTurns().includes(target), false, 'nothing has been retracted yet')
 
   // Reopen the Session: new Session, new window, retention republication.
   harness.rebind(base)
   // The retraction then lands as a live append on the *new* window.
   harness.publish(retractedSession(base))
 
-  assert.equal(harness.actions.isHidden(target), true, 'the retracted message must leave the conversation')
-  assert.deepEqual([...harness.actions.hiddenTurns()].sort((left, right) => left - right), [1, 3])
+  assert.equal(harness.visibility.hiddenTurns().includes(target), true, 'the retracted message must leave the conversation')
+  assert.deepEqual([...harness.visibility.hiddenTurns()].sort((left, right) => left - right), [1, 3])
 })
 
 test('only changes to the running flag notify the message rows', options, t => {
@@ -449,4 +484,42 @@ test('the running flag keeps notifying after the Session was re-materialized', o
   assert.equal(seen.length > before, true, 'the row must be woken by the live Session, not the dead one')
   assert.equal(harness.actions.isRunning(), true)
   stop()
+})
+test('the plugin registers only the two seats both supported hosts publish', options, () => {
+  const harness = mount(liveSession())
+  // The sole-version `user-actions` and `composer.dock` seats are deliberately
+  // gone: a single artifact cannot depend on a seat one supported host lacks, and
+  // keeping both would be the dual UI this migration removed.
+  assert.deepEqual(
+    [...new Set(harness.slotNames)].sort(),
+    ['conversation.chat.turnTail', 'conversation.input.dock'],
+  )
+  assert.equal(
+    Object.hasOwn(harness.actions, 'message'),
+    false,
+    'the tail must resolve targets from the Chat index, not from a second id-to-seq event-window scan',
+  )
+})
+
+test('a fresh session holding only metadata events does not warn about an unassembled Conversation', options, (t) => {
+  const warnings = []
+  t.mock.method(console, 'warn', (message) => { warnings.push(String(message)) })
+  const harness = mount([
+    { type: 'permission/preset', seq: 0, data: {} },
+    { type: 'sandbox/mode', seq: 1, data: {} },
+    { type: 'approval/policy', seq: 2, data: {} },
+    { type: 'session/end-seed', seq: 3, data: {} },
+  ])
+  assert.deepEqual([...harness.visibility.shadowedCommandKeys()], [])
+  assert.deepEqual(warnings, [], 'metadata-only sessions legitimately have zero Chat nodes')
+
+  // Once a real conversation event exists while Chat still reports zero nodes,
+  // the diagnostic still fires once.
+  harness.publish([
+    { type: 'permission/preset', seq: 0, data: {} },
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+  ])
+  assert.deepEqual([...harness.visibility.shadowedCommandKeys()], [])
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /Conversation is not assembled/u)
 })

@@ -21,14 +21,14 @@
  * The same window answers what a retraction costs: how many Turns after the
  * message are still on the surface (`countLaterTurns`, counted in Turns so a
  * goal round is not dropped from the count) and whether any of them touched the
- * workspace (`turnChangedFiles`, which is what offers the file restore).
+ * workspace (`turnFileChanges`, which is what offers the file restore).
  */
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  countLaterTurns, covers, deriveIntervals, deriveRetractionTurns, turnChangedFiles,
+  countLaterTurns, covers, deriveIntervals, deriveRetractionTurns, turnFileChanges,
   type SurfaceEventLike,
 } from '../src/client/intervals.ts'
 
@@ -242,7 +242,7 @@ test('a reload rebuilds the same intervals from the window alone', () => {
 })
 
 // ---------------------------------------------------------------------------
-// turnChangedFiles: which Turns get the file-restore choice
+// turnFileChanges: what can be said about files in a retraction span
 // ---------------------------------------------------------------------------
 
 test('a turn that recorded a workspace change is reported as changing files', () => {
@@ -252,16 +252,33 @@ test('a turn that recorded a workspace change is reported as changing files', ()
     at(3, 'workspace/changes', undefined, { turn: 7 }),
     at(4, 'turn/end', undefined, { turn: 7 }),
   ]
-  assert.equal(turnChangedFiles(window, 2), true)
+  assert.equal(turnFileChanges(window, 2), 'changed')
 })
 
-test('a turn with no workspace change event is not offered the file choice', () => {
+// The old answer here was `false`, from reading "no `workspace/changes` card" as
+// "no file changed". That inference died with the recorder's 3-second git
+// timeout: a timed-out probe writes no card, so an absent card proves nothing.
+// What *is* provable is a span that ran no tool at all — a model cannot reach a
+// file without one — and that is what still keeps the one-click path.
+test('a turn that ran no tool at all provably changed no files', () => {
   const window = [
     at(1, 'turn/start', undefined, { turn: 7 }),
     at(2, 'user/message', 'append'),
     at(3, 'turn/end', undefined, { turn: 7 }),
   ]
-  assert.equal(turnChangedFiles(window, 2), false)
+  assert.equal(turnFileChanges(window, 2), 'none')
+})
+
+test('a turn that ran a tool without a changes card is unknown, not clean', () => {
+  // A shell-only commit, or a recorder whose git probe timed out: both leave a
+  // tool in the log and no card, and neither may skip the file choice.
+  const window = [
+    at(1, 'turn/start', undefined, { turn: 7 }),
+    at(2, 'user/message', 'append'),
+    at(3, 'tool/result', 'append', { turn: 7 }),
+    at(4, 'turn/end', undefined, { turn: 7 }),
+  ]
+  assert.equal(turnFileChanges(window, 2), 'unknown')
 })
 
 test('a change recorded for another turn does not count', () => {
@@ -274,17 +291,27 @@ test('a change recorded for another turn does not count', () => {
     at(6, 'user/message', 'append'),
     at(7, 'turn/end', undefined, { turn: 7 }),
   ]
-  assert.equal(turnChangedFiles(window, 6), false, 'turn 7 changed nothing')
-  assert.equal(turnChangedFiles(window, 2), true, 'turn 6 did change files')
+  assert.equal(turnFileChanges(window, 6), 'none', 'turn 7 ran no tool')
+  assert.equal(turnFileChanges(window, 2), 'changed', 'turn 6 did change files')
 })
 
-test('an unknown seq is never reported as changing files', () => {
+test('an unknown seq is reported as unknown rather than clean', () => {
   const window = [
     at(1, 'turn/start', undefined, { turn: 1 }),
     at(2, 'user/message', 'append'),
     at(3, 'workspace/changes', undefined, { turn: 1 }),
   ]
-  assert.equal(turnChangedFiles(window, 99), false)
+  assert.equal(turnFileChanges(window, 99), 'unknown')
+})
+
+test('a window that pages in mid-turn is unknown, not clean', () => {
+  // The Turn's `turn/start` is not loaded, so the tools it ran before the page
+  // began are invisible — and a "none" here would silently skip the restore.
+  const window = [
+    at(4, 'user/message', 'append', { turn: 7 }),
+    at(5, 'turn/end', undefined, { turn: 7 }),
+  ]
+  assert.equal(turnFileChanges(window, 4), 'unknown')
 })
 
 test('a later turn that changed files offers the file choice too', () => {
@@ -302,8 +329,8 @@ test('a later turn that changed files offers the file choice too', () => {
     answer(7, 4),
     turnEnd(8, 4),
   ]
-  assert.equal(turnChangedFiles(window, 2), true, 'the target Turn changed nothing, the Turn after it did')
-  assert.equal(turnChangedFiles(window, 5), true, 'its own Turn changed files')
+  assert.equal(turnFileChanges(window, 2), 'changed', 'the target Turn changed nothing, the Turn after it did')
+  assert.equal(turnFileChanges(window, 5), 'changed', 'its own Turn changed files')
 })
 
 test('a later turn an earlier rewind removed does not offer the file choice', () => {
@@ -324,7 +351,7 @@ test('a later turn an earlier rewind removed does not offer the file choice', ()
     human(11, 5),
     turnEnd(12, 5),
   ]
-  assert.equal(turnChangedFiles(window, 2), false, 'every surface node of Turn 4 is inside the interval')
+  assert.equal(turnFileChanges(window, 2), 'none', 'every surface node of Turn 4 is inside the interval')
 })
 
 // ---------------------------------------------------------------------------

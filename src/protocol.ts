@@ -27,8 +27,26 @@
  */
 export const RETRACT_HOOK = 'dsh-redo/retract'
 
-/** Prefix the client writes into the prompt request id of a retry. */
-export const REDO_PREFIX = 'redo:'
+/**
+ * The result text of a retry that rewound the conversation but never admitted
+ * the new message.
+ *
+ * The Host writes it and the client matches it exactly, so the panel can hand the
+ * original text back instead of pretending the regeneration happened. It is a
+ * whole-line constant rather than a substring on purpose: a translated or
+ * user-visible sentence must never be able to trigger the recovery path.
+ */
+export const RETRY_NOT_ADMITTED
+  = 'redo: retry committed but the new message was not admitted; the original content is still in the session log'
+
+/**
+ * Whether a command result says the retry rewound but did not send.
+ * @param text - a command result's text, verbatim.
+ * @returns true for exactly that outcome.
+ */
+export function retryCommittedButNotSent(text: string | undefined): boolean {
+  return text === RETRY_NOT_ADMITTED
+}
 
 /** The counts one restore reports, in the order the summary prints them. */
 export interface RestoreCounts {
@@ -66,4 +84,21 @@ export function parseRestoreSummary(text: string | undefined): RestoreCounts | u
   if (match === null) return undefined
   return { restored: Number(match[1]), removed: Number(match[2]), skipped: Number(match[3]) }
 }
-
+/**
+ * Read the trailing detail a restore appended after its counts.
+ *
+ * A loose restore may succeed partially, or over a range it can prove only
+ * partly; the handler says so after the stable summary line. The counts stay
+ * parseable, and the detail must reach the user instead of being dropped by the
+ * client's own formatting.
+ *
+ * @param text - a command result's text, verbatim.
+ * @returns the detail without its separator, or undefined when there is none.
+ */
+export function restoreDetail(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined
+  const match = /^redo: restored \d+, removed \d+, skipped \d+(.*)$/u.exec(text)
+  if (match === null) return undefined
+  const detail = (match[1] ?? '').replace(/^[;\s]+/u, '').trim()
+  return detail === '' ? undefined : detail
+}

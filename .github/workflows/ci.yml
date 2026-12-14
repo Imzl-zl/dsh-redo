@@ -6,6 +6,47 @@ on:
   pull_request:
 
 jobs:
+  # `engines.dsh` is what DSH enforces at install and profile start; the dev
+  # dependencies are the type-check target. This job keeps the two in step, using
+  # the same rule the test suite runs: `engines.dsh` names exactly the verified
+  # targets, every `@deepseek-ai/dsh*` pin sits on the root target, and cordis /
+  # React match that release's graph. A release is added by adding a row to
+  # `scripts/dsh-targets.mjs` — not by editing a range.
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/check-contract.mjs
+
+  # The matrix comes from the target table, so the jobs below cannot list a
+  # different set of releases than the contract does. A verified target is a
+  # release blocker; a candidate runs with `continue-on-error` to earn verified
+  # status, and a failure there is a finding, not a release blocker.
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.emit.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: emit
+        run: |
+          node --input-type=module -e '
+            import { TARGETS } from "./scripts/dsh-targets.mjs"
+            const include = Object.entries(TARGETS).map(([target, graph]) => ({
+              target, cordis: graph.cordis, react: graph.reactVersion, blocking: graph.status === "verified",
+            }))
+            process.stdout.write(`matrix=${JSON.stringify({ include })}\n`)
+          ' >> "$GITHUB_OUTPUT"
+
+  # The development target IS the declared target, so this job is also the primary
+  # compatibility check: install, type-check, test and build against the one
+  # release `engines.dsh` admits.
   build:
     runs-on: ubuntu-latest
     steps:
@@ -20,27 +61,32 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The plugin is an out-of-tree extension: it must never bundle or require
+      # the host at runtime, and React must come from the shell's module table.
+      - run: node scripts/check-build.mjs
 
-  # `engines.dsh` is enforced at install and profile startup. This matrix checks
-  # the minimum supported release with its vendored cordis; build checks the
-  # development target. Dev dependencies are the type-check target, not the
-  # compatibility contract, so pin both explicitly here.
+  # Each target gets its own throwaway checkout and its own dependency graph, so
+  # nothing here moves the root lockfile: `pin-dsh-deps.mjs` reads the graph from
+  # the table and this job installs it. A candidate failing this job is evidence
+  # that it is not verified yet — which is exactly what its status says.
   compatibility:
+    needs: targets
     runs-on: ubuntu-latest
+    continue-on-error: ${{ !matrix.blocking }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # Minimum supported release; it also carries the complete-reference image-read API.
-          - dsh: '0.2.2-rc.1'
-            cordis: '4.1.0'
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    name: dsh ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node scripts/pin-dsh-deps.mjs ${{ matrix.dsh }} ${{ matrix.cordis }}
-      # The lockfile describes the default pins, so it is rebuilt for this row.
-      - run: rm -f package-lock.json && npm install
+      - run: node scripts/pin-dsh-deps.mjs --target ${{ matrix.target }}
+      # `npm install`, not `npm ci`: the pinned manifest no longer matches the
+      # root lockfile, and this graph is meant to be built fresh.
+      - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      - run: npm run build
+      - run: node scripts/check-build.mjs

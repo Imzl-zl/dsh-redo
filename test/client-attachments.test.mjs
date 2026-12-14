@@ -1,15 +1,18 @@
 /**
  * Exercise the registered browser actions against the complete-reference image
- * read API and the Host command that performs the retraction.
+ * read API, the Host command that performs the retraction, and the composer
+ * surface that adopts what a permanent action took out of the log.
  *
- * Two orderings are the whole point of this file:
+ * Three orderings are the whole point of this file:
  *
  * - the bytes are read **before** the command, because a retraction is
  *   permanent — an image that can no longer be read has to stop the click while
  *   the message is still there;
- * - the composer drafts are minted **after** the command succeeded, because a
- *   refused retraction must not leave an upload staged for a message that is
- *   still in the conversation.
+ * - a destructive commit re-reads the target, the Session generation, the
+ *   running flag and the confirmed span **after** every await, because the row
+ *   that opened it proved those facts earlier;
+ * - recovered content is adopted only through focus → draft → attachments, and a
+ *   refused attachment keeps the payload instead of dropping it.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -18,8 +21,10 @@ import { runInNewContext } from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
-// Compile the actual browser entry without mounting React. Capture its slot's
-// injected actions; only the Host services and composer boundary are replaced.
+import { RETRY_NOT_ADMITTED } from '../src/protocol.ts'
+
+// Compile the actual browser entry without mounting React. Capture its slots'
+// injected faces; only the Host services and composer boundary are replaced.
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/index.tsx', import.meta.url))],
   bundle: true,
@@ -38,16 +43,41 @@ runInNewContext(bundle.outputFiles[0].text, {
     throw new Error(`unexpected runtime dependency: ${name}`)
   },
   File, Uint8Array, btoa, setTimeout,
+  // The evidence query owns an AbortController, as a browser page has one.
+  AbortController: globalThis.AbortController,
   crypto: { randomUUID },
 })
 const { apply } = module.exports
 
+/** One Session event window, in the shape the controller publishes. */
+function makeSource(events) {
+  const listeners = new Set()
+  let entries = events.map(event => ({ type: 'event', event }))
+  let revision = 0
+  let snapshot = { entries, revision, hasMore: false, change: { kind: 'replace', entries } }
+  const publish = (next) => {
+    entries = next.map(event => ({ type: 'event', event }))
+    revision += 1
+    snapshot = { entries, revision, hasMore: false, change: { kind: 'replace', entries } }
+    for (const listener of [...listeners]) listener()
+  }
+  const source = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    publish,
+  }
+  return source
+}
+
 /**
  * Mount the browser entry over stand-in Host services.
  * @param options - make the stored image unreadable, what the command Remote
- *   should answer with, whether the Session resolves a scope, and whether the
- *   prompt is refused.
- * @returns the injected actions, and every boundary call in the order it happened.
+ *   should answer with, whether the Session resolves a scope, whether the prompt
+ *   is refused, and whether image reads are held open.
+ * @returns both seats' faces and every boundary call in the order it happened.
  */
 function setup({
   unreadable = false,
@@ -55,6 +85,7 @@ function setup({
   transport,
   focusable = true,
   promptFailure,
+  holdRead = false,
 } = {}) {
   const data = Uint8Array.of(0, 1, 127, 128, 254, 255)
   const image = {
@@ -63,14 +94,21 @@ function setup({
     name: 'picture.png', originalDimensions: { width: 4, height: 2 },
   }
   const calls = { order: [], reads: [], commands: [], drafts: [], prompts: [], focus: [] }
+  // The composer's own state, as SessionInput.state publishes it: adoption reads
+  // it at the moment of writing, so the harness's fake draft and this object must
+  // be the same fact.
+  const composer = { draft: '', draftRev: 0, phase: 'plain', attachmentIds: [] }
+  calls.composer = composer
+  let releaseRead = () => {}
+  const readGate = holdRead ? new Promise((resolve) => { releaseRead = resolve }) : undefined
   const session = {
-    getSnapshot: () => ({ running: false }),
-    // `SessionFace` publishes a running-state store; the redo actions subscribe
-    // to it eagerly now that a re-materialized Session has to be re-bound.
+    running: false,
+    getSnapshot: () => ({ running: session.running }),
     subscribe: () => () => {},
     async readAttachment(attachment) {
       calls.order.push(`read:${String(attachment.name)}`)
       calls.reads.push(attachment)
+      if (readGate !== undefined) await readGate
       // DSH's gateway now requires the whole ImageAttachmentRef, verifying its
       // ID, media type, byte count and dimensions against storage.
       if (unreadable || JSON.stringify(attachment) !== JSON.stringify(image)) {
@@ -84,6 +122,7 @@ function setup({
       if (promptFailure !== undefined) return { ok: false, error: { code: 'transport', message: promptFailure } }
       return { ok: true, value: { accepted: true } }
     },
+    setRunning(next) { session.running = next },
   }
   const conversation = {
     createDrafts(id, files, uploadImages) {
@@ -92,30 +131,32 @@ function setup({
       return files.map((_, index) => ({ id: `draft-${index}` }))
     },
     // The per-Session input facade: the only public route to `SessionInput`.
-    input: { for: (actx) => ({ focus() { calls.focus.push(actx) } }) },
+    input: {
+      for: (actx) => ({
+        focus() { calls.focus.push(actx); calls.order.push('focus') },
+        state: { getSnapshot: () => ({ ...composer, attachmentIds: [...composer.attachmentIds] }) },
+      }),
+    },
   }
   const actx = { get: (name) => (name === 'conversation' ? conversation : undefined) }
-  let injected
   const sessionId = `session-${randomUUID()}`
+  const source = makeSource([])
+  // The Host publishes one binding object per retained generation; identity is
+  // the generation signal the commit checks compare.
+  let binding = { session, eventSource: source }
+  const faces = new Map()
   apply({
     effect() {},
-    locale: { getLocale: () => ({ active: 'zh' }) },
+    locale: { register() {} },
     slots: {
       inject(_name, factory) { factory() },
-      register(definition) { injected = definition.inject(sessionId) },
+      register(definition) {
+        faces.set(`${definition.name}:${definition.id}`, definition.inject(sessionId))
+        return () => {}
+      },
     },
-    // `SessionBinding.eventSource` is a required field of the Host contract, so
-    // the stand-in carries an empty window rather than omitting it; the
-    // retention publication is what tells the plugin a Session was replaced, so
-    // it is modelled too instead of left out.
     sessions: {
-      binding: () => ({
-        session,
-        eventSource: {
-          getSnapshot: () => ({ entries: [] }),
-          subscribe: () => () => {},
-        },
-      }),
+      binding: () => binding,
       retainInfo: () => ({
         getSnapshot: () => ({ referenceCount: 1, retainedBy: {} }),
         subscribe: () => () => {},
@@ -134,214 +175,416 @@ function setup({
       },
     } },
   })
-  assert.ok(injected, 'the production user slot must register its actions')
-  return { actions: injected, calls, image, data, sessionId, actx }
+  const row = faces.get('conversation.chat.turnTail:redo-actions')
+  const panel = faces.get('conversation.input.dock:redo-panel')
+  const visibility = faces.get('conversation.input.dock:redo-visibility')
+  assert.ok(row, 'the production Turn-tail slot must register its actions')
+  assert.ok(panel, 'the production confirmation panel must register')
+  assert.ok(visibility, 'the production visibility seat must register')
+  return {
+    row, panel, visibility, calls, image, data, sessionId, actx, source, session,
+    releaseRead: () => { releaseRead() },
+    /** Publish durable events on the live window, as a running Turn would. */
+    publish: (events) => { source.publish(events) },
+    /** Replace the Session's live generation, as a release/re-materialize does. */
+    rebind: (nextSession = session) => { binding = { session: nextSession, eventSource: source } },
+    /** Drop the live binding entirely, as the last view releasing the Session does. */
+    release: () => { binding = undefined },
+  }
+}
+
+/** One durable window with a single answered Turn whose user message is seq 1. */
+function windowWithTurn() {
+  let seq = 0
+  const events = []
+  const push = (type, surfaceOp, data) => {
+    const event = { type, seq: seq++, ...surfaceOp === undefined ? {} : { surfaceOp }, ...data === undefined ? {} : { data } }
+    events.push(event)
+    return event
+  }
+  push('turn/start', undefined, { turn: 1 })
+  push('user/message', 'append', {
+    id: 'msg-1', role: 'user', source: { kind: 'user', rpcId: 'rpc-1' }, content: [{ type: 'text', text: 'first question' }],
+  })
+  push('assistant/message', 'append', { turn: 1, step: 1, message: { id: 'a-1', role: 'assistant', content: [] } })
+  push('turn/end', undefined, { turn: 1, reason: { kind: 'completed' } })
+  return events
+}
+
+/** The same window with the shipped recorder's change card, so files are 'changed'. */
+function windowWithChanges() {
+  const events = windowWithTurn()
+  events.splice(3, 0, { type: 'workspace/changes', seq: 3, data: { turn: 1, changes: [{ path: 'demo.txt' }] } })
+  return events
+}
+
+/** The same window plus one more answered Turn, so a later Turn exists. */
+function windowWithSecondTurn() {
+  let seq = 4
+  const events = windowWithTurn()
+  const push = (type, surfaceOp, data) => {
+    const event = { type, seq: seq++, ...surfaceOp === undefined ? {} : { surfaceOp }, ...data === undefined ? {} : { data } }
+    events.push(event)
+    return event
+  }
+  push('turn/start', undefined, { turn: 2 })
+  push('user/message', 'append', {
+    id: 'msg-2', role: 'user', source: { kind: 'user', rpcId: 'rpc-2' }, content: [{ type: 'text', text: 'second question' }],
+  })
+  push('assistant/message', 'append', { turn: 2, step: 1, message: { id: 'a-2', role: 'assistant', content: [] } })
+  push('turn/end', undefined, { turn: 2, reason: { kind: 'completed' } })
+  return events
+}
+
+/** The action a row would capture for a message whose Turn provably ran no tool. */
+function action(overrides) {
+  return {
+    kind: 'retract',
+    messageId: 'msg-1',
+    target: 1,
+    text: 'a message the human sent',
+    images: [],
+    laterTurns: 0,
+    fileChanges: 'none',
+    composerEmpty: true,
+    draftRev: 0,
+    attachmentIds: [],
+    ...overrides,
+  }
+}
+
+/** Composer actions that record what the adoption path did, in order. */
+function inputActions(calls, { accepted = true, state = calls.composer } = {}) {
+  return {
+    setDraft(text) {
+      calls.order.push('draft')
+      calls.draft = text
+      // The real composer answers with a new revision; the adoption read-back
+      // compares the draft it wrote, so the fake has to record it.
+      if (state !== undefined) {
+        state.draft = text
+        state.draftRev += 1
+      }
+    },
+    addAttachments(ids) { calls.order.push('attachments'); calls.attachments = ids; return accepted },
+  }
 }
 
 const options = { timeout: 60_000 }
 
-test('retracting a stored image reads it before the command and stages it after', options, async () => {
-  const { actions, calls, image, data, sessionId } = setup()
-  const result = await actions.retract(9, [image], false)
+// ---------------------------------------------------------------------------
+// Reading before a permanent action, and re-checking after the wait
+// ---------------------------------------------------------------------------
 
-  assert.equal(result.ok, true, 'a readable stored image must not report attachment failure')
-  // The order is the contract: read first (a permanent retraction needs its
-  // content back), command second, drafts last (a refusal must stage nothing).
-  assert.deepEqual(calls.order, ['read:picture.png', 'command:/redo 9', 'drafts:1'])
-  assert.equal(calls.reads[0], image, 'readAttachment receives the complete reference unchanged')
-  assert.deepEqual(Array.from(result.draftIds), ['draft-0'])
-  assert.equal(calls.drafts[0].id, sessionId)
-  assert.equal(calls.drafts[0].uploadImages, true)
-  const [file] = calls.drafts[0].files
-  assert.equal(file.name, image.name)
-  assert.equal(file.type, image.mediaType)
-  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), data)
-  const [commandSession, line, attachments] = calls.commands[0]
-  assert.equal(commandSession, sessionId)
-  assert.equal(line, '/redo 9')
-  assert.equal(attachments.length, 0)
+test('retracting a stored image reads it before the command and hands it to the recovery payload', options, async () => {
+  const harness = setup()
+  const { row, panel, calls, image, data } = harness
+  harness.publish(windowWithTurn())
+
+  row.openAction(action({ images: [image] }), false)
+  await panel.run('retract')
+
+  assert.equal(calls.order[0], 'read:picture.png', 'the bytes come first: the retraction is permanent')
+  assert.deepEqual(calls.commands.map(entry => entry[1]), ['/redo 1'])
+  const recovery = panel.operations.snapshot().recovery
+  assert.equal(recovery?.text, 'a message the human sent')
+  assert.equal(recovery?.files.length, 1, 'the read file survives the command')
+  assert.deepEqual(new Uint8Array(await recovery.files[0].arrayBuffer()), data)
+  assert.equal(calls.drafts.length, 0, 'nothing is staged until the content is adopted')
+
+  const composer = inputActions(calls)
+  panel.adopt(composer, false)
+
+  assert.equal(calls.draft, 'a message the human sent')
+  assert.deepEqual([...calls.attachments], ['draft-0'])
+  assert.equal(calls.drafts.length, 1)
+  // Focus first: the composer's focus() restores the caret it last held, so a
+  // draft written before it would leave the caret at the start.
+  const focusAt = calls.order.indexOf('focus')
+  const draftAt = calls.order.indexOf('draft')
+  const attachmentsAt = calls.order.indexOf('attachments')
+  assert.ok(focusAt >= 0 && focusAt < draftAt && draftAt < attachmentsAt, calls.order.join(','))
+  assert.equal(panel.operations.snapshot().recovery, undefined, 'adopted content leaves the panel')
 })
 
 test('retracting with the file restore asks for it in the same command', options, async () => {
-  const { actions, calls, image } = setup()
-  const result = await actions.retract(9, [image], true)
-
-  assert.equal(result.ok, true)
-  assert.equal(calls.commands[0][1], '/redo 9 files')
+  const harness = setup()
+  harness.publish(windowWithChanges())
+  harness.row.openAction(action({ fileChanges: 'changed' }), false)
+  await harness.panel.run('retract-restore')
+  assert.deepEqual(harness.calls.commands.map(entry => entry[1]), ['/redo 1 files'])
 })
 
 test('an unreadable image stops the retraction before any command runs', options, async () => {
-  const { actions, calls, image } = setup({ unreadable: true })
-  const result = await actions.retract(9, [image], false)
+  const harness = setup({ unreadable: true })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ images: [harness.image] }), false)
+  await harness.panel.run('retract')
 
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'attachment')
-  assert.deepEqual(calls.order, ['read:picture.png'], 'nothing was retracted and nothing was staged')
-  assert.equal(calls.commands.length, 0)
-  assert.equal(calls.drafts.length, 0)
+  assert.equal(harness.calls.commands.length, 0, 'nothing was retracted')
+  assert.equal(harness.panel.operations.snapshot().recovery, undefined, 'and nothing was handed back')
+  assert.equal(harness.panel.operations.snapshot().feedback?.failure.code, 'attachment')
 })
 
-test('a refused retraction creates no composer drafts', options, async () => {
-  const text = 'redo: the session is still generating; retract once the turn has ended'
-  const { actions, calls, image } = setup({ result: { kind: 'error', text } })
-  const result = await actions.retract(9, [image], false)
+test('a refused retraction shows the host reason and hands nothing back', options, async () => {
+  const text = 'redo: the session is still generating; try again once the turn has ended'
+  const harness = setup({ result: { kind: 'error', text } })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action(), false)
+  await harness.panel.run('retract')
 
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'rejected')
-  assert.equal(result.message, text, 'the host reason reaches the row verbatim')
-  assert.deepEqual(calls.order, ['read:picture.png', 'command:/redo 9'], 'no drafts for a refused click')
-  assert.equal(calls.drafts.length, 0)
+  const state = harness.panel.operations.snapshot()
+  assert.equal(state.recovery, undefined)
+  assert.equal(state.feedback?.tone, 'error')
+  assert.equal(state.feedback.failure.message, text, 'the host reason reaches the panel verbatim')
+  assert.equal(harness.calls.drafts.length, 0)
 })
 
-test('retrying a stored image sends its bytes with the original text and metadata', options, async () => {
-  const { actions, calls, image, data } = setup()
-  const text = 'retry this picture'
-  const result = await actions.resend(9, [
-    { type: 'text', text }, { type: 'image', attachment: image },
-  ])
+test('a Turn that starts while the images are being read refuses the retraction', options, async () => {
+  const harness = setup({ holdRead: true })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ images: [harness.image] }), false)
 
-  assert.equal(result.ok, true, 'a readable stored image must reach the prompt')
-  assert.equal(calls.reads[0], image, 'retry uses the same complete-reference read API as retract')
-  const [parts, mode, signal, requestId] = calls.prompts[0]
-  assert.deepEqual(JSON.parse(JSON.stringify(parts)), [
-    { type: 'text', text },
-    { type: 'image', mediaType: image.mediaType, data: Buffer.from(data).toString('base64'), name: image.name },
-  ])
-  assert.equal(mode, 'queue')
-  assert.equal(signal, undefined)
-  assert.match(requestId, /^redo:9:[\da-f-]+$/)
+  const running = harness.panel.run('retract')
+  // The read is held open; another client starts a Turn. The commit must notice
+  // after the await and stop, rather than retract the Turn now in flight.
+  harness.session.setRunning(true)
+  harness.releaseRead()
+  await running
+
+  assert.equal(harness.calls.commands.length, 0, 'no command may run after the running flag moved')
+  assert.equal(harness.panel.operations.snapshot().feedback?.failure.code, 'running')
 })
 
-test('an unreadable image prevents retry from submitting partial content', options, async () => {
-  const { actions, calls, image } = setup({ unreadable: true })
-  const result = await actions.resend(9, [{ type: 'text', text: 'keep the image' }, { type: 'image', attachment: image }])
+test('a retry into a released Session is refused before any command', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ kind: 'retry', images: [harness.image] }), false)
 
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'attachment')
-  assert.equal(calls.prompts.length, 0)
+  // The last view released the Session between the click and the run, so there is
+  // no live generation to send into.
+  harness.release()
+  await harness.panel.run('retry')
+
+  assert.equal(harness.calls.commands.length, 0, 'a command into a retired generation must not run')
+  assert.equal(harness.panel.operations.snapshot().feedback?.failure.code, 'not-open')
+})
+
+test('a span that grows while the images are read asks for confirmation again', options, async () => {
+  const harness = setup({ holdRead: true })
+  const events = windowWithTurn()
+  harness.publish(events)
+  // The row saw no later Turn and no tool activity.
+  harness.row.openAction(action({ images: [harness.image] }), false)
+
+  const running = harness.panel.run('retract')
+  // A new Turn closes while the read is in flight: the confirmed span is stale.
+  harness.publish(windowWithSecondTurn())
+  harness.releaseRead()
+  await running
+
+  const state = harness.panel.operations.snapshot()
+  assert.equal(harness.calls.commands.length, 0, 'a stale span must not be retracted')
+  assert.equal(state.feedback?.failure.code, 'changed')
+  assert.equal(state.pending?.laterTurns, 1, 'the confirmation is refreshed with the new span')
+})
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Regenerate: the Host owns the send, so the client never carries the content
+// ---------------------------------------------------------------------------
+
+test('a retry asks the Host to regenerate and never reads the images itself', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ kind: 'retry', text: 'retry this picture', images: [harness.image] }), false)
+  await harness.panel.run('retry')
+
+  assert.deepEqual(harness.calls.commands.map(entry => entry[1]), ['/redo 1 retry'])
+  assert.equal(harness.calls.prompts.length, 0, 'the Host sends the message; no prompt leaves the client')
+  assert.equal(harness.calls.reads.length, 0, 'the bytes stay in the attachment store and never travel')
+  assert.equal(harness.panel.operations.snapshot().pending, undefined)
+})
+
+test('an unreadable image cannot block regeneration: the Host reads its own durable copy', options, async () => {
+  const harness = setup({ unreadable: true })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ kind: 'retry', images: [harness.image] }), false)
+  await harness.panel.run('retry')
+
+  assert.deepEqual(harness.calls.commands.map(entry => entry[1]), ['/redo 1 retry'])
+  assert.equal(harness.calls.reads.length, 0, 'the client never reads an attachment for a retry')
+  assert.equal(harness.panel.operations.snapshot().feedback, undefined, 'no attachment failure can happen here')
+})
+
+test('a retry with a file restore is one command, not retract-then-send', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithChanges())
+  harness.row.openAction(action({
+    kind: 'retry', text: 'again', images: [harness.image], fileChanges: 'changed',
+  }), false)
+  await harness.panel.run('retry-restore')
+
+  assert.deepEqual(harness.calls.commands.map(entry => entry[1]), ['/redo 1 retry-files'])
+  assert.equal(harness.calls.prompts.length, 0)
+  assert.equal(harness.calls.reads.length, 0)
+})
+
+test('a retry the Host refuses hands nothing back', options, async () => {
+  const text = 'redo: turn 1 has no file snapshots; files changed by terminal commands cannot be restored'
+  const harness = setup({ result: { kind: 'error', text } })
+  harness.publish(windowWithChanges())
+  harness.row.openAction(action({ kind: 'retry', fileChanges: 'changed' }), false)
+  await harness.panel.run('retry-restore')
+
+  const state = harness.panel.operations.snapshot()
+  assert.equal(state.feedback.failure.message, text)
+  // Nothing was rewound, so there is nothing to hand back: claiming recovered
+  // content here would tell the user their message had been taken away.
+  assert.equal(state.recovery, undefined)
+})
+
+test('a retry that rewound without admitting the new message hands the text back', options, async () => {
+  const harness = setup({ result: { kind: 'error', text: RETRY_NOT_ADMITTED } })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ kind: 'retry', text: 'again', images: [harness.image] }), false)
+  await harness.panel.run('retry')
+
+  const state = harness.panel.operations.snapshot()
+  assert.equal(state.feedback.failure.message, RETRY_NOT_ADMITTED)
+  // The rewind happened, so the text has to come back: the payload exists
+  // because of that stated outcome, not because an image was read.
+  assert.equal(state.recovery?.text, 'again')
+  assert.equal(state.recovery?.files.length, 0, 'the bytes were never read here, so the payload is text only')
+
+  const composer = inputActions(harness.calls)
+  harness.panel.adopt(composer, false)
+  assert.equal(harness.calls.draft, 'again')
+  assert.equal(harness.panel.operations.snapshot().recovery, undefined)
+})
+
+test('a retry that finds the Session generating is refused before any command', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ kind: 'retry' }), false)
+  harness.session.setRunning(true)
+  await harness.panel.run('retry')
+
+  assert.equal(harness.calls.commands.length, 0, 'a retry must not be queued behind a running turn')
+  assert.equal(harness.panel.operations.snapshot().feedback?.failure.code, 'running')
 })
 
 test('text-only retraction and retry do not attempt image reads', options, async () => {
-  const { actions, calls } = setup()
-  assert.equal((await actions.retract(9, [], false)).ok, true)
-  assert.equal((await actions.resend(9, [{ type: 'text', text: 'plain text' }])).ok, true)
-  assert.equal(calls.reads.length, 0)
-  assert.equal(calls.drafts.length, 0)
-  assert.deepEqual(calls.order, ['command:/redo 9', 'prompt'])
-  assert.equal(calls.commands.length, 1)
-  assert.equal(calls.prompts.length, 1)
+  const harness = setup()
+  harness.publish(windowWithTurn())
+
+  harness.row.openAction(action(), false)
+  await harness.panel.run('retract')
+  // The retracted text is still unhandled, so a second action must not replace
+  // it: dropping it is the user's own decision, not a side effect of a click.
+  harness.row.openAction(action({ kind: 'retry' }), false)
+  assert.equal(harness.panel.operations.snapshot().pending, undefined, 'unhandled recovery blocks a new action')
+  harness.panel.discard()
+  harness.row.openAction(action({ kind: 'retry' }), false)
+  await harness.panel.run('retry')
+
+  assert.equal(harness.calls.reads.length, 0)
+  assert.equal(harness.calls.drafts.length, 0)
+  assert.deepEqual(harness.calls.order, ['command:/redo 1', 'command:/redo 1 retry'])
 })
 
-test('the file restore reports the counts the host printed', options, async () => {
-  const { actions, calls } = setup({
-    result: { kind: 'success', text: 'redo: restored 2, removed 0, skipped 1; demo.txt: missing' },
-  })
-  const outcome = await actions.restoreFiles(9)
+test('automatic adoption refuses a draft that moved after the confirmation', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ composerEmpty: true }), false)
+  await harness.panel.run('retract')
 
-  assert.deepEqual(
-    { ...outcome },
-    { ok: true, restored: 2, removed: 0, skipped: 1 },
-    'the trailing detail is not part of the counts',
-  )
-  assert.equal(calls.commands[0][1], '/redo 9 restore')
+  // The user typed and cleared the composer while the retraction ran. The
+  // revision moved, and moving it withdraws the automatic overwrite for good —
+  // even though the composer happens to look empty again.
+  harness.calls.composer.draftRev += 3
+  const composer = inputActions(harness.calls)
+  harness.panel.adopt(composer, true)
+  assert.equal(harness.calls.draft, undefined, 'the automatic path must not overwrite a moved draft')
+  assert.equal(harness.panel.operations.snapshot().recovery?.text, 'a message the human sent')
+
+  // The explicit click is the user's own decision, so it still adopts.
+  harness.panel.adopt(composer, false)
+  assert.equal(harness.calls.draft, 'a message the human sent')
+  assert.equal(harness.panel.operations.snapshot().recovery, undefined)
 })
-
-test('a refused file restore passes the host verdict through instead of inventing one', options, async () => {
-  // The handler tells "this turn changed no files" apart from "the command is
-  // not registered"; flattening both into a missing-command error told the user
-  // the plugin was not loaded while it was running.
-  const text = 'redo: turn 9 changed no files this plugin recorded'
-  const { actions } = setup({ result: { kind: 'error', text } })
-  const outcome = await actions.restoreFiles(9)
-
-  assert.deepEqual({ ...outcome }, { ok: false, code: 'rejected', message: text })
-})
-
-test('a transport failure while restoring keeps the RPC message', options, async () => {
-  const { actions } = setup({ transport: { ok: false, error: { message: 'carrier stopped' } } })
-  const outcome = await actions.restoreFiles(9)
-
-  assert.deepEqual({ ...outcome }, { ok: false, code: 'rejected', message: 'carrier stopped' })
-})
-
 // ---------------------------------------------------------------------------
-// Regenerate with the file restore: one retraction, then one ordinary send
+// Adoption: the composer boundary
 // ---------------------------------------------------------------------------
 
-test('regenerating with the file restore retracts first and then sends the same content', options, async () => {
-  const { actions, calls, image, data } = setup()
-
-  const result = await actions.resend(9, [
-    { type: 'text', text: 'again' }, { type: 'image', attachment: image },
-  ], true)
-
-  assert.equal(result.ok, true)
-  // The command is the only place a strict file restore exists, so the click
-  // runs it first and sends only after it agreed. Reading the image happens
-  // before that: a retraction is permanent, so its bytes have to be in hand.
-  assert.deepEqual(calls.order, ['read:picture.png', 'command:/redo 9 files', 'prompt'])
-  const [parts, mode, signal, requestId] = calls.prompts[0]
-  assert.equal(mode, 'queue')
-  assert.equal(signal, undefined)
-  // The conversation is already rewound, so the send is an ordinary message: a
-  // `redo:` id here would make the Host rewind the replacement it just wrote.
-  assert.equal(requestId, undefined)
-  assert.deepEqual(JSON.parse(JSON.stringify(parts)), [
-    { type: 'text', text: 'again' },
-    { type: 'image', mediaType: image.mediaType, data: Buffer.from(data).toString('base64'), name: image.name },
-  ])
+test('an empty composer at confirmation time marks the payload for automatic adoption', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ composerEmpty: true }), false)
+  await harness.panel.run('retract')
+  assert.equal(harness.panel.operations.snapshot().recovery?.auto, true)
 })
 
-test('a refused file restore sends nothing at all', options, async () => {
-  const text = 'redo: turn 9 has no file snapshots; files changed by terminal commands cannot be restored'
-  const { actions, calls } = setup({ result: { kind: 'error', text } })
-
-  const result = await actions.resend(9, [{ type: 'text', text: 'again' }], true)
-
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'rejected')
-  assert.equal(result.message, text, 'the Host reason reaches the row verbatim')
-  assert.equal(calls.prompts.length, 0, 'a restore that could not happen must not send a new prompt')
-  assert.deepEqual(calls.order, ['command:/redo 9 files'])
+test('a composer that already held content never marks recovery for automatic adoption', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ composerEmpty: false }), false)
+  await harness.panel.run('retract')
+  assert.equal(harness.panel.operations.snapshot().recovery?.auto, false)
 })
 
-test('a send that fails after the retraction hands the content back as drafts', options, async () => {
-  const { actions, calls, image } = setup({ promptFailure: 'carrier stopped' })
+test('a refused attachment keeps the recovery payload and says the composer refused it', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action({ images: [harness.image] }), false)
+  await harness.panel.run('retract')
 
-  const result = await actions.resend(9, [
-    { type: 'text', text: 'again' }, { type: 'image', attachment: image },
-  ], true)
+  const composer = inputActions(harness.calls, { accepted: false })
+  harness.panel.adopt(composer, false)
 
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'rejected')
-  assert.equal(result.message, 'carrier stopped')
-  // The bytes were read once, before the retraction; the drafts are minted from
-  // that same read, because the message they belonged to is already gone.
-  assert.equal(calls.reads.length, 1)
-  assert.deepEqual(Array.from(result.draftIds), ['draft-0'])
-  assert.deepEqual(calls.order, ['read:picture.png', 'command:/redo 9 files', 'prompt', 'drafts:1'])
-  const [file] = calls.drafts[0].files
-  assert.equal(file.name, image.name)
-  assert.equal(file.type, image.mediaType)
+  const state = harness.panel.operations.snapshot()
+  assert.equal(state.recovery?.text, 'a message the human sent', 'the text and files are kept')
+  assert.equal(state.recovery?.files.length, 1, 'the refused image is still available for another attempt')
+  assert.equal(state.feedback.failure.code, 'attachment-busy')
+  // Order is still focus → draft → attachments: the draft was accepted, only
+  // the attachment admission failed.
+  const order = harness.calls.order
+  const focusAt = order.indexOf('focus')
+  const draftAt = order.indexOf('draft')
+  const draftsAt = order.indexOf('drafts:1')
+  const attachAt = order.indexOf('attachments')
+  assert.ok(focusAt >= 0 && focusAt < draftAt && draftAt < draftsAt && draftsAt < attachAt, order.join(','))
 })
 
-// ---------------------------------------------------------------------------
-// The composer focus handoff
-// ---------------------------------------------------------------------------
+test('discarding the recovered content removes it', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action(), false)
+  await harness.panel.run('retract')
+  assert.notEqual(harness.panel.operations.snapshot().recovery, undefined)
 
-test('focusComposer hands the keyboard to the session composer', options, () => {
-  const { actions, calls, actx } = setup()
+  harness.panel.discard()
+  assert.equal(harness.panel.operations.snapshot().recovery, undefined)
+})
 
-  actions.focusComposer()
+test('adoption hands the keyboard to the session composer', options, async () => {
+  const harness = setup()
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action(), false)
+  await harness.panel.run('retract')
 
+  harness.panel.adopt(inputActions(harness.calls), false)
   // The scope is the address: `SessionInput` is per Session, and `for(actx)` is
   // how the shipped queue dock resolves the same facade.
-  assert.deepEqual(calls.focus, [actx])
+  assert.deepEqual(harness.calls.focus, [harness.actx])
 })
 
-test('focusComposer skips silently when the session has no scope', options, () => {
-  const { actions, calls } = setup({ focusable: false })
+test('adoption skips focus silently when the session has no scope', options, async () => {
+  const harness = setup({ focusable: false })
+  harness.publish(windowWithTurn())
+  harness.row.openAction(action(), false)
+  await harness.panel.run('retract')
 
-  assert.doesNotThrow(() => { actions.focusComposer() })
-  assert.equal(calls.focus.length, 0)
+  assert.doesNotThrow(() => { harness.panel.adopt(inputActions(harness.calls), false) })
+  assert.equal(harness.calls.focus.length, 0)
 })

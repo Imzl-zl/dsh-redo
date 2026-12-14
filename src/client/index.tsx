@@ -1,35 +1,40 @@
 /**
  * dsh-redo — browser half.
  *
- * Replaces the keyed `user` Chat node cell so one human message gains three
- * actions: copy it, retract it, or regenerate the same span. `撤回` is an
- * immediate retraction the Host performs: a click runs `/redo <seq>`, the Host
- * writes the surface replacement and settles the command, and only after that
- * does this row refill the composer with the message's text and stage its
- * images as drafts. Nothing is armed locally, so a retraction the Host refused
- * can never leave the composer holding content for a message that is still in
- * the conversation.
+ * Adds two actions to every completed Turn — `重新生成` and `撤回` — through
+ * `conversation.chat.turnTail`, the one per-Turn feature seat both supported
+ * hosts publish. The official user row keeps its bubble, clock, copy button,
+ * hover reveal, `user.before` chain and any other plugin's user actions: this
+ * plugin appends a Turn-tail row instead of replacing a user cell.
  *
- * Replacing an occupied keyed cell is a supported extension point, but it means
- * this package owns the user row's layout. The bubble itself is still the
- * shipped `conversation.chat.user.content` Factory, and the surrounding chrome
- * rebuilds what the shipped row had — clock, copy — so a message loses nothing
- * when this plugin is installed. Every action sits next to the shipped
- * affordances, uses their metrics, and disappears into the same hover-reveal
- * behaviour the shipped row uses for older Turns.
+ * A Turn can be opened by a human message, by a goal round (no human message),
+ * or by a notice wake, and a human can steer a running Turn with a second
+ * message. The seat therefore never guesses: it reads this Turn's **user**
+ * Chat nodes from the published Chat location index — `steering`, `context` and
+ * `turn-trigger` nodes are excluded there by the host's own classification —
+ * and renders one action row per durable human message. Zero targets render
+ * nothing; several are all listed, never collapsed to "the last one". The
+ * `owner.seq` of the Turn tail is the tail's closing seq — with a settled
+ * answer it is that assistant message's seq, otherwise the tail node's — and is
+ * never this Turn's user-message seq, so it is never used as a retraction target.
+ *
+ * `撤回` is an immediate, permanent retraction the Host performs: a click runs
+ * `/redo <seq>`, the Host writes the surface replacement and settles the
+ * command, and only after that does this component hand the message's text and
+ * images back to the composer as a draft. Nothing is armed locally, so a
+ * retraction the Host refused can never leave the composer holding content for a
+ * message that is still in the conversation.
  *
  * The log is append-only, so a retraction shadows an interval instead of
- * deleting it. A shadowed message is not in the conversation any more, so its
- * row renders nothing at all — the replacement message takes the same place on
- * screen the old one had. Dimming it instead made a retraction look exactly
- * like sending the same text again by hand, which is the one thing these
- * actions exist to avoid.
- *
- * Which intervals are shadowed is read back from the Session's own event window
- * (`deriveIntervals`): every retraction is a `surfaceOp: replace` append, so the
- * log already answers it, and a reload keeps the message hidden. Both entry
- * points cover the same ground — the immediate retraction and the retry —
- * because neither needs to remember anything client-side.
+ * deleting it. Which Turns that interval reached into is read back from the
+ * Session's own event window (`deriveHiddenTurns`), and hiding those Turns is
+ * the one thing this plugin still has to do in the DOM: the answer, tool cards,
+ * process rows and usage lines are official cells this plugin cannot touch.
+ * That coordination therefore cannot live in the Turn-tail seat — it unmounts
+ * with the very Turn a retraction removes. It lives in a per-Session coordinator
+ * on `conversation.input.dock`, the full-width block seat above the composer
+ * card that both hosts publish, and it reuses the one per-flow observer the
+ * plugin already keeps.
  *
  * Images ride the composer as drafts: stored bytes are read back through
  * `readAttachment`, wrapped as a `File`, and staged with `createDrafts`. Files
@@ -42,16 +47,14 @@
  */
 
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore,
 } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionEventSource, SessionEventWindow, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type {
-  ChatNodeViewProps, UserContentAttachment, UserContentData, UserMessageNode,
-} from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ChatNode, ChatSnapshot } from '@deepseek-ai/dsh-client-ui-chat/client'
 // Type-only: pulls the client Session service (`ctx.sessions`) and the SlotMap merge.
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -61,11 +64,20 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { classifyCommandRun, commandRunText, type CommandRun, type CommandVerdict } from './command-run.ts'
 import { hideCommandCard } from './command-cards.ts'
 import {
-  countLaterTurns, covers, deriveHiddenTurns, deriveIntervals, turnChangedFiles,
-  type SupersededInterval, type SurfaceEventLike,
+  countLaterTurns, covers, deriveHiddenTurns, deriveIntervals, turnFileChanges,
+  type FileChangeEvidence, type SupersededInterval, type SurfaceEventLike,
 } from './intervals.ts'
-import { parseRestoreSummary, REDO_PREFIX, type RestoreCounts } from '../protocol.ts'
+import { parseRestoreSummary, restoreDetail, retryCommittedButNotSent, type RestoreCounts } from '../protocol.ts'
+import { queryIndexEvidence } from './index-evidence.ts'
+import { currentBootInfo, evidenceReadPage, turnSpan, workspaceFilesOf, type WorkspaceFilesFace } from './index-source.ts'
 import { en, zh, type RedoKey } from './locales.ts'
+import {
+  SessionOperations,
+  type OperationFailure,
+  type OperationSnapshot,
+  type PendingAction,
+  type RecoveryContent,
+} from './operations.ts'
 
 export const inject = ['slots', 'sessions', 'conversation', 'uiConversation', 'locale', 'remote', 'remote.commands']
 
@@ -75,23 +87,8 @@ const NS = 'redo'
 /** Title/summary shown in the Plugins page for this browser contribution. */
 export const description = 'Copy, retract, or regenerate a sent user message in place'
 
-/** Outcome of one redo action, already localized by the caller. */
-type RedoResult =
-  | { readonly ok: true }
-  | {
-    readonly ok: false
-    readonly code: 'not-open' | 'rejected' | 'command' | 'attachment' | 'superseded' | 'running'
-    readonly message?: string
-    /**
-     * Composer drafts carrying this click's content back, when the action had
-     * already removed the message from the log before it failed.
-     *
-     * Only a regenerate-with-restore can produce this: it retracts first and
-     * sends second, so a failed send would otherwise destroy the very text and
-     * images it was asked to regenerate.
-     */
-    readonly draftIds?: readonly DraftId[]
-  }
+/** Outcome of one redo action. */
+type RedoResult = { readonly ok: true } | OperationFailure
 
 /** The failing branch of {@link RedoResult}. */
 type RedoFailure = Extract<RedoResult, { readonly ok: false }>
@@ -107,79 +104,48 @@ type ImageMediaType = ImageAttachmentRef['mediaType']
  */
 type StoredBytes = Uint8Array<ArrayBuffer>
 
-/** One part a retry re-sends: the message text, or a stored image read back by bytes. */
-type RedoPart =
-  | { readonly type: 'text'; readonly text: string }
-  | { readonly type: 'image'; readonly attachment: ImageAttachmentRef }
+/** Full props of one completed Turn's tail seat. */
+type RedoTailProps = PropsRuntime<'conversation.chat.turnTail'>
+  & InjectFace<RedoTailInjected>
+  & PropsLocale<'redo'>
 
-/** Full props of the replaced user-message cell. */
-type RedoUserMessageProps = Omit<ChatNodeViewProps<'user'>, 't'> & PropsLocale<'redo'> & InjectFace<RedoInjected>
-
-/** Request-id type of the Session prompt call. */
-type PromptRequestId = NonNullable<Parameters<SessionFace['prompt']>[3]>
-
-/** Content parts accepted by the Session prompt call. */
-type PromptParts = Parameters<SessionFace['prompt']>[0]
+/** Full props of the input-dock confirmation panel. */
+type RedoPanelProps = PropsRuntime<'conversation.input.dock'>
+  & InjectFace<RedoPanelInjected>
+  & PropsLocale<'redo'>
 
 /** One composer draft id, derived from the published input actions. */
-type DraftId = Parameters<RedoUserMessageProps['inputActions']['addAttachments']>[0][number]
+type DraftId = Parameters<RedoTailProps['inputActions']['addAttachments']>[0][number]
 
-/** What retracting one message produced: the drafts, or the failure to show. */
-export type RetractResult = {
-  /** The retraction landed; these drafts replace the images it removed. */
-  readonly ok: true
-  /** Composer drafts minted after the Host confirmed the retraction. */
-  readonly draftIds: readonly DraftId[]
-} | RedoFailure
+/** The published input actions, as the adoption path consumes them. */
+type InputActionsFace = RedoTailProps['inputActions']
 
 /** A file restore either reports its counts or says why nothing happened. */
-export type RestoreOutcome = ({ readonly ok: true } & RestoreCounts) | RedoFailure
+export type RestoreOutcome = ({ readonly ok: true } & RestoreCounts & { readonly detail?: string }) | RedoFailure
 
-/** Business face injected into the user-message row. */
-export interface RedoInjected {
-  /** Session this row belongs to, used to scope the superseded table. */
-  readonly sessionId: SessionId
-  /** Active locale id, used for the message clock. */
-  readonly localeId: string
-  /**
-   * Rewind the model context to just before `target` and send `parts` as the
-   * next turn, without touching the composer.
-   *
-   * `restore` selects which of the two rewinds this is: without it the prompt
-   * itself carries the rewind (`redo:<target>:<uuid>`), one turn, no extra
-   * round-trip; with it the click runs `/redo <target> files` first — the only
-   * place a strict file restore exists — and sends the same content only after
-   * that agreed.
-   *
-   * @param target - session seq of the message being replaced.
-   * @param parts - text and images to send, in display order.
-   * @param restore - also put those Turns' files back before the new prompt.
-   * @returns acceptance, or the failure the UI should show.
-   */
-  resend: (target: number, parts: readonly RedoPart[], restore: boolean) => Promise<RedoResult>
-  /**
-   * Retract `target` and every later Turn right now, and stage the message's
-   * images as composer drafts once the Host confirms it.
-   *
-   * The Host command performs the retraction and is awaited, so there is no
-   * armed state: the drafts exist only if the message really left the log.
-   *
-   * @param target - session seq of the message being retracted.
-   * @param images - stored images to stage, in display order.
-   * @param restore - also put the files those Turns changed back first.
-   * @returns the draft ids the caller adds to the composer, or the failure to show.
-   */
-  retract: (target: number, images: readonly ImageAttachmentRef[], restore: boolean) => Promise<RetractResult>
-  /**
-   * Hand the keyboard back to this Session's composer.
-   *
-   * `InputActions` — the face a row is given — has no `focus()`; it lives on the
-   * per-Session `SessionInput`, which is reached through the Session's own scope.
-   * Called after the composer is refilled, so the user can type immediately
-   * instead of clicking the input box first. A row whose Session is not retained
-   * yet simply skips it.
-   */
-  focusComposer: () => void
+/**
+ * The immutable operation store published to one seat.
+ *
+ * Passed as a pair of functions rather than as the store object so a slot
+ * injection stays plain data and the component owns the subscription.
+ */
+export interface OperationFeed {
+  /** Subscribe to snapshot changes. */
+  readonly subscribe: (listener: () => void) => () => void
+  /** @returns the current snapshot. */
+  readonly snapshot: () => OperationSnapshot
+}
+
+/**
+ * Business face injected into one completed Turn's tail seat.
+ *
+ * The target messages come from the Chat location index the seat reads through
+ * its standard `useChat` hook, so the inject face carries only Session-scoped
+ * readers and verbs. Each target captures its own durable facts and opens a
+ * Session-level confirmation; carrying it out belongs to the input-dock panel,
+ * which outlives the Turn a retraction removes.
+ */
+export interface RedoTailInjected {
   /**
    * Count the Turns a retraction of `target` would remove, read from the
    * Session's own event window. Turns, not user bubbles: a goal round is a Turn
@@ -191,6 +157,24 @@ export interface RedoInjected {
    */
   laterTurns: (target: number) => number | undefined
   /**
+   * What the window can say about files in the span a retraction removes.
+   *
+   * Read from the Session's own event window (see `turnFileChanges`), which is
+   * the only read that costs no round-trip and appends no event: asking the Host
+   * would put a visible command card in the transcript for a question the user
+   * never asked.
+   *
+   * The answer is evidence, not a boolean. A recorded change is `'changed'`; a
+   * span that provably ran no tool is `'none'`; anything else is `'unknown'`,
+   * because the shipped recorder's absence proves nothing now that its git probe
+   * gives up after three seconds. An unknown keeps the confirmation and the
+   * restore entry instead of silently defaulting to "no files".
+   *
+   * @param target - session seq of the message about to be retracted.
+   * @returns the file-change evidence for the span.
+   */
+  fileChanges: (target: number) => FileChangeEvidence
+  /**
    * Observe whether this Session is generating. Redo stays unavailable while
    * it is: a retraction mid-turn would rewrite the turn in flight, and stopping
    * the running answer is the user's own decision.
@@ -198,53 +182,57 @@ export interface RedoInjected {
   subscribeRunning: (listener: () => void) => () => void
   /** @returns whether this Session is generating right now. */
   isRunning: () => boolean
+  /** The Session's one unfinished action, shared with the dock panel. */
+  operations: OperationFeed
   /**
-   * Observe this Session's shadowed intervals, read from its event window. A row
-   * subscribes so a retraction lands on screen without a reload.
-   */
-  subscribeSuperseded: (listener: () => void) => () => void
-  /** @returns the interval revision, the `useSyncExternalStore` snapshot. */
-  supersededRevision: () => number
-  /**
-   * @param seq - message seq to test.
-   * @returns whether the message was removed from the conversation by a retraction.
-   */
-  isHidden: (seq: number) => boolean
-  /**
-   * DOM node keys of shadowed rows the Chat flow renders outside any Turn — a
-   * slash-command card carries no `data-chat-turn`, so hiding the Turn is not
-   * enough to take the `redo` that caused this retraction off the screen.
-   * @returns the `data-chat-node-key` suffixes to hide.
-   */
-  shadowedCommandKeys: () => readonly string[]
-  /**
-   * Every Turn a retraction reached into, whether or not it renders a message
-   * of this plugin's. A goal round or a notice-woken Turn renders no `user`
-   * cell, so nothing inside it could hide it — this read is what takes those
-   * Turns off the screen.
-   * @returns the Turn numbers to hide, ascending.
-   */
-  hiddenTurns: () => readonly number[]
-  /**
-   * Whether the Turn holding `target`, or any later live Turn, changed files.
+   * Open one confirmation in the input dock.
    *
-   * Answered from the Session's own event window (see `turnChangedFiles`): the
-   * shipped `workspace-changes` recorder appends one `workspace/changes` event
-   * for exactly the Turns that changed something. Asking the Host instead would
-   * append a visible command card to the transcript for a question the user
-   * never asked.
+   * `instant` skips the confirmation for the one provably safe case — a retry
+   * of the newest message whose span ran no tool — and starts it at once.
    *
-   * @param target - session seq of the message about to be retracted.
-   * @returns whether a file change is in the span the retraction would undo.
+   * @param action - the durable facts captured from this row.
+   * @param instant - run immediately instead of showing the confirmation.
    */
-  changedFiles: (target: number) => boolean
-  /**
-   * Put the files those Turns changed back and leave the conversation alone.
-   * @param target - session seq whose Turn is restored.
-   * @returns the Host's counts, or why nothing was restored.
-   */
-  restoreFiles: (target: number) => Promise<RestoreOutcome>
+  openAction: (action: PendingAction, instant: boolean) => void
 }
+
+/**
+ * Business face injected into the input-dock panel.
+ *
+ * The panel is the block-level surface the confirmation needs: the official
+ * action row is a fixed 28px icon strip whose reveal is gated on hover, so
+ * multi-line copy, three file choices and an error line cannot live there. The
+ * input dock sits directly above the composer card, survives the Turn a
+ * retraction removes, and is where the recovered content goes back.
+ */
+export interface RedoPanelInjected {
+  /** The Session's one unfinished action. */
+  operations: OperationFeed
+  /** Carry out the open confirmation in the named mode. */
+  run: (mode: OperationMode) => Promise<void>
+  /** Close the confirmation without acting. */
+  cancel: () => void
+  /**
+   * Put recovered text and images back into the composer.
+   *
+   * Focus comes first, then the draft, then the attachments — the composer's
+   * `focus()` restores the caret it last held, so focusing after the refill
+   * would drag the caret back to the start.
+   *
+   * @param inputActions - the live composer actions of the mounted panel.
+   * @param automatic - the panel's own adoption (true) or an explicit click
+   *   (false). Only the automatic one is limited to the composer the user
+   *   confirmed over; a click deliberately replaces what is there now.
+   */
+  adopt: (inputActions: InputActionsFace, automatic: boolean) => void
+  /** Drop the recovered content the user explicitly abandoned. */
+  discard: () => void
+  /** Take the last outcome line away without starting another action. */
+  dismiss: () => void
+}
+
+/** The destructive modes the confirmation offers. */
+export type OperationMode = 'retract' | 'retract-restore' | 'retry' | 'retry-restore' | 'restore'
 
 /**
  * Shadowed intervals per Session, each Session's table read off its own event
@@ -265,7 +253,7 @@ const HIDDEN_TURNS = new Map<string, readonly number[]>()
  */
 const ASSEMBLY_WARNED = new Set<string>()
 
-/** One observer and candidate index per flow, shared by all mounted user cells. */
+/** One observer and candidate index per flow, shared by every mark pass. */
 interface FlowMarks {
   readonly sources: Record<'turn' | 'command', Map<() => readonly (number | string)[], number>>
   readonly items: Set<Element>
@@ -277,6 +265,59 @@ interface FlowMarks {
 const TURN_MARKS = new WeakMap<Element, FlowMarks>()
 const FLOW_ITEMS = '[data-chat-turn], [data-chat-node-key]'
 const FLOW_SLOT = '[data-slot="conversation.chat.flow"]'
+/** The conversation wrapper that names the Session a flow belongs to. */
+const CONVERSATION_SESSION = '[data-conversation-session]'
+
+/**
+ * Flows one Session's marks currently hold, per Session.
+ *
+ * `claims` counts the coordinators that asked for them, keyed by an opaque
+ * per-mount token rather than by a number: a cleanup that runs twice (React can
+ * replay an effect) must not release somebody else's claim, and a table refresh
+ * must never count as a new claim.
+ *
+ * `registered` records, **per flow**, which claims installed readers on it. That
+ * pairing is what makes a release exact: each claim removes only the reader
+ * identities it added. Without it, a coordinator unmounting released the readers
+ * of whichever mount happened to be there first, and a re-render with new reader
+ * identities only refreshed the old ones — so a new reader was never observed at
+ * all. It records DOM elements the plugin has claimed, not conversation facts;
+ * nothing here is replayed or persisted.
+ */
+const MARKED_FLOWS = new Map<string, { claims: Set<object>, registered: Map<Element, Set<object>> }>()
+
+/** The two readers one Session publishes for the mark observer. */
+interface SessionReaders {
+  /** Turn numbers a retraction reached into. */
+  readonly hiddenTurns: () => readonly number[]
+  /** `data-chat-node-key` suffixes of retracted command cards. */
+  readonly shadowedCommandKeys: () => readonly string[]
+}
+
+/** What the visibility coordinator's seat is given. */
+interface RedoVisibilityInjected {
+  /** Session whose flows the coordinator reconciles. */
+  readonly sessionId: SessionId
+  /** Observe this Session's shadowed intervals and hidden Turns. */
+  readonly subscribeSuperseded: (listener: () => void) => () => void
+  /** @returns the table revision, the `useSyncExternalStore` snapshot. */
+  readonly supersededRevision: () => number
+  /** @returns the Turn numbers to hide, ascending. */
+  readonly hiddenTurns: () => readonly number[]
+  /** @returns the command-card key suffixes to hide. */
+  readonly shadowedCommandKeys: () => readonly string[]
+}
+
+/** Full props of the visibility seat. */
+type RedoVisibilityProps = InjectFace<RedoVisibilityInjected>
+
+/**
+ * Re-read one already-claimed flow against its current readers.
+ * @param flow - the flow element this plugin holds marks on.
+ */
+function refreshMark(flow: Element): void {
+  TURN_MARKS.get(flow)?.refresh()
+}
 
 /**
  * Retain a visibility reader. Shared readers are counted, and different readers
@@ -413,25 +454,68 @@ function isSupersededSeq(sessionId: string, seq: number): boolean {
   return intervals !== undefined && covers(intervals, seq)
 }
 
-/** Split durable content blocks into the Factory's prepared shape. */
-function contentParts(content: readonly unknown[]): {
-  text: string
-  attachments: UserContentAttachment[]
-  rest: unknown[]
-} {
-  const texts: string[] = []
-  const attachments: UserContentAttachment[] = []
-  const rest: unknown[] = []
-  for (const block of content) {
-    const candidate = block as { type?: string; text?: string; attachment?: never }
-    if (candidate.type === 'text' && typeof candidate.text === 'string') texts.push(candidate.text)
-    else if (candidate.type === 'image' && candidate.attachment !== undefined) {
-      attachments.push({ type: 'image', image: { attachment: candidate.attachment } })
-    } else if (candidate.type === 'file' && candidate.attachment !== undefined) {
-      attachments.push({ type: 'file', file: candidate.attachment })
-    } else rest.push(block)
+/**
+ * One durable human message this Turn's tail can act on.
+ *
+ * Built from the Chat location index: the host decides which `user/message`
+ * events are direct human input (`kind: 'user'`) and which are steering,
+ * injected context or a turn trigger, so this plugin never re-derives that
+ * classification from layout or text. The seq is what `/redo` names; the
+ * content is what a retraction hands back to the composer.
+ */
+interface RedoTarget {
+  /** Durable identity of the human message. */
+  readonly messageId: string
+  /** Session seq of its `user/message` event. */
+  readonly seq: number
+  /** The message's durable content blocks, in order. */
+  readonly content: readonly unknown[]
+}
+
+/**
+ * Collect one Turn's direct human messages, in Chat order.
+ *
+ * `locations.getTurn` is the host's own Turn index, so an ordinary message, a
+ * goal round (no human node), a notice wake (a context node), a steering message
+ * and a retry placeholder are already told apart before this plugin looks. A
+ * node without a durable id or seq is a synthetic projection and is skipped;
+ * a hidden node is shadowed by an earlier retraction and is not a target.
+ *
+ * @param snapshot - the published Chat snapshot.
+ * @param turn - Turn number of the tail being rendered.
+ * @returns the durable human messages, in render order.
+ */
+function turnTargets(snapshot: ChatSnapshot, turn: number): readonly RedoTarget[] {
+  const targets: RedoTarget[] = []
+  for (const key of snapshot.locations.getTurn(turn)) {
+    const node = snapshot.nodes.get(key) as ChatNode | undefined
+    if (node === undefined || node.kind !== 'user' || node.visibility === 'hidden') continue
+    const data = node.data
+    if (typeof data.messageId !== 'string' || !Number.isInteger(data.seq) || !Array.isArray(data.content)) continue
+    targets.push({ messageId: data.messageId, seq: data.seq, content: data.content })
   }
-  return { text: texts.join(''), attachments, rest }
+  return targets
+}
+
+/**
+ * Whether two target lists describe the same messages.
+ *
+ * `useChat` returns a fresh array from {@link turnTargets}, and a selector that
+ * always looks new would re-render every publication of an unrelated row. The
+ * message id, seq and content identity are the whole value here.
+ *
+ * @param left - previous targets.
+ * @param right - next targets.
+ * @returns true when nothing the seat renders has changed.
+ */
+function sameTargets(left: readonly RedoTarget[], right: readonly RedoTarget[]): boolean {
+  return left.length === right.length && left.every((target, index) => {
+    const other = right[index]
+    return other !== undefined
+      && target.messageId === other.messageId
+      && target.seq === other.seq
+      && target.content === other.content
+  })
 }
 
 /** What one durable message offers to the redo actions. */
@@ -466,29 +550,6 @@ function redoLayout(content: readonly unknown[]): RedoLayout {
   return { text: texts.join(''), images, blockedByFile, blockedByOther }
 }
 
-/**
- * Build the prompt parts for one retry: the text, then the images in display order.
- * @param text - message text; blank text contributes no part.
- * @param images - stored images, in display order.
- * @returns ordered prompt parts.
- */
-function partsFor(text: string, images: readonly ImageAttachmentRef[]): RedoPart[] {
-  const parts: RedoPart[] = []
-  if (text.trim() !== '') parts.push({ type: 'text', text })
-  for (const attachment of images) parts.push({ type: 'image', attachment })
-  return parts
-}
-
-/** Base64-encode stored bytes without spreading a huge array into one call. */
-function toBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const chunk = 0x8000
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk))
-  }
-  return btoa(binary)
-}
-
 /** File-name extension for one accepted image media type. */
 function extensionOf(mediaType: ImageMediaType): string {
   if (mediaType === 'image/jpeg') return 'jpg'
@@ -501,6 +562,8 @@ function extensionOf(mediaType: ImageMediaType): string {
  * The composer and the prompt channel both take browser files rather than
  * stored references, so a redo has to hand the bytes back in that shape. The
  * name is the stored one when there is one, because that is what the user saw.
+ * The view is copied into a fresh `ArrayBuffer` first: `File` must own its
+ * bytes, not alias a buffer the host may reuse.
  *
  * @param bytes - the stored image's bytes.
  * @param attachment - the reference they came from.
@@ -514,584 +577,767 @@ function draftFile(
   target: number,
   index: number,
 ): File {
+  // `readAttachment` hands back a view into storage-owned bytes. Copy it into a
+  // fresh ArrayBuffer before constructing the File: the host may reuse or detach
+  // that buffer, and `File` must own the exact bytes the composer will send.
+  const owned = new Uint8Array(bytes.byteLength)
+  owned.set(bytes)
   return new File(
-    [bytes],
+    [owned],
     attachment.name ?? `redo-${String(target)}-${String(index)}.${extensionOf(attachment.mediaType)}`,
     { type: attachment.mediaType },
   )
 }
 
-/** Write text the way the shipped message actions do, with a non-secure fallback. */
-async function copyText(text: string): Promise<boolean> {
-  if (text === '') return false
-  try {
-    await navigator.clipboard.writeText(text)
-    return true
-  } catch {
-    const area = document.createElement('textarea')
-    area.value = text
-    area.setAttribute('readonly', '')
-    area.style.position = 'fixed'
-    area.style.top = '-1000px'
-    area.style.opacity = '0'
-    document.body.append(area)
-    area.select()
-    const copied = document.execCommand('copy')
-    area.remove()
-    return copied
-  }
-}
-
 /**
- * Format the message clock the way the shipped actions row does: time of day
- * for today, month/day for older messages in this year, full date beyond.
- * @param time - Unix epoch ms.
- * @param localeId - active locale id.
- * @returns the clock label.
- */
-function clockLabel(time: number, localeId: string): string {
-  const when = new Date(time)
-  const now = new Date()
-  const sameDay = when.getFullYear() === now.getFullYear()
-    && when.getMonth() === now.getMonth()
-    && when.getDate() === now.getDate()
-  const options: Intl.DateTimeFormatOptions = sameDay
-    ? { hour: '2-digit', minute: '2-digit' }
-    : when.getFullYear() === now.getFullYear()
-      ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-      : { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-  // A bad locale id is a configuration boundary, not a message bug: fall back
-  // to the browser's own locale instead of failing the whole row.
-  try {
-    return new Intl.DateTimeFormat(localeId, options).format(when)
-  } catch {
-    return new Intl.DateTimeFormat(undefined, options).format(when)
-  }
-}
-
-/** Prefer the platform UUID generator; fall back when the page is not a secure context. */
-function uuid(): string {
-  const generator = globalThis.crypto as { randomUUID?: () => string } | undefined
-  if (typeof generator?.randomUUID === 'function') return generator.randomUUID()
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
-}
-
-/** Shipped-style icon for the copy action. */
-function CopyIcon() {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="5.75" y="5.75" width="7.5" height="7.5" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
-      <path
-        d="M10.25 3.5c0-.69-.56-1.25-1.25-1.25H3.75c-.69 0-1.25.56-1.25 1.25V8c0 .69.56 1.25 1.25 1.25"
-        stroke="currentColor"
-        strokeWidth="1.1"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
-
-/** Shipped-style icon for the copied confirmation. */
-function CheckIcon() {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M3.2 8.4 6.3 11.5 12.8 4.7"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-/**
- * Shipped-style icon for the retract action: a rewind arrow.
+ * Sync one claim's marks onto the flows its conversation wrapper renders.
  *
- * Not a trash can. The action does remove something permanently, but what it
- * removes is "this message and everything after it" — a *return to before this
- * message*, which is also why the text comes back to the composer. A bin read as
- * "delete this one message" and sat next to a refresh arrow with no label to
- * correct it.
+ * The flow element carries no Session identity of its own, but the conversation
+ * wrapper every flow sits in does (`ConversationContent` stamps
+ * `data-conversation-session`), so the search starts at that wrapper — never at
+ * the document: a coordinator inside this conversation must not walk the whole
+ * page for flows it cannot own.
+ *
+ * Marking is reference-counted by reader identity inside `markTurn`, so this is
+ * written as a reconcile per claim: a flow this claim already registered only
+ * gets refreshed, and one it has not gets this claim's readers installed. That is
+ * what keeps two coordinators (or a re-render with new reader identities) correct
+ * without a second ledger.
+ *
+ * @param sessionId - Session whose flows are reconciled.
+ * @param readers - the two readers this claim publishes.
+ * @param token - this claim's identity, paired with each flow it registers on.
+ * @param root - the conversation wrapper to search.
  */
-function RetractIcon() {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M6.4 3.5 3.1 6.8l3.3 3.3"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M3.1 6.8h6.3a3.3 3.3 0 0 1 3.3 3.3v1.6"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
+function syncSessionMarks(sessionId: string, readers: SessionReaders, token: object, root: Element): void {
+  const state = MARKED_FLOWS.get(sessionId) ?? { claims: new Set<object>(), registered: new Map<Element, Set<object>>() }
+  MARKED_FLOWS.set(sessionId, state)
+  const rendered = new Set<Element>()
+  for (const flow of root.querySelectorAll(FLOW_SLOT)) {
+    const owner = flow.closest(CONVERSATION_SESSION)
+    if (owner?.getAttribute('data-conversation-session') === sessionId) rendered.add(flow)
+  }
+  // Flows this claim no longer renders: release only what it installed.
+  for (const [flow, tokens] of state.registered) {
+    if (rendered.has(flow)) continue
+    if (!tokens.delete(token)) continue
+    unmarkTurn(flow, 'turn', readers.hiddenTurns)
+    unmarkTurn(flow, 'command', readers.shadowedCommandKeys)
+    if (tokens.size === 0) state.registered.delete(flow)
+  }
+  for (const flow of rendered) {
+    const tokens = state.registered.get(flow) ?? new Set<object>()
+    if (tokens.has(token)) {
+      refreshMark(flow)
+      continue
+    }
+    markTurn(flow, 'turn', readers.hiddenTurns)
+    markTurn(flow, 'command', readers.shadowedCommandKeys)
+    tokens.add(token)
+    state.registered.set(flow, tokens)
+  }
+}
+
+/** One conversation wrapper's flow discovery, shared by every coordinator in it. */
+interface Discovery {
+  readonly observer: MutationObserver
+  readonly claims: Map<object, () => void>
 }
 
 /**
- * One user bubble with its clock and the copy / regenerate / retract actions,
- * plus the inline confirmation each destructive action needs.
- * @param props - node data, the shipped content Factory, copy, the redo
- *   actions, and the Session's published input face.
- * @returns the user row.
+ * Discovery observers, one per conversation wrapper.
+ *
+ * A coordinator that mounted its own observer made the count grow with every
+ * re-render (the effect depended on the table revision), and each of them reacted
+ * to the same mutations. One observer per wrapper, retained for as long as any
+ * claim is alive, is the same coverage with a bounded number of observers.
  */
-function RedoUserMessage({
-  node, renderFactorySlot, loadImage, t, resend, retract, focusComposer, laterTurns, subscribeRunning, isRunning,
-  sessionId, localeId, inputActions, useInput, subscribeSuperseded, supersededRevision, isHidden,
-  shadowedCommandKeys, hiddenTurns, changedFiles, restoreFiles,
-}: RedoUserMessageProps) {
-  const data = node.data as UserMessageNode & {
-    readonly referenceLabels?: readonly string[]
-    readonly skillNames?: readonly string[]
-  }
-  const parts = useMemo(() => contentParts(data.content), [data.content])
-  const content = useMemo<UserContentData>(() => ({
-    text: parts.text,
-    attachments: parts.attachments,
-    extraBlocks: parts.rest,
-    ...data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels },
-  }), [parts, data.referenceLabels])
-  const facts = useMemo(() => ({
-    ...data.referenceLabels === undefined ? {} : { sessionLabels: data.referenceLabels },
-    ...data.skillNames === undefined ? {} : { skillNames: data.skillNames },
-  }), [data.referenceLabels, data.skillNames])
+const DISCOVERIES = new WeakMap<Element, Discovery>()
 
-  // Re-render when this Session's shadowed set changes — a retraction landing,
-  // or a retry replacing a message — so a removed row stops rendering without
-  // waiting for its own data to change. The revision is also the signal both DOM
-  // effects below depend on, so a retraction reaches the screen without a reload.
-  const revision = useSyncExternalStore(subscribeSuperseded, supersededRevision)
-  const hidden = isHidden(data.seq)
-  // Only the fields that matter here: the published input state carries much
-  // more, and depending on the whole shape would break on an upstream addition.
-  const composerOccupied = useInput((state: { readonly draft: string; readonly attachmentIds: readonly unknown[] }) =>
-    state.draft.trim() !== '' || state.attachmentIds.length > 0)
-
-  const rowRef = useRef<HTMLDivElement | null>(null)
-
-  // The Turns the retraction reached into, whether or not one of them renders
-  // this plugin's own cell. A goal round or a notice-woken Turn renders none, so
-  // nothing inside it could hide it — the table is read from the log instead.
-  //
-  // This is the ONLY Turn-hiding pass, and it is deliberately not gated on
-  // `hidden`: a row whose own message survived still has to take its retracted
-  // neighbours off the screen, and a row that is itself gone still has to hide
-  // the Turns after it. Retraction-only Turns are already in the table, so a
-  // second effect looking at this row's own Turn would only duplicate the work
-  // and race the marks.
-  useLayoutEffect(() => {
-    const flow = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? null
-    if (flow === null) return undefined
-    markTurn(flow, 'turn', hiddenTurns)
-    return () => { unmarkTurn(flow, 'turn', hiddenTurns) }
-  }, [hiddenTurns, revision])
-
-  // The command card is a separate concern from the row: a file restore writes a
-  // `command/run` card but retracts nothing, so the row's own hidden state says
-  // nothing about it. This effect keys off the card list instead, and hides by
-  // suffix because the card is not inside the row at all. `revision` is a
-  // dependency because the verdict "was its target retracted" changes when the
-  // log does, not when the row re-renders for some other reason.
-  useLayoutEffect(() => {
-    const flow = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? null
-    if (flow === null) return undefined
-    markTurn(flow, 'command', shadowedCommandKeys)
-    return () => { unmarkTurn(flow, 'command', shadowedCommandKeys) }
-  }, [shadowedCommandKeys, revision])
-
-  const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState<string | undefined>(undefined)
-  // Which confirmation is open, if any. Both actions that reach into the log ask
-  // first; `撤回` always does, because it is permanent.
-  const [confirming, setConfirming] = useState<'retry' | 'retract' | undefined>(undefined)
-  const [dropCount, setDropCount] = useState<number | undefined>(undefined)
-  const [hasFiles, setHasFiles] = useState(false)
-  const [restored, setRestored] = useState<RestoreCounts | undefined>(undefined)
-  const [copied, setCopied] = useState(false)
-  const copyTimer = useRef<number | null>(null)
-  const restoredTimer = useRef<number | null>(null)
-
-  const layout = useMemo(() => redoLayout(data.content), [data.content])
-  // Images are carried over by reading their bytes back; files are not, and an
-  // unknown block is content this plugin cannot reproduce.
-  const editable = !layout.blockedByFile && !layout.blockedByOther
-  const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
-  const running = useSyncExternalStore(subscribeRunning, isRunning)
-  const canAct = actionable && !running
-
-  useEffect(() => () => {
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-    if (restoredTimer.current !== null) window.clearTimeout(restoredTimer.current)
-  }, [])
-
-  const fail = useCallback((result: RedoFailure): string => {
-    if (result.code === 'not-open') return t('error.notOpen')
-    if (result.code === 'command') return t('error.command')
-    if (result.code === 'attachment') return t('error.attachment')
-    if (result.code === 'superseded') return t('error.superseded')
-    if (result.code === 'running') return t('error.running')
-    return result.message === undefined || result.message === '' ? t('error.rejected') : result.message
-  }, [t])
-
-  /** Close the open confirmation; every action starts by leaving that state. */
-  const closeConfirmation = useCallback(() => {
-    setConfirming(undefined)
-    setHasFiles(false)
-  }, [])
-
-  const runRetry = useCallback(async (restore = false) => {
-    if (busy) return
-    setBusy(true)
-    setFailure(undefined)
-    closeConfirmation()
-    try {
-      const result = await resend(data.seq, partsFor(layout.text, layout.images), restore)
-      if (!result.ok) {
-        setFailure(fail(result))
-        // A regenerate-with-restore retracts before it sends. When the send then
-        // fails, the message is already out of the log — the drafts the call
-        // handed back are the only thing between that failure and losing it.
-        if (result.draftIds !== undefined) {
-          inputActions.setDraft(layout.text)
-          inputActions.addAttachments(result.draftIds)
+/**
+ * The discovery entry for one conversation wrapper, created on first use.
+ * @param root - the wrapper that names the Session.
+ * @returns the shared entry, with its observer already watching for flows.
+ */
+function discoveryFor(root: Element): Discovery {
+  const existing = DISCOVERIES.get(root)
+  if (existing !== undefined) return existing
+  const claims = new Map<object, () => void>()
+  const observer = new MutationObserver((records) => {
+    let flowsChanged = false
+    for (const record of records) {
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (!(node instanceof Element)) continue
+        if (node.matches(FLOW_SLOT) || node.querySelector(FLOW_SLOT) !== null) {
+          flowsChanged = true
+          break
         }
       }
-    } catch (thrown) {
-      setFailure(thrown instanceof Error ? thrown.message : String(thrown))
-    } finally {
-      setBusy(false)
+      if (flowsChanged) break
     }
-  }, [busy, closeConfirmation, data.seq, fail, inputActions, layout, resend])
+    if (!flowsChanged) return
+    // Only flow-shaped additions and removals get here; each live claim then
+    // re-reads the flows inside this wrapper, which is incremental by construction.
+    for (const sync of [...claims.values()]) sync()
+  })
+  observer.observe(root, { childList: true, subtree: true })
+  const discovery: Discovery = { observer, claims }
+  DISCOVERIES.set(root, discovery)
+  return discovery
+}
 
-  const runRetract = useCallback(async (restore: boolean) => {
-    if (busy) return
-    setBusy(true)
-    setFailure(undefined)
-    closeConfirmation()
-    try {
-      const result = await retract(data.seq, layout.images, restore)
-      if (!result.ok) {
-        // The message is still in the conversation, so the composer must keep
-        // exactly what the user had; the Host's reason is all that is new.
-        setFailure(fail(result))
-        return
+/**
+ * Stop watching one wrapper once its last claim released.
+ * @param root - the wrapper the claim was discovered in.
+ * @param discovery - the entry the claim registered with.
+ */
+function releaseDiscovery(root: Element, discovery: Discovery): void {
+  if (discovery.claims.size > 0) return
+  discovery.observer.disconnect()
+  if (DISCOVERIES.get(root) === discovery) DISCOVERIES.delete(root)
+}
+
+/** One mounted coordinator's ownership of its Session's marks. */
+interface MarksClaim {
+  /** Reconcile the flows against the current readers. */
+  sync(): void
+  /** Register this claim for flow discovery in its conversation wrapper. */
+  readonly discovery: Discovery
+  /** The conversation wrapper this claim reconciles. */
+  readonly root: Element
+  /** Release this coordinator's claim; the last one takes the marks down. */
+  release(): void
+}
+
+/**
+ * Claim a Session's marks for one coordinator instance.
+ *
+ * The token makes the release idempotent: a cleanup that React replays after the
+ * mount effect ran again cannot decrement a claim it no longer owns, and it
+ * cannot release the marks of a surviving coordinator. Each flow this claim
+ * registered on is released with **this claim's** readers, which is what keeps
+ * two mounts (or a reader swap) from unpicking each other.
+ *
+ * @param sessionId - Session the coordinator belongs to.
+ * @param readers - the readers this claim reconciles with.
+ * @param root - the conversation wrapper this coordinator lives in.
+ * @returns the claim, which owns both the retention and its release.
+ */
+function retainSessionMarks(sessionId: string, readers: SessionReaders, root: Element): MarksClaim {
+  const state = MARKED_FLOWS.get(sessionId) ?? { claims: new Set<object>(), registered: new Map<Element, Set<object>>() }
+  const token = {}
+  state.claims.add(token)
+  MARKED_FLOWS.set(sessionId, state)
+  const discovery = discoveryFor(root)
+  const sync = (): void => { syncSessionMarks(sessionId, readers, token, root) }
+  discovery.claims.set(token, sync)
+  return {
+    sync,
+    discovery,
+    root,
+    release: () => {
+      if (!state.claims.delete(token)) return
+      discovery.claims.delete(token)
+      for (const [flow, tokens] of state.registered) {
+        if (!tokens.delete(token)) continue
+        unmarkTurn(flow, 'turn', readers.hiddenTurns)
+        unmarkTurn(flow, 'command', readers.shadowedCommandKeys)
+        if (tokens.size === 0) state.registered.delete(flow)
       }
-      // The log now says the message is gone and this plugin cannot put it back:
-      // the refill is the only way to edit or resend that text.
-      //
-      // Focus comes FIRST, and the order is not cosmetic: `SessionInput.focus()`
-      // is Lexical's own focus, which restores the caret the composer last held
-      // — position 0 for the draft that was just submitted. Focusing after the
-      // refill therefore dragged the caret back to the start; focusing before it
-      // lets `setDraft` do what it documents (its `root.selectEnd()`), so the
-      // caret lands at the end of the restored text and the next keystroke
-      // continues the message.
-      focusComposer()
-      inputActions.setDraft(layout.text)
-      if (result.draftIds.length > 0 && !inputActions.addAttachments(result.draftIds)) {
-        setFailure(t('error.attachment'))
-      }
-    } catch (thrown) {
-      setFailure(thrown instanceof Error ? thrown.message : String(thrown))
-    } finally {
-      setBusy(false)
+      releaseDiscovery(root, discovery)
+      if (state.claims.size === 0) MARKED_FLOWS.delete(sessionId)
+    },
+  }
+}
+
+/**
+ * Keep a Session's retracted Turns and command cards off the screen.
+ *
+ * This is the one piece of UI this plugin still performs in the DOM. The answer,
+ * the tool cards, the process rows and the usage lines of a retracted Turn are
+ * official cells, so nothing this plugin renders can hide them; and the Turn
+ * tail the actions live in unmounts with exactly the Turn a retraction removes,
+ * which is the case that needs hiding most (retract your first message and no
+ * action seat is left anywhere).
+ *
+ * `conversation.input.dock` is the seat used instead: the session-scoped
+ * full-width list slot above the composer card, as long-lived as the composer.
+ * The component renders nothing. It re-reads the Session's own tables whenever
+ * they change and hands them to the per-flow mark observer the plugin already
+ * keeps — one observer per flow, no second observer, no client-side ledger of
+ * what was retracted.
+ *
+ * @param props - the Session's injected readers.
+ * @returns nothing; this component exists for its effects.
+ */
+function RedoVisibility({ sessionId, subscribeSuperseded, supersededRevision, hiddenTurns, shadowedCommandKeys }: RedoVisibilityProps) {
+  // The revision is what says "this Session's tables changed"; `hiddenTurns` and
+  // `shadowedCommandKeys` are identity-stable readers over them.
+  const revision = useSyncExternalStore(subscribeSuperseded, supersededRevision)
+  const readers = useMemo<SessionReaders>(
+    () => ({ hiddenTurns, shadowedCommandKeys }),
+    [hiddenTurns, shadowedCommandKeys],
+  )
+  const marker = useRef<HTMLSpanElement>(null)
+  const claim = useRef<MarksClaim | undefined>(undefined)
+
+  // Ownership is exact and revision-independent: one claim per mount, released by
+  // this mount's cleanup. A table revision refreshes marks; it is not a new
+  // coordinator and must not add a claim (that leak kept the last mark alive after
+  // every row left), and it must not re-subscribe a discovery observer either —
+  // every claim of one conversation wrapper shares that observer.
+  useLayoutEffect(() => {
+    const element = marker.current
+    const root = element === null ? null : element.closest(CONVERSATION_SESSION)
+    // A dock outside a conversation wrapper cannot own flows; claiming one would
+    // mean searching a page this Session does not render.
+    if (root === null) return
+    const owned = retainSessionMarks(sessionId, readers, root)
+    claim.current = owned
+    owned.sync()
+    return () => {
+      claim.current = undefined
+      owned.release()
     }
-  }, [busy, closeConfirmation, data.seq, fail, focusComposer, inputActions, layout, retract, t])
+  }, [sessionId, readers])
 
-  const runRestore = useCallback(async () => {
-    if (busy) return
-    setBusy(true)
-    setFailure(undefined)
-    closeConfirmation()
-    try {
-      const outcome = await restoreFiles(data.seq)
-      if (!outcome.ok) {
-        setFailure(fail(outcome))
-        return
-      }
-      const counts: RestoreCounts = {
-        restored: outcome.restored, removed: outcome.removed, skipped: outcome.skipped,
-      }
-      setRestored(counts)
-      if (restoredTimer.current !== null) window.clearTimeout(restoredTimer.current)
-      // Same behaviour as the copy confirmation: report it briefly and take the
-      // line away, because it describes one finished click, not row state.
-      restoredTimer.current = window.setTimeout(() => {
-        restoredTimer.current = null
-        setRestored(undefined)
-      }, 4000)
-    } catch (thrown) {
-      setFailure(thrown instanceof Error ? thrown.message : String(thrown))
-    } finally {
-      setBusy(false)
+  // Table changes republish the same marks without touching ownership.
+  useLayoutEffect(() => {
+    claim.current?.sync()
+  }, [sessionId, readers, revision])
+
+  // A hidden marker gives the coordinator a place in the input dock, which is
+  // how it finds the conversation wrapper without a document-wide scan.
+  return <span ref={marker} hidden aria-hidden="true" />
+}
+
+/**
+ * One completed Turn's two actions for each direct human message.
+ *
+ * The seat is the Turn tail, not a user row: the host renders one for every
+ * completed Turn — including a failed, interrupted or unanswered one — and the
+ * official user bubble keeps its clock, copy button, hover reveal, `user.before`
+ * chain and any other plugin's actions. A Turn can contain one human message, a
+ * goal round with none, or a human message plus later steering; the Chat
+ * location index classifies those nodes, so this component lists exactly the
+ * direct human messages and never guesses "the last one". The tail's own
+ * `owner.seq` is the tail-closing seq (a settled assistant message's seq when
+ * one exists, otherwise the tail node's), never a human message's seq, and is
+ * never a target.
+ *
+ * @param props - the Turn location plus the Session-scoped redo face.
+ * @returns one compact row per direct human message, or nothing.
+ */
+function RedoTurnTail({
+  turn, t, laterTurns, fileChanges, subscribeRunning, isRunning, operations, openAction,
+  useInput, useChat,
+}: RedoTailProps) {
+  // Only the fields that matter here: the published input state carries much
+  // more, and depending on the whole shape would break on an upstream addition.
+  // `draftRev` is captured because it is the identity of the draft the user is
+  // confirming over: an edit that is later cleared must not re-earn the
+  // automatic overwrite the confirmation was granted on.
+  const composer = useInput((state: {
+    readonly draft: string
+    readonly draftRev: number
+    readonly attachmentIds: readonly DraftId[]
+    readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
+  }) => ({
+    empty: state.draft.trim() === '' && state.attachmentIds.length === 0,
+    draftRev: state.draftRev,
+    attachmentIds: state.attachmentIds,
+    plain: state.phase === 'plain',
+  }))
+  const running = useSyncExternalStore(subscribeRunning, isRunning)
+  const operation = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  // The host classifies direct input, steering, injected context and turn
+  // triggers before this hook reads anything; a goal Turn has no direct input at
+  // all and therefore renders no row.
+  const targets = useChat(snapshot => turnTargets(snapshot, turn.turn), sameTargets)
+
+  // One destructive action owns the Session at a time: while a confirmation is
+  // open, an action is running, or recovered content is still unhandled, no
+  // button starts a second one. The last of those is what keeps a new click from
+  // silently dropping content the previous retraction took out of the log.
+  const blocked = running || operation.busy || operation.pending !== undefined
+    || operation.recovery !== undefined
+  const rows = targets.map((target) => {
+    const layout = redoLayout(target.content)
+    // Images are carried over by reading their bytes back; files are not, and an
+    // unknown block is content this plugin cannot reproduce.
+    const editable = !layout.blockedByFile && !layout.blockedByOther
+    const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
+    return {
+      target,
+      layout,
+      canAct: actionable && !blocked,
+      expanded: operation.pending?.messageId === target.messageId,
     }
-  }, [busy, closeConfirmation, data.seq, fail, restoreFiles])
+  })
+  // A Turn with no durable human message (a goal round, a notice wake) has
+  // nothing to retract or regenerate; rendering nothing is the honest answer.
+  if (rows.length === 0) return null
 
-  const requestRetry = useCallback(() => {
-    if (busy || !canAct) return
-    const later = laterTurns(data.seq)
-    // A Turn that changed files asks first even when it is the newest one: "undo
-    // what the agent just did" is exactly a last message, so keying the
-    // confirmation off `later` alone would hide the file choice where it matters
-    // most.
-    const files = changedFiles(data.seq)
-    if (later === 0 && !files) {
-      void runRetry()
-      return
-    }
-    setDropCount(later)
-    setHasFiles(files)
-    setConfirming('retry')
-  }, [busy, canAct, changedFiles, data.seq, laterTurns, runRetry])
-
-  const requestRetract = useCallback(() => {
-    if (busy || !canAct) return
-    // Always asks: a retraction is permanent, so even the newest message — where
-    // there is no later Turn to lose — is a decision the user has to make twice.
-    setDropCount(laterTurns(data.seq))
-    setHasFiles(changedFiles(data.seq))
-    setConfirming('retract')
-  }, [busy, canAct, changedFiles, data.seq, laterTurns])
-
-  const copy = useCallback(async () => {
-    if (parts.text === '' || copied) return
-    const ok = await copyText(parts.text)
-    if (!ok) return
-    setCopied(true)
-    copyTimer.current = window.setTimeout(() => {
-      copyTimer.current = null
-      setCopied(false)
-    }, 1000)
-  }, [copied, parts.text])
-
-  const confirmation = confirming === 'retry'
-    ? dropCount === undefined
-      ? t('confirm.retryUnknown')
-      // Nothing after it: the count would read "0 turns", so say what actually
-      // happens instead of naming a number that is not there.
-      : dropCount === 0 ? t('confirm.retryLatest') : t('confirm.retryText', { count: dropCount })
-    : dropCount === undefined
-      ? t('confirm.retractUnknown')
-      : dropCount === 0 ? t('confirm.retractLatest') : t('confirm.retractText', { count: dropCount })
-
-  const retryTitle = running
-    ? t('action.running')
-    : actionable ? t('action.retryHint') : t('action.unsupported')
-  const retractTitle = running
-    ? t('action.running')
-    : actionable ? t('action.retractHint') : t('action.unsupported')
-  const copyTitle = parts.text === ''
-    ? t('action.copyEmpty')
-    : copied ? t('action.copied') : t('action.copy')
-
-  // A retracted message is not in the conversation any more, so nothing of it is
-  // rendered: the empty div is only the anchor the effects above need to find
-  // the flow and the Turns they have to hide. Keeping the bubble (even dimmed)
-  // made a retraction read as an ordinary second send, which is the one thing
-  // these actions exist to avoid.
-  if (hidden) return <div ref={rowRef} />
+  /** Capture one message's durable facts and open its confirmation. */
+  const open = (row: (typeof rows)[number], kind: 'retry' | 'retract', instant: boolean): void => {
+    if (!row.canAct) return
+    openAction({
+      kind,
+      messageId: row.target.messageId,
+      target: row.target.seq,
+      text: row.layout.text,
+      images: row.layout.images,
+      laterTurns: laterTurns(row.target.seq),
+      fileChanges: fileChanges(row.target.seq),
+      composerEmpty: composer.empty,
+      // The draft identity only counts when the composer is actually idle: a
+      // composer mid-submission is not a composer this plugin may overwrite.
+      draftRev: composer.plain ? composer.draftRev : undefined,
+      attachmentIds: composer.attachmentIds,
+    }, instant)
+  }
 
   return (
-    <div className="dsh-redo-row" ref={rowRef}>
-      <div className="dsh-redo-content">
-        {renderFactorySlot('conversation.chat.user.content', { content, loadImage, facts, interactive: true })}
-      </div>
-      <div className="dsh-redo-meta">
-        {typeof data.time === 'number'
-          ? <span className="dsh-redo-time">{clockLabel(data.time, localeId)}</span>
-          : null}
-        <button
-          type="button"
-          className="dsh-redo-action"
-          aria-label={copyTitle}
-          title={copyTitle}
-          disabled={parts.text === ''}
-          aria-disabled={parts.text === '' ? true : undefined}
-          data-unavailable={parts.text === '' ? true : undefined}
-          onClick={(event) => {
-            event.stopPropagation()
-            void copy()
-          }}
-        >
-          {copied ? <CheckIcon /> : <CopyIcon />}
-        </button>
-        <button
-          type="button"
-          className="dsh-redo-action"
-          aria-label={t('action.retry')}
-          title={retryTitle}
-          disabled={!canAct}
-          aria-disabled={canAct ? undefined : true}
-          data-unavailable={canAct ? undefined : true}
-          data-busy={busy ? true : undefined}
-          onClick={(event) => {
-            event.stopPropagation()
-            requestRetry()
-          }}
-        >
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M13 8a5 5 0 1 1-1.6-3.7M13 2.6V6h-3.4"
-              stroke="currentColor"
-              strokeWidth="1.3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
-        <button
-          type="button"
-          className="dsh-redo-action"
-          aria-label={t('action.retract')}
-          title={retractTitle}
-          disabled={!canAct}
-          aria-disabled={canAct ? undefined : true}
-          data-unavailable={canAct ? undefined : true}
-          data-busy={busy ? true : undefined}
-          onClick={(event) => {
-            event.stopPropagation()
-            requestRetract()
-          }}
-        >
-          <RetractIcon />
-        </button>
-      </div>
-      {confirming === undefined
-        ? null
-        : (
+    <div className="dsh-redo-tail" data-dsh-redo-tail={turn.turn}>
+      {rows.map((row, index) => {
+        const retryTitle = running
+          ? t('action.running')
+          : blocked ? t('action.busy') : row.canAct ? t('action.retryHint') : t('action.unsupported')
+        const retractTitle = running
+          ? t('action.running')
+          : blocked ? t('action.busy') : row.canAct ? t('action.retractHint') : t('action.unsupported')
+        return (
           <div
-            className="dsh-redo-confirm"
-            role="group"
-            aria-label={confirming === 'retry' ? t('confirm.retryTitle') : t('confirm.retractTitle')}
+            key={row.target.messageId}
+            className="dsh-redo-tail-row"
+            data-dsh-redo-target={row.target.messageId}
           >
-            <span className="dsh-redo-confirm-text">
-              {confirmation}
-              {hasFiles
-                ? <span className="dsh-redo-confirm-note">{t('restore.files')}</span>
-                : null}
-              {hasFiles
-                ? <span className="dsh-redo-confirm-note">{t('restore.shellNote')}</span>
-                : null}
-              {confirming === 'retract' && composerOccupied
-                ? <span className="dsh-redo-confirm-note">{t('confirm.retractReplace')}</span>
-                : null}
+            {rows.length > 1
+              ? (
+                <span className="dsh-redo-tail-quote" title={row.layout.text}>
+                  <span className="dsh-redo-tail-index">{index + 1}</span>
+                  {excerptText(row.layout.text, row.layout, t)}
+                </span>
+              )
+              : null}
+            <span className="dsh-redo-tail-actions">
+              <button
+                type="button"
+                className="dsh-redo-action"
+                aria-label={t('action.retry')}
+                aria-expanded={row.expanded || undefined}
+                title={retryTitle}
+                disabled={!row.canAct}
+                aria-disabled={row.canAct ? undefined : true}
+                data-unavailable={row.canAct ? undefined : true}
+                data-busy={operation.busy ? true : undefined}
+                data-action-ongoing={operation.busy ? true : undefined}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  // The one-click path needs proof that the span cannot have
+                  // changed a file: a missing `workspace/changes` card is not
+                  // that proof now that its git probe gives up after three
+                  // seconds.
+                  open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none')
+                }}
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M13 8a5 5 0 1 1-1.6-3.7M13 2.6V6h-3.4"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span>{t('action.retry')}</span>
+              </button>
+              <button
+                type="button"
+                className="dsh-redo-action"
+                aria-label={t('action.retract')}
+                aria-expanded={row.expanded || undefined}
+                title={retractTitle}
+                disabled={!row.canAct}
+                aria-disabled={row.canAct ? undefined : true}
+                data-unavailable={row.canAct ? undefined : true}
+                data-busy={operation.busy ? true : undefined}
+                data-action-ongoing={operation.busy ? true : undefined}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  open(row, 'retract', false)
+                }}
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M6.4 3.5 3.1 6.8l3.3 3.3M3.1 6.8h6.3a3.3 3.3 0 0 1 3.3 3.3v1.6"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span>{t('action.retract')}</span>
+              </button>
             </span>
-            <button
-              type="button"
-              className="dsh-redo-button dsh-redo-small"
-              onClick={closeConfirmation}
-            >
-              {t('confirm.cancel')}
-            </button>
-            <button
-              type="button"
-              className="dsh-redo-button dsh-redo-small"
-              disabled={busy}
-              onClick={() => { void (confirming === 'retry' ? runRetry(false) : runRetract(false)) }}
-            >
-              {confirming === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly')}
-            </button>
-            {!hasFiles
-              ? null
-              : (
-                <>
-                  <button
-                    type="button"
-                    className="dsh-redo-button dsh-redo-small"
-                    disabled={busy}
-                    onClick={() => { void runRestore() }}
-                  >
-                    {t('restore.onlyFiles')}
-                  </button>
-                  <button
-                    type="button"
-                    className="dsh-redo-button dsh-redo-small dsh-redo-danger"
-                    disabled={busy}
-                    onClick={() => { void (confirming === 'retry' ? runRetry(true) : runRetract(true)) }}
-                  >
-                    {confirming === 'retry' ? t('confirm.retryAndRestore') : t('confirm.retractAndRestore')}
-                  </button>
-                </>
-              )}
           </div>
-        )}
-      {restored === undefined
-        ? null
-        : (
-          <div className="dsh-redo-inline-result" role="status">
-            {t('restore.result', {
-              restored: restored.restored, removed: restored.removed, skipped: restored.skipped,
-            })}
-          </div>
-        )}
-      {failure === undefined ? null : <div className="dsh-redo-inline-error" role="alert">{failure}</div>}
+        )
+      })}
     </div>
   )
 }
 
-/** Plugin-owned stylesheet: the replaced row owns its own layout. */
+/** Longest stored message text quoted back in the confirmation before it is cut. */
+const EXCERPT_LIMIT = 120
+
+/**
+ * Readable one-line preview of a message's content.
+ * @param text - joined text blocks of the message.
+ * @param layout - the same message's carried parts, for the image-only case.
+ * @param t - locale seat.
+ * @returns the quoted text, shortened without splitting words.
+ */
+function excerptText(
+  text: string,
+  layout: Pick<RedoLayout, 'images'>,
+  t: RedoTailProps['t'],
+): string {
+  const flat = text.trim().replaceAll(/\s+/gu, ' ')
+  if (flat === '') return layout.images.length === 0 ? t('action.unsupported') : t('panel.images', { count: layout.images.length })
+  return flat.length <= EXCERPT_LIMIT ? flat : `${flat.slice(0, EXCERPT_LIMIT - 1)}…`
+}
+
+/**
+ * Readable one-line preview of the message a confirmation is about.
+ * @param action - the pending choice.
+ * @param t - locale seat, for the image-only case.
+ * @returns the quoted text, shortened without splitting words.
+ */
+function excerptOf(action: PendingAction, t: RedoTailProps['t']): string {
+  return excerptText(action.text, action, t)
+}
+
+/**
+ * The block-level confirmation and recovery surface.
+ *
+ * The Turn-tail action row is compact and may be hover-revealed by the host, and
+ * the copy this plugin has to show (which turns leave, which file choice
+ * applies, what the terminal cannot restore) needs real width. The
+ * `conversation.input.dock` is the full-width block seat directly above the
+ * composer card: it is always present while the composer is, it is not
+ * hover-gated, and it survives the Turn a retraction removes.
+ *
+ * The panel also carries the content a permanent retraction took out of the log
+ * until it is adopted: when the composer held nothing at confirmation time and
+ * still holds nothing now, adopting is automatic; anything the user wrote is
+ * never overwritten, and the explicit "adopt" choice is what replaces it.
+ *
+ * @param props - the Session's operation feed plus the execution verbs.
+ * @returns the confirmation, recovery payload, and last outcome, or nothing.
+ */
+function RedoOperationPanel({
+  t, inputActions, useInput, operations, run, cancel, adopt, discard, dismiss,
+}: RedoPanelProps) {
+  const state = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  // The page's own reading of this span's index; absent until the query answers.
+  const evidence = state.evidence
+  const composerBusy = useInput((input: { readonly draft: string; readonly attachmentIds: readonly unknown[] }) =>
+    input.draft.trim() !== '' || input.attachmentIds.length > 0)
+  const panel = useRef<HTMLDivElement>(null)
+  const adoptedFor = useRef<RecoveryContent | undefined>(undefined)
+  const { pending, busy, feedback, recovery } = state
+
+  // The dock is above the composer, not where the pointer clicked: move focus
+  // into the disclosure so a keyboard user is taken to the decision.
+  useEffect(() => {
+    if (pending !== undefined) panel.current?.focus()
+  }, [pending])
+
+  // Adopt exactly once per recovery payload, and only when the composer was
+  // empty at confirmation time and is still empty. A draft typed meanwhile is
+  // the user's; it gets the explicit choice instead of being overwritten.
+  useEffect(() => {
+    if (recovery === undefined) {
+      adoptedFor.current = undefined
+      return
+    }
+    if (!recovery.auto || composerBusy || adoptedFor.current === recovery) return
+    adoptedFor.current = recovery
+    adopt(inputActions, true)
+  }, [recovery, composerBusy, adopt, inputActions])
+
+  if (pending === undefined && feedback === undefined && recovery === undefined && !busy) return null
+
+  const fail = (failure: OperationFailure): string => {
+    if (failure.code === 'not-open') return t('error.notOpen')
+    if (failure.code === 'command') return t('error.command')
+    if (failure.code === 'attachment') return t('error.attachment')
+    if (failure.code === 'attachment-busy') return t('error.attachmentBusy')
+    if (failure.code === 'superseded') return t('error.superseded')
+    if (failure.code === 'running') return t('error.running')
+    if (failure.code === 'changed') return t('error.changed')
+    if (failure.code === 'draft') return t('error.draft')
+    return failure.message === undefined || failure.message === '' ? t('error.rejected') : failure.message
+  }
+
+  const later = pending?.laterTurns
+  const confirmation = pending === undefined
+    ? undefined
+    : pending.kind === 'retry'
+      ? later === undefined
+        ? t('confirm.retryUnknown')
+        : later === 0 ? t('confirm.retryLatest') : t('confirm.retryText', { count: later })
+      : later === undefined
+        ? t('confirm.retractUnknown')
+        : later === 0 ? t('confirm.retractLatest') : t('confirm.retractText', { count: later })
+  const fileChoice = pending?.fileChanges ?? 'none'
+  const title = pending?.kind === 'retry' ? t('confirm.retryTitle') : t('confirm.retractTitle')
+  const fileNote = pending === undefined
+    ? undefined
+    : evidence?.state === 'available'
+      ? t('confirm.snapshots', { count: evidence.candidates })
+      : evidence?.state === 'partial'
+        ? t('confirm.snapshotsPartial')
+        : fileChoice === 'none'
+          ? undefined
+          : evidence?.state === 'unknown'
+            ? t('confirm.snapshotsUnknown')
+            : fileChoice === 'changed' ? t('restore.files') : t('restore.maybe')
+  const metaParts = [
+    fileNote,
+    pending !== undefined && pending.kind === 'retract' && !pending.composerEmpty
+      ? t('confirm.retractReplace')
+      : undefined,
+  ].filter((part): part is string => part !== undefined)
+  const showQuote = pending !== undefined && later !== 0
+  const hasFileActions = fileChoice !== 'none'
+  const compactRow = pending !== undefined && !hasFileActions && !showQuote
+
+  return (
+    <div
+      ref={panel}
+      className="dsh-redo-panel"
+      role="group"
+      aria-label={title}
+      aria-busy={busy || undefined}
+      tabIndex={-1}
+      data-dsh-redo-panel=""
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return
+        event.stopPropagation()
+        cancel()
+      }}
+    >
+      {pending === undefined && busy
+        ? (
+          <p className="dsh-redo-panel-text" data-dsh-redo-busy="">
+            {t('panel.busy')}
+          </p>
+        )
+        : null}
+      {pending === undefined
+        ? null
+        : (
+          <div className={compactRow ? 'dsh-redo-panel-inline' : 'dsh-redo-panel-stack'}>
+            <div className="dsh-redo-panel-head">
+              <span className="dsh-redo-panel-text">{confirmation}</span>
+              {metaParts.length === 0
+                ? null
+                : (
+                  <span className="dsh-redo-panel-meta">
+                    {metaParts.map((part, index) => (
+                      <span key={part} className="dsh-redo-panel-note">
+                        {index === 0 ? '· ' : ' · '}
+                        {part}
+                      </span>
+                    ))}
+                  </span>
+                )}
+            </div>
+            {showQuote
+              ? <p className="dsh-redo-panel-quote" title={pending.text}>{excerptOf(pending, t)}</p>
+              : null}
+            <div className="dsh-redo-panel-actions">
+              {hasFileActions
+                ? (
+                  <>
+                    <button
+                      type="button"
+                      className="dsh-redo-button dsh-redo-danger"
+                      disabled={busy}
+                      onClick={() => { void run(pending.kind === 'retry' ? 'retry-restore' : 'retract-restore') }}
+                    >
+                      {pending.kind === 'retry' ? t('confirm.retryAndRestore') : t('confirm.retractAndRestore')}
+                    </button>
+                    <button
+                      type="button"
+                      className="dsh-redo-button dsh-redo-primary"
+                      disabled={busy}
+                      onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
+                    >
+                      {pending.kind === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly')}
+                    </button>
+                    <button
+                      type="button"
+                      className="dsh-redo-button dsh-redo-subtle"
+                      disabled={busy}
+                      onClick={() => { void run('restore') }}
+                    >
+                      {t('restore.onlyFiles')}
+                    </button>
+                  </>
+                )
+                : (
+                  <button
+                    type="button"
+                    className={`dsh-redo-button ${pending.kind === 'retract' ? 'dsh-redo-danger' : 'dsh-redo-primary'}`}
+                    disabled={busy}
+                    onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
+                  >
+                    {pending.kind === 'retry' ? t('confirm.retry') : t('confirm.retract')}
+                  </button>
+                )}
+              <button type="button" className="dsh-redo-button dsh-redo-cancel" onClick={cancel}>
+                {t('confirm.cancel')}
+              </button>
+            </div>
+          </div>
+        )}
+      {recovery === undefined
+        ? null
+        : (
+          <div className="dsh-redo-recovery">
+            <span className="dsh-redo-panel-text">{t('recovery.text')}</span>
+            <div className="dsh-redo-panel-actions">
+              <button type="button" className="dsh-redo-button dsh-redo-primary" onClick={() => adopt(inputActions, false)}>
+                {t('recovery.adopt')}
+              </button>
+              <button type="button" className="dsh-redo-button" onClick={discard}>
+                {t('recovery.discard')}
+              </button>
+            </div>
+          </div>
+        )}
+      {feedback === undefined
+        ? null
+        : feedback.tone === 'error'
+          ? (
+            <div className="dsh-redo-panel-error" role="alert">
+              <span className="dsh-redo-panel-status-text">{fail(feedback.failure)}</span>
+              {/* An explicit close, not a timer: a line that disappears on its
+                  own takes away the only explanation the user has. */}
+              <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+                {t('feedback.dismiss')}
+              </button>
+            </div>
+          )
+          : (
+            <div className="dsh-redo-panel-result" role="status">
+              <div className="dsh-redo-panel-status-text">
+                <p className="dsh-redo-panel-text">
+                  {t('restore.result', {
+                    restored: feedback.counts.restored,
+                    removed: feedback.counts.removed,
+                    skipped: feedback.counts.skipped,
+                  })}
+                </p>
+                {feedback.detail === undefined
+                  ? null
+                  : <p className="dsh-redo-panel-detail">{feedback.detail}</p>}
+              </div>
+              <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+                {t('feedback.dismiss')}
+              </button>
+            </div>
+          )}
+    </div>
+  )
+}
+
+/**
+ * Plugin-owned stylesheet.
+ *
+ * Only the Turn-tail action rows, the input-dock panel and the hide marker are
+ * styled: the bubble, the official row and the clock belong to the host, so
+ * nothing here re-creates them.
+ */
 const CSS = `
 [data-dsh-redo-hidden] { display: none !important; }
-.dsh-redo-row { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; min-width: 0; }
-.dsh-redo-content { display: flex; flex-direction: column; align-items: flex-end; width: 100%; min-width: 0; }
-.dsh-redo-meta {
-  display: flex; align-items: center; gap: 8px;
-  height: calc(28px + var(--dsh-content-font-delta, 0px));
+.dsh-redo-tail { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsh-redo-tail-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dsh-redo-tail-quote {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px;
 }
-.dsh-redo-time {
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: var(--dsw-alias-label-tertiary); white-space: nowrap; padding-right: 12px;
+.dsh-redo-tail-index {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px;
+  margin-right: 4px; padding: 0 4px; border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary);
+  font-variant-numeric: tabular-nums;
 }
+.dsh-redo-tail-actions { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; }
 .dsh-redo-action {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: calc(28px + var(--dsh-content-font-delta, 0px));
-  height: calc(28px + var(--dsh-content-font-delta, 0px));
-  padding: 6px; border: none; border-radius: var(--dsw-radius-sm);
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: calc(24px + var(--dsh-content-font-delta, 0px)); padding: 0 7px;
+  border: none; border-radius: var(--dsw-radius-sm);
   background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer;
+  font: inherit; font-size: 12px; line-height: 1; white-space: nowrap;
   transition: background .1s ease, color .1s ease;
 }
 .dsh-redo-action svg {
-  width: calc(15px + var(--dsh-content-font-delta, 0px));
-  height: calc(15px + var(--dsh-content-font-delta, 0px));
+  width: calc(13px + var(--dsh-content-font-delta, 0px));
+  height: calc(13px + var(--dsh-content-font-delta, 0px));
+  flex: none;
 }
 .dsh-redo-action:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
 .dsh-redo-action[data-unavailable] { cursor: not-allowed; opacity: .4; }
 .dsh-redo-action[data-unavailable]:hover { color: var(--dsw-alias-label-tertiary); background: transparent; }
 .dsh-redo-action[data-busy] { opacity: .55; cursor: progress; }
-.dsh-redo-inline-error { font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
-.dsh-redo-inline-result { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-.dsh-redo-confirm {
-  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
-  font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary);
+.dsh-redo-panel {
+  display: block; box-sizing: border-box;
+  width: calc(100% - var(--dsh-composer-side-clearance, 0px) * 2);
+  max-width: var(--dsh-composer-card-max-width, 100%);
+  margin: 0 auto 6px; padding: 9px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg, var(--dsw-radius-md));
+  background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary);
+  font-size: 12px; line-height: 18px; outline: none;
 }
-.dsh-redo-confirm-text { min-width: 0; }
-.dsh-redo-confirm-note { display: block; color: var(--dsw-alias-label-tertiary); }
-@media (hover: hover) {
-  [data-chat-flow-kind=user]:has(~ [data-chat-flow-kind=user]) .dsh-redo-row .dsh-redo-meta {
-    opacity: 0; transition: opacity 80ms;
-  }
-  [data-chat-flow-kind=user]:has(~ [data-chat-flow-kind=user]):hover .dsh-redo-row .dsh-redo-meta,
-  [data-chat-flow-kind=user]:has(~ [data-chat-flow-kind=user]):focus-within .dsh-redo-row .dsh-redo-meta {
-    opacity: 1;
-  }
+.dsh-redo-panel:focus-visible { box-shadow: 0 0 0 2px var(--dsw-alias-state-focus-primary, var(--dsw-alias-interactive-bg-hover)); }
+.dsh-redo-panel-stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dsh-redo-panel-inline {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; min-width: 0;
+}
+.dsh-redo-panel-head {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0;
+}
+.dsh-redo-panel-text { margin: 0; color: var(--dsw-alias-label-primary); font-weight: 500; }
+.dsh-redo-panel-meta { color: var(--dsw-alias-label-tertiary); min-width: 0; }
+.dsh-redo-panel-note { overflow-wrap: anywhere; }
+.dsh-redo-panel-quote {
+  margin: 0; padding-left: 8px; border-left: 2px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-tertiary); min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dsh-redo-panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dsh-redo-panel-inline .dsh-redo-panel-actions { flex: none; }
+.dsh-redo-panel-stack .dsh-redo-cancel { margin-left: auto; }
+.dsh-redo-recovery {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; min-width: 0;
 }
 .dsh-redo-button {
-  height: 30px; padding: 0 14px; border-radius: var(--dsw-radius-md); cursor: pointer;
+  height: 26px; padding: 0 10px; border-radius: var(--dsw-radius-md); cursor: pointer;
   border: 1px solid var(--dsw-alias-border-l2); background: transparent;
-  color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px;
+  color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; white-space: nowrap;
+  transition: background .1s ease, border-color .1s ease, color .1s ease;
 }
 .dsh-redo-button:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-3); }
-.dsh-redo-button:disabled { opacity: .5; cursor: not-allowed; }
-.dsh-redo-small { height: 26px; padding: 0 10px; font-size: 12px; }
+.dsh-redo-button:disabled { opacity: .45; cursor: not-allowed; }
+.dsh-redo-primary { border-color: transparent; background: var(--dsw-alias-interactive-bg-hover); }
+.dsh-redo-subtle { border-color: transparent; color: var(--dsw-alias-label-secondary); }
+.dsh-redo-subtle:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dsh-redo-danger {
   border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
   background: var(--dsw-alias-interactive-bg-hover-danger);
@@ -1100,6 +1346,27 @@ const CSS = `
 .dsh-redo-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 22%, transparent);
 }
+.dsh-redo-link {
+  flex: none; padding: 2px 6px; border: none; border-radius: var(--dsw-radius-sm);
+  background: transparent; cursor: pointer;
+  color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; white-space: nowrap;
+}
+.dsh-redo-link:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.dsh-redo-link:disabled { opacity: .45; cursor: not-allowed; }
+.dsh-redo-panel-error, .dsh-redo-panel-result {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0;
+}
+.dsh-redo-panel-stack + .dsh-redo-panel-error,
+.dsh-redo-panel-inline + .dsh-redo-panel-error,
+.dsh-redo-recovery + .dsh-redo-panel-error,
+.dsh-redo-panel-stack + .dsh-redo-panel-result,
+.dsh-redo-panel-inline + .dsh-redo-panel-result,
+.dsh-redo-recovery + .dsh-redo-panel-result { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1, var(--dsw-alias-border-l2)); }
+.dsh-redo-panel-error { color: var(--dsw-alias-state-error-primary); }
+.dsh-redo-panel-result { color: var(--dsw-alias-label-secondary); }
+.dsh-redo-panel-status-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.dsh-redo-panel-result .dsh-redo-panel-text { margin: 0; font-weight: 400; color: var(--dsw-alias-label-secondary); }
+.dsh-redo-panel-detail { margin: 2px 0 0; color: var(--dsw-alias-label-tertiary); }
 `
 
 /**
@@ -1170,12 +1437,30 @@ interface ConversationDraftsFace {
  *
  * `SessionInput` is published by `SessionInputResolver.for(scope)`, reachable
  * through the Session-scoped `conversation` service — the same route the
- * shipped queue dock takes to the same object. Only `focus` is named here, so a
- * wider upstream facade cannot leak into this plugin's call sites.
+ * shipped queue dock takes to the same object. Only the two members a refill
+ * uses are named here, so a wider upstream facade cannot leak into this plugin's
+ * call sites: `focus` and the live state the adoption check reads.
  */
 interface ConversationInputFace {
   readonly input: {
-    for(actx: Context): { focus(): void }
+    for(actx: Context): {
+      focus(): void
+      /**
+       * The live composer state.
+       *
+       * Read at the moment of writing, not from a render: a draft typed while a
+       * retraction ran is exactly the case an adoption must refuse to overwrite,
+       * and a render-time snapshot cannot see it.
+       */
+      readonly state: {
+        getSnapshot(): {
+          readonly draft: string
+          readonly draftRev: number
+          readonly phase: string
+          readonly attachmentIds: readonly string[]
+        }
+      }
+    }
   }
 }
 
@@ -1230,6 +1515,25 @@ export function apply(ctx: Context): void {
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'dsh-redo: styles')
+
+  // The evidence feature needs `remote.workspaceFiles`, and cordis requires the
+  // **full path** of a nested Remote member to be injected before it may be read
+  // (`cannot get property "remote.workspaceFiles" without inject`). Declaring it in
+  // this plugin's own `inject` list would be fatal in the other direction: an
+  // inject entry has no optional form, so a composition without that Remote would
+  // keep the whole client — buttons, panel, hiding — pending forever. A nested
+  // fiber is the optional dependency: it runs when the Remote exists, is disposed
+  // with the plugin, and without it the feature answers `unknown` instead.
+  let evidenceFiles: WorkspaceFilesFace | undefined
+  ctx.effect(() => {
+    const fiber = ctx.inject(['remote.workspaceFiles'], (sub) => {
+      evidenceFiles = workspaceFilesOf(sub)
+      return () => { evidenceFiles = undefined }
+    })
+    return () => { fiber.dispose() }
+  }, 'dsh-redo: workspace files (optional)')
+
+
 
   // Per-Session caches below are keyed by Session id, but nothing the Host gives
   // this plugin is stable across a Session's lifetime: closing a view releases
@@ -1451,14 +1755,22 @@ export function apply(ctx: Context): void {
     if (ASSEMBLY_WARNED.has(id)) return
     const binding = clientSessions(ctx).binding(id as SessionId)
     if (binding === undefined) return
+    // A brand-new Session opens with metadata rows (`permission/preset`,
+    // `sandbox/mode`, `approval/policy`, `session/end-seed`) that produce zero
+    // Chat nodes. Only a window carrying real conversation activity while Chat
+    // has zero nodes means the view forgot to retain `{ facets: { conversation: true } }`.
     let events = 0
-    for (const entry of binding.eventSource.getSnapshot().entries) if (entry.type === 'event') events += 1
-    // A Session with no loaded events has nothing to assemble yet; only a
-    // window that holds events while the view holds none is a broken read.
+    for (const entry of binding.eventSource.getSnapshot().entries) {
+      if (entry.type !== 'event') continue
+      const kind = entry.event.type
+      if (kind === 'user/message' || kind === 'assistant/message' || kind === 'command/run' || kind === 'turn/start') {
+        events += 1
+      }
+    }
     if (events === 0) return
     ASSEMBLY_WARNED.add(id)
     console.warn(
-      `[dsh-redo] session ${id}: the chat Conversation is not assembled (${events} loaded events, no nodes),`
+      `[dsh-redo] session ${id}: the chat Conversation is not assembled (${events} conversation events, no nodes),`
       + ' so a retracted command card cannot be hidden. A view must retain the Session with'
       + ' `{ facets: { conversation: true } }`.',
     )
@@ -1481,15 +1793,27 @@ export function apply(ctx: Context): void {
     watchStops.push(clear)
     const read = (): readonly string[] => {
       const snapshot = ctx.uiConversation.binding(id as SessionId).target('chat').getSnapshot()
-      if (snapshot === undefined || snapshot.nodes.size === 0) {
+      if (snapshot === undefined) {
         clear()
         warnUnassembled(id)
         return keys
       }
       const revision = rangeFeed(id).revision()
       if (snapshot === previous && revision === previousRevision) return keys
+      // `ChatNodeStore` is a live reader with `values()`, not a Map, so there is
+      // no `size` to ask. One `values()` read answers both questions — empty,
+      // and which nodes to inspect — instead of traversing the store twice.
+      // `order` is not a substitute for the same reason: it lists visible nodes
+      // only, so a conversation holding nothing but hidden ones would read as
+      // empty here and its command cards would survive a retraction.
+      const nodes = snapshot.nodes.values()
+      if (nodes.length === 0) {
+        clear()
+        warnUnassembled(id)
+        return keys
+      }
       const next: string[] = []
-      for (const value of snapshot.nodes.values()) {
+      for (const value of nodes) {
         const key = hideCommandCard(
           { kind: value.kind, data: value.data },
           (seq) => isSupersededSeq(id, seq),
@@ -1562,146 +1886,546 @@ export function apply(ctx: Context): void {
     input.focus()
   }
 
-  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-    name: 'conversation.chat.node',
-    key: 'user',
-    // The shipped cell registers at the default rank 0; a lower rank replaces
-    // this one cell without touching any other renderer.
-    priority: -10,
-    locale: NS,
-    inject: (sessionId: string): RedoInjected => ({
+  // One unfinished action per Session. The message row opens it; the dock panel
+  // renders it and carries it out. Nothing here is persisted or replayed.
+  const operations = new Map<string, SessionOperations>()
+  const operationFeeds = new Map<string, OperationFeed>()
+  /** One in-flight snapshot-evidence query per Session; a new one aborts it. */
+  const evidenceQueries = new Map<string, AbortController>()
+  watchStops.push(() => {
+    for (const controller of evidenceQueries.values()) controller.abort()
+    evidenceQueries.clear()
+    operations.clear()
+    operationFeeds.clear()
+  })
+  const operationsOf = (id: string): SessionOperations => {
+    const existing = operations.get(id)
+    if (existing !== undefined) return existing
+    const created = new SessionOperations()
+    operations.set(id, created)
+    return created
+  }
+  /** Identity-stable feed for one Session, so seats do not resubscribe per render. */
+  const operationFeed = (id: string): OperationFeed => {
+    const existing = operationFeeds.get(id)
+    if (existing !== undefined) return existing
+    const store = operationsOf(id)
+    const feed: OperationFeed = { subscribe: store.subscribe, snapshot: store.getSnapshot }
+    operationFeeds.set(id, feed)
+    return feed
+  }
+
+  /** The binding the Host publishes right now, if the Session is retained. */
+  const currentBinding = (id: string): ClientBinding | undefined => clientSessions(ctx).binding(id as SessionId)
+
+  /**
+   * Whether the span the user confirmed is still the span that would be lost.
+   *
+   * The confirmation is rendered from an event-window read; a Turn may finish
+   * or a retraction may land before the button is pressed. Re-reading here and
+   * refreshing the copy is what keeps the promise ("N turns leave") true.
+   * @param id - owning Session.
+   * @param action - the choice that was shown.
+   * @returns true when the later-Turn count or file evidence changed.
+   */
+  const rangeMoved = (id: string, action: PendingAction): boolean => {
+    const events = windowEvents(id)
+    return countLaterTurns(events, action.target) !== action.laterTurns
+      || turnFileChanges(events, action.target) !== action.fileChanges
+  }
+
+  /**
+   * The checks every destructive commit repeats after an await.
+   * @param id - owning Session.
+   * @param binding - the generation the action started against.
+   * @param target - message seq the action names.
+   * @returns the refusal, or undefined when the action may run.
+   */
+  const commitFailure = (id: string, binding: ClientBinding, target: number): OperationFailure | undefined => {
+    if (isSupersededSeq(id, target)) return { ok: false, code: 'superseded' }
+    const next = currentBinding(id)
+    if (next === undefined || next !== binding) return { ok: false, code: 'not-open' }
+    if (next.session.getSnapshot().running) return { ok: false, code: 'running' }
+    return undefined
+  }
+
+  /**
+   * The post-retraction generation check.
+   *
+   * The target is superseded by design at this point (the replacement covers
+   * it), so only the generation and the running flag are re-tested: a send into
+   * a different generation, or one that would be silently queued behind a new
+   * Turn, must hand the content back instead.
+   * @param id - owning Session.
+   * @param binding - the generation the operation started against.
+   * @returns the refusal, or undefined when the send may proceed.
+   */
+  const generationFailure = (id: string, binding: ClientBinding): OperationFailure | undefined => {
+    const next = currentBinding(id)
+    if (next === undefined || next !== binding) return { ok: false, code: 'not-open' }
+    if (next.session.getSnapshot().running) return { ok: false, code: 'running' }
+    return undefined
+  }
+
+  /**
+   * Retract one message and everything after it, after re-reading its images.
+   *
+   * The images are read **before** the command: the retraction is permanent, so
+   * an image that can no longer be read has to stop the click while the message
+   * is still in the conversation. The read waits, so the target, the Session
+   * generation and the span are re-checked afterwards.
+   *
+   * @param id - owning Session.
+   * @param binding - the generation the operation started against.
+   * @param action - the confirmed choice.
+   * @param restore - also put the span's files back before writing the replacement.
+   * @returns the files read for the recovery payload, or the failure.
+   */
+  const retractAction = async (
+    id: string,
+    binding: ClientBinding,
+    action: PendingAction,
+    restore: boolean,
+  ): Promise<{ readonly ok: true; readonly files: readonly File[] } | OperationFailure> => {
+    const before = commitFailure(id, binding, action.target)
+    if (before !== undefined) return before
+    const files: File[] = []
+    for (const [index, image] of action.images.entries()) {
+      const stored = await binding.session.readAttachment(image)
+      if (!stored.ok) return { ok: false, code: 'attachment' }
+      files.push(draftFile(stored.value.data, image, action.target, index))
+    }
+    const stale = commitFailure(id, binding, action.target)
+    if (stale !== undefined) return stale
+    if (rangeMoved(id, action)) return { ok: false, code: 'changed' }
+    // The Host performs and awaits the retraction itself, so this verdict IS the
+    // retraction: the full acknowledgment is read, not just "the command
+    // matched", because a refused click must hand nothing back.
+    const { verdict } = await executeRedo(
+      id as SessionId,
+      restore ? `/redo ${String(action.target)} files` : `/redo ${String(action.target)}`,
+    )
+    if (!verdict.ok) return verdict
+    return { ok: true, files }
+  }
+
+  /**
+   * Regenerate a message through the Host's own retry mode.
+   *
+   * The Host reads the target's durable content from its own log, rewinds inside
+   * the turn it opens, and appends the new message — so no prompt, no base64 and
+   * no client-side queue decision stand between the click and the Host's own
+   * admission. What the client still owns is the hand-off: when the Host reports
+   * that the rewind happened but the new message was not admitted, the text comes
+   * back to the panel instead of vanishing with the shadowed span.
+   *
+   * @param id - owning Session.
+   * @param binding - the generation the operation started against.
+   * @param action - the confirmed choice.
+   * @param restore - run the strict file restore before regenerating.
+   * @returns acceptance, or the failure (with the text when the rewind already ran).
+   */
+  const retryAction = async (
+    id: string,
+    binding: ClientBinding,
+    action: PendingAction,
+    restore: boolean,
+  ): Promise<{ readonly ok: true } | OperationFailure> => {
+    const before = commitFailure(id, binding, action.target)
+    if (before !== undefined) return before
+    if (rangeMoved(id, action)) return { ok: false, code: 'changed', committed: false }
+    // The Host re-checks all of this itself; these checks are here so a click can
+    // fail fast with the same reason instead of waiting for a turn that will be
+    // refused anyway.
+    const { verdict, text } = await executeRedo(
+      id as SessionId,
+      `/redo ${String(action.target)} ${restore ? 'retry-files' : 'retry'}`,
+    )
+    if (verdict.ok) return { ok: true }
+    if (retryCommittedButNotSent(text)) {
+      // Rewound but not sent: the message is out of the log now, so the text has
+      // to come back somewhere. The images' bytes were never read here, which is
+      // why the payload carries the text only and says nothing about attachments.
+      return { ok: false, code: 'rejected', message: text, committed: true, files: [] }
+    }
+    return { ...verdict, committed: false }
+  }
+
+
+  /**
+   * Put the span's files back without touching the conversation.
+   * @param id - owning Session.
+   * @param target - message seq whose Turns are restored.
+   * @returns the Host's counts, or why nothing was restored.
+   */
+  const restoreFilesAction = async (id: string, target: number): Promise<RestoreOutcome> => {
+    const binding = currentBinding(id)
+    if (binding === undefined) return { ok: false, code: 'not-open' }
+    if (binding.session.getSnapshot().running) return { ok: false, code: 'running' }
+    if (isSupersededSeq(id, target)) return { ok: false, code: 'superseded' }
+    // Pass the Host's own verdict through: the handler distinguishes "this Turn
+    // changed no files" from "that command is not registered", and flattening
+    // both into 'command' told the user the plugin was not loaded while it was.
+    const { verdict, text } = await executeRedo(id as SessionId, `/redo ${String(target)} restore`)
+    if (!verdict.ok) return { ok: false, code: verdict.code, message: verdict.message }
+    // The counts only exist in the handler's own line, so an unreadable one is
+    // reported rather than rendered as a row of zeros.
+    const counts = parseRestoreSummary(text)
+    if (counts === undefined) return { ok: false, code: 'rejected', message: text }
+    // The Host appends why a loose range was incomplete; dropping it would turn
+    // a partial restore into a clean-looking count line.
+    const detail = restoreDetail(text)
+    return {
+      ok: true,
+      restored: counts.restored,
+      removed: counts.removed,
+      skipped: counts.skipped,
+      ...detail === undefined ? {} : { detail },
+    }
+  }
+
+  /**
+   * Carry out the confirmation the Session currently holds.
+   *
+   * One operation at a time: the store is claimed before the first await and
+   * released in `finally`, so a second click cannot interleave a retraction or
+   * replace the recovery payload of the first.
+   *
+   * @param id - owning Session.
+   * @param mode - which of the confirmation's choices was pressed.
+   */
+  const runOperation = async (id: string, mode: OperationMode): Promise<void> => {
+    const store = operationsOf(id)
+    const action = store.getSnapshot().pending
+    if (action === undefined || !store.begin()) return
+    try {
+      const binding = currentBinding(id)
+      if (binding === undefined) {
+        store.fail({ ok: false, code: 'not-open' })
+        return
+      }
+      if (binding.session.getSnapshot().running) {
+        store.fail({ ok: false, code: 'running' })
+        return
+      }
+      if (isSupersededSeq(id, action.target)) {
+        store.fail({ ok: false, code: 'superseded' })
+        return
+      }
+      if (rangeMoved(id, action)) {
+        const events = windowEvents(id)
+        store.stale({
+          ...action,
+          laterTurns: countLaterTurns(events, action.target),
+          fileChanges: turnFileChanges(events, action.target),
+        })
+        return
+      }
+      if (mode === 'restore') {
+        const outcome = await restoreFilesAction(id, action.target)
+        if (!outcome.ok) {
+          store.fail(outcome)
+          return
+        }
+        store.restored({ restored: outcome.restored, removed: outcome.removed, skipped: outcome.skipped }, outcome.detail)
+        return
+      }
+      const restore = mode === 'retract-restore' || mode === 'retry-restore'
+      if (mode === 'retract' || mode === 'retract-restore') {
+        const result = await retractAction(id, binding, action, restore)
+        if (!result.ok) {
+          if (result.code === 'changed') {
+            const events = windowEvents(id)
+            store.stale({
+              ...action,
+              laterTurns: countLaterTurns(events, action.target),
+              fileChanges: turnFileChanges(events, action.target),
+            })
+            return
+          }
+          store.fail(result)
+          return
+        }
+        // The message is out of the log now; the panel adopts this unless the
+        // composer stopped being the exact draft the user confirmed over.
+        store.recover(recoveryFor(action, binding, result.files))
+        return
+      }
+      const result = await retryAction(id, binding, action, restore)
+      if (result.ok) return
+      // A 'changed' span is not a failure the user has to dig out of: keep the
+      // confirmation open with the span that exists now, and say it moved.
+      if (result.code === 'changed') {
+        const events = windowEvents(id)
+        store.stale({
+          ...action,
+          laterTurns: countLaterTurns(events, action.target),
+          fileChanges: turnFileChanges(events, action.target),
+        })
+        return
+      }
+      // Only a step that actually removed the message hands its content back.
+      // Whether that happened is a stated phase, not a guess from how many images
+      // the message carried: a pure-text retraction that failed to re-send used
+      // to lose its text, and an unread image used to claim a retraction that
+      // never ran.
+      if (result.committed === true) {
+        store.recover(recoveryFor(action, binding, result.files ?? []))
+      }
+      store.fail(result)
+    } catch (error: unknown) {
+      store.fail({
+        ok: false,
+        code: 'rejected',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      store.end()
+    }
+  }
+
+  /**
+   * Read this span's snapshot evidence, once, for the confirmation that is open.
+   *
+   * One query per confirmation, with its own controller: a second confirmation
+   * aborts the first (its answer would describe another span), and so does
+   * cancelling or running the operation. The answer is **evidence about the
+   * index**, not a restore guarantee — the Host still runs its own strict
+   * pre-flight when the user commits — and a missing service, a missing boot row
+   * or a refused read all end as `unknown`, which the panel words as such.
+   *
+   * @param id - owning Session.
+   * @param action - the confirmation this answer belongs to.
+   */
+  const startEvidence = (id: string, action: PendingAction): void => {
+    evidenceQueries.get(id)?.abort()
+    const controller = new AbortController()
+    evidenceQueries.set(id, controller)
+    const span = turnSpan(windowEvents(id), action.target)
+    const files = evidenceFiles
+    const boot = currentBootInfo()
+    const { readPage } = evidenceReadPage(files, id, boot)
+    void queryIndexEvidence({
+      sessionId: id,
+      fromTurn: span?.fromTurn ?? action.target,
+      throughTurn: span?.throughTurn ?? -1,
+      readPage,
+      signal: controller.signal,
+    }).then((evidence) => {
+      if (evidenceQueries.get(id) !== controller) return
+      operationsOf(id).attachEvidence(action, span === undefined
+        // The window could not name the span; say exactly that instead of
+        // borrowing the target's seq as if it were a Turn.
+        ? { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'the span is unknown' }, detail: 'this page cannot tell which turns the confirmation covers' }
+        : evidence)
+    }).catch((error: unknown) => {
+      if (evidenceQueries.get(id) !== controller) return
+      operationsOf(id).attachEvidence(action, {
+        state: 'unknown',
+        candidates: 0,
+        integrity: { kind: 'unknown', detail: String(error) },
+        detail: `the snapshot query failed: ${error instanceof Error ? error.message : String(error)}`,
+      })
+    })
+  }
+
+  /**
+   * Open one confirmation, or start the provably safe retry immediately.
+   * @param id - owning Session.
+   * @param action - the durable facts captured from the Turn-tail row.
+   * @param instant - skip the confirmation and run it now.
+   */
+  const openAction = (id: string, action: PendingAction, instant: boolean): void => {
+    const store = operationsOf(id)
+    const current = store.getSnapshot()
+    if (current.busy || current.pending !== undefined) return
+    if (!store.open(action)) return
+    startEvidence(id, action)
+    if (instant) void runOperation(id, 'retry')
+  }
+
+  /**
+   * Build the payload one committed action hands back.
+   *
+   * The confirmation's own composer facts travel with the content, so the panel
+   * can decide later whether the composer is still the one the user confirmed
+   * over. Automatic adoption needs both an empty composer at confirmation time
+   * **and** a known draft revision: a composer that was mid-submission has no
+   * revision to compare against, so it never auto-adopts.
+   *
+   * @param action - the confirmed choice.
+   * @param binding - the generation the content was read from.
+   * @param files - image bytes read before the permanent step.
+   * @returns the payload the panel holds until it is adopted or discarded.
+   */
+  const recoveryFor = (action: PendingAction, binding: ClientBinding, files: readonly File[]): RecoveryContent => ({
+    text: action.text,
+    files,
+    auto: action.composerEmpty && action.draftRev !== undefined,
+    generation: binding,
+    draftRev: action.draftRev,
+    attachmentIds: action.attachmentIds,
+  })
+
+  /**
+   * The live composer state of a Session, or undefined when it is unreachable.
+   *
+   * Read at the moment of adoption rather than from a render: a click can land
+   * after the user typed, and the whole point of the check is to notice that.
+   *
+   * @param id - owning Session.
+   * @returns the current input state, or undefined when the composer is gone.
+   */
+  const liveInput = (id: string): {
+    readonly draft: string
+    readonly draftRev: number
+    readonly phase: string
+    readonly attachmentIds: readonly string[]
+  } | undefined => {
+    const sessions = clientSessions(ctx)
+    if (typeof sessions.scope !== 'function') return undefined
+    const actx = sessions.scope(id as SessionId)
+    if (actx === undefined) return undefined
+    const input = (actx.get('conversation') as ConversationInputFace | undefined)?.input?.for(actx)
+    if (input === undefined) return undefined
+    const state = input.state.getSnapshot()
+    return { draft: state.draft, draftRev: state.draftRev, phase: state.phase, attachmentIds: state.attachmentIds }
+  }
+
+  /**
+   * Put recovered content back into the composer.
+   *
+   * Two callers with different rights: the panel's automatic adoption may only
+   * overwrite the composer it confirmed over, while the user's explicit click may
+   * deliberately replace whatever is there now. Both re-check the Session
+   * generation and the phase first, because a submission started meanwhile would
+   * make the write land in a composer that is already sending.
+   *
+   * Focus first, then the draft, then the attachments — the composer's `focus()`
+   * restores the caret it last held, so focusing afterwards would drag it back to
+   * the start. `setDraft` returns nothing, so the draft is read back and a
+   * mismatch keeps the payload instead of declaring success.
+   *
+   * @param id - owning Session.
+   * @param recovery - the content to hand back.
+   * @param inputActions - live composer actions of the mounted panel.
+   * @param automatic - true for the panel's implicit adoption, false for a click.
+   */
+  const adopt = (
+    id: string,
+    recovery: RecoveryContent,
+    inputActions: InputActionsFace,
+    automatic: boolean,
+  ): void => {
+    const store = operationsOf(id)
+    const live = liveInput(id)
+    if (live === undefined || currentBinding(id) !== recovery.generation) {
+      store.fail({ ok: false, code: 'not-open' })
+      return
+    }
+    if (live.phase !== 'plain') {
+      store.fail({ ok: false, code: 'running' })
+      return
+    }
+    if (automatic) {
+      // The draft the confirmation was opened over must still be the draft the
+      // composer holds: an edit that was cleared, or one replaced by another
+      // value, has moved the revision and permanently withdrew this right.
+      const unchanged = live.draftRev === recovery.draftRev
+        && live.draft.trim() === ''
+        && live.attachmentIds.length === 0
+        && recovery.attachmentIds.length === 0
+      if (!recovery.auto || !unchanged) return
+    }
+    try {
+      focusComposer(id)
+      inputActions.setDraft(recovery.text)
+      const after = liveInput(id)
+      if (after !== undefined && after.draft !== recovery.text) {
+        // The composer did not take the text (it was frozen between the check and
+        // the write). The payload stays where the user can still adopt it.
+        store.fail({ ok: false, code: 'draft' })
+        return
+      }
+      const drafts = recovery.files.length === 0
+        ? recovery.draftIds ?? []
+        : recovery.draftIds ?? conversationDrafts(ctx).createDrafts(id as SessionId, [...recovery.files], true).map(draft => draft.id)
+      if (recovery.draftIds === undefined && drafts.length > 0) store.recordDrafts(drafts)
+      if (drafts.length > 0 && !inputActions.addAttachments(drafts as readonly DraftId[])) {
+        store.fail({ ok: false, code: 'attachment-busy' })
+        return
+      }
+      store.settleRecovery()
+    } catch (error: unknown) {
+      store.fail({
+        ok: false,
+        code: 'attachment',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  // The seat that keeps retracted Turns off the screen. It is deliberately not
+  // the action seat: that one unmounts with the Turn a retraction removes.
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'redo-visibility',
+    inject: (sessionId: string): RedoVisibilityInjected => ({
       sessionId: sessionId as SessionId,
-      // Read per occurrence so a language change updates the clock without a reload.
-      localeId: ctx.locale.getLocale().active,
-      subscribeRunning: runningSource(sessionId).subscribe,
-      isRunning: runningSource(sessionId).isRunning,
       subscribeSuperseded: rangeFeed(sessionId).subscribe,
       supersededRevision: rangeFeed(sessionId).revision,
-      isHidden: (seq) => isSupersededSeq(sessionId, seq),
-      shadowedCommandKeys: shadowedCommandKeys(sessionId),
       hiddenTurns: hiddenTurns(sessionId),
-      focusComposer: () => { focusComposer(sessionId) },
+      shadowedCommandKeys: shadowedCommandKeys(sessionId),
+    }),
+  }, RedoVisibility))
+
+  // The confirmation's real home: the full-width block seat above the composer
+  // card. The Turn tail is a compact row, so the multi-line copy and the three
+  // file choices live here instead.
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'redo-panel',
+    locale: NS,
+    inject: (sessionId: string): RedoPanelInjected => ({
+      operations: operationFeed(sessionId),
+      run: (mode) => runOperation(sessionId, mode),
+      cancel: () => {
+        evidenceQueries.get(sessionId)?.abort()
+        operationsOf(sessionId).cancel()
+        // The disclosure is gone once cancelled; the composer is where the user
+        // continues, so the keyboard goes back there rather than nowhere.
+        focusComposer(sessionId)
+      },
+      adopt: (inputActions, automatic) => {
+        const recovery = operationsOf(sessionId).getSnapshot().recovery
+        if (recovery !== undefined) adopt(sessionId, recovery, inputActions, automatic)
+      },
+      discard: () => { operationsOf(sessionId).settleRecovery() },
+      dismiss: () => { operationsOf(sessionId).clearFeedback() },
+    }),
+  }, RedoOperationPanel))
+
+  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+    name: 'conversation.chat.turnTail',
+    // A fresh id adds an entry beside the host's own tail content; it replaces nothing.
+    id: 'redo-actions',
+    locale: NS,
+    inject: (sessionId: string): RedoTailInjected => ({
+      subscribeRunning: runningSource(sessionId).subscribe,
+      isRunning: runningSource(sessionId).isRunning,
+      operations: operationFeed(sessionId),
+      openAction: (action, instant) => { openAction(sessionId, action, instant) },
       laterTurns: (target) => {
         // An unbound Session cannot say what follows the message. `undefined`
         // makes the UI ask first, which is the safe answer for a permanent
         // retraction; reporting zero would let it skip the confirmation.
-        if (clientSessions(ctx).binding(sessionId as SessionId) === undefined) return undefined
+        if (currentBinding(sessionId) === undefined) return undefined
         return countLaterTurns(windowEvents(sessionId), target)
       },
-      changedFiles: (target) => turnChangedFiles(windowEvents(sessionId), target),
-      retract: async (target, images, restore) => {
-        if (isSupersededSeq(sessionId, target)) return { ok: false, code: 'superseded' }
-        const binding = clientSessions(ctx).binding(sessionId as SessionId)
-        if (binding === undefined) return { ok: false, code: 'not-open' }
-        const session = binding.session
-        // The row disables redo while generating; this guard covers a race with
-        // another client. A retraction mid-turn would rewrite the turn in flight.
-        if (session.getSnapshot().running) return { ok: false, code: 'running' }
-        // Stored images are read back as bytes BEFORE the command: the
-        // retraction is permanent, so an image that can no longer be read has to
-        // stop the click while the message is still in the conversation.
-        const files: File[] = []
-        for (const [index, image] of images.entries()) {
-          const stored = await session.readAttachment(image)
-          if (!stored.ok) return { ok: false, code: 'attachment' }
-          files.push(draftFile(stored.value.data, image, target, index))
-        }
-        // The Host performs and awaits the retraction itself, so this verdict IS
-        // the retraction: the full acknowledgment is read, not just "the
-        // command matched", because a refused click must refill nothing.
-        const { verdict } = await executeRedo(
-          sessionId as SessionId,
-          restore ? `/redo ${String(target)} files` : `/redo ${String(target)}`,
-        )
-        if (!verdict.ok) return verdict
-        // Drafts come last, and only now: minting them before the verdict would
-        // strand an upload for a message that never left the log.
-        const drafts = files.length === 0
-          ? []
-          : conversationDrafts(ctx).createDrafts(sessionId as SessionId, files, true)
-        return { ok: true, draftIds: drafts.map(draft => draft.id) }
-      },
-      resend: async (target, parts, restore) => {
-        if (isSupersededSeq(sessionId, target)) return { ok: false, code: 'superseded' }
-        const binding = clientSessions(ctx).binding(sessionId as SessionId)
-        if (binding === undefined) return { ok: false, code: 'not-open' }
-        const session = binding.session
-        // The row disables redo while generating; this guard covers a race with
-        // another client. Stopping the answer is the user's own decision, and a
-        // prompt sent mid-turn would surface in the composer queue.
-        if (session.getSnapshot().running) return { ok: false, code: 'running' }
-        // Stored images travel as bytes; the Host admits them into fresh durable
-        // refs. A file part cannot ride this path (it needs a receipt from a new
-        // upload). Each image is read exactly once: a retraction takes the only
-        // copy of what the message carried, so the bytes have to be in hand
-        // before it runs, and the send reuses them.
-        const wire: unknown[] = []
-        const images: { readonly attachment: ImageAttachmentRef; readonly bytes: StoredBytes }[] = []
-        for (const part of parts) {
-          if (part.type === 'text') {
-            wire.push({ type: 'text', text: part.text })
-            continue
-          }
-          const stored = await session.readAttachment(part.attachment)
-          if (!stored.ok) return { ok: false, code: 'attachment' }
-          images.push({ attachment: part.attachment, bytes: stored.value.data })
-          wire.push({
-            type: 'image',
-            mediaType: part.attachment.mediaType,
-            data: toBase64(stored.value.data),
-            ...part.attachment.name === undefined ? {} : { name: part.attachment.name },
-          })
-        }
-        // Without a file restore the prompt itself carries the rewind: one turn,
-        // no extra round-trip. A fresh id per attempt, because the Host
-        // de-duplicates a repeated rpcId and a second redo must not reuse it.
-        const requestId = restore
-          ? undefined
-          : `${REDO_PREFIX}${String(target)}:${uuid()}` as unknown as PromptRequestId
-        if (restore) {
-          // With one, the strict restore and the retraction happen first, in the
-          // single place that implements them. A refusal leaves the
-          // conversation and the composer exactly as they were, and sends
-          // nothing — which is what the old `files:` request id silently failed
-          // to do.
-          const { verdict } = await executeRedo(sessionId as SessionId, `/redo ${String(target)} files`)
-          if (!verdict.ok) return verdict
-        }
-        const result = await session.prompt(wire as unknown as PromptParts, 'queue', undefined, requestId)
-        if (result.ok) return { ok: true }
-        if (!restore) return { ok: false, code: 'rejected', message: result.error.message }
-        // The message is already out of the log by now, so the content must not
-        // leave with the failed send: it goes back to the composer as drafts.
-        const drafts = images.length === 0
-          ? []
-          : conversationDrafts(ctx).createDrafts(
-            sessionId as SessionId,
-            images.map((image, index) => draftFile(image.bytes, image.attachment, target, index)),
-            true,
-          )
-        return {
-          ok: false,
-          code: 'rejected',
-          message: result.error.message,
-          draftIds: drafts.map(draft => draft.id),
-        }
-      },
-      restoreFiles: async (target) => {
-        // Pass the Host's own verdict through: the handler distinguishes "this
-        // Turn changed no files" from "that command is not registered", and
-        // flattening both into 'command' told the user the plugin was not loaded
-        // while it was running.
-        const { verdict, text } = await executeRedo(sessionId as SessionId, `/redo ${String(target)} restore`)
-        if (!verdict.ok) return { ok: false, code: verdict.code, message: verdict.message }
-        // The counts only exist in the handler's own line, so an unreadable one
-        // is reported rather than rendered as a row of zeros.
-        const counts = parseRestoreSummary(text)
-        if (counts === undefined) return { ok: false, code: 'rejected', message: text }
-        return { ok: true, restored: counts.restored, removed: counts.removed, skipped: counts.skipped }
-      },
+      fileChanges: (target) => turnFileChanges(windowEvents(sessionId), target),
     }),
-  }, RedoUserMessage))
+  }, RedoTurnTail))
 }
 
 export type { RedoKey }
-export { RedoUserMessage }
+export { RedoTurnTail, RedoOperationPanel, RedoVisibility }

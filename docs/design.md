@@ -2,6 +2,25 @@
 
 面向要改这个插件的人。用户文档见 [README](../README.md)。
 
+> **当前状态（2026-12-14）：S02–S13 已在工作树实施；S01 的同一 tarball 双环境加载与交互验证已完成；S14 的真实双宿主 GUI 激活已完成；S15/S16 仍有未覆盖项。** 后续以[单一插件双宿主计划](<plans/2026-12-13-single-plugin-dual-host.md>) S01–S16 / N0–N7 为唯一入口。一个插件版本、同一 tarball 支持 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`，不拆包、不设 legacy 发行线、不做运行时版本探测；`engines.dsh` 已收口为经过验证的精确 union `0.2.2-rc.5 || 0.3.0-rc.1`。像素/Lexical、Node 24、POSIX 与 CI 仍未验证。
+
+## 本轮已实施（S02–S13）
+
+| 项 | 落地的东西 | 一处一处的事实 |
+| --- | --- | --- |
+| S08 | `src/index-format.ts` | Host 与 Client 唯一的 index/boundary 解码器与完整性 reducer：digest 必须 64 位小写、size 有界、path 必须绝对、重复路径与半截 coverage 一律 corrupt |
+| S09 | 每轮 index 的 `coverage` | 完整性只按观测判定；同轮有文件工具写入 + 一个没有任何 `fs` 活动的执行 ⇒ unknown 并点名工具；迟到工具不记到下一轮 |
+| S10 | `record.ts` 的写队列 | `turn/end` 时同步登记；`markTurnUnobserved` 在队列内部重读；sealing 之后的 capture 记 `lateWrites` |
+| S07 | `restore.ts` 的身份 | 计划里存在的文件走“同句柄 fstat 复核 + 同句柄读现内容判冲突 + truncate 写”，`absent` 用排他创建；按身份而非字节比较 |
+| S11 | 命令收口 | 按**本次** turn 的 `turn/end` 或 dispose 结算，之后只留一个有界 macrotask；`applyRestorePlan` 取消时停下并返回已完成的计数 |
+| S06 | `/redo <seq> retry\|retry-files` | Host 从日志读回原消息、`followup` 真实内容、`agent/request` 写替换**不 cancel**，一次模型请求；Client 不再组 prompt、不传 base64、不手铸 requestId |
+| S12 | `src/writer-lock.ts` | store 根的 `writer.lock` 独占创建决定唯一写者；无法证明独占即按 reader 处理（不 capture/不发布/不 sweep/拒绝文件恢复） |
+| S13 | 客户端 marks | `MARKED_FLOWS` 记每 flow 的 claim token，释放只摘自己注册的 reader；发现 observer 每 conversation wrapper 一只、与 revision 无关；不扫 `document` |
+| S02 | `src/boot.ts` + `src/client/index-source.ts` + `index-evidence.ts` | owner-only 启动行、按宿主分隔符拼地址、`scopeOf` 每查询一次、有界分页读取、四态证据 + 面板一行 |
+| S01 | `scripts/dsh-targets.mjs` | 唯一的宿主目标表：`engines.dsh` 必须恰好等于 verified 集合，pin/CI 都从表里取 |
+
+完整动作、取舍与失败出口由[主计划](<plans/2026-12-13-single-plugin-dual-host.md>)维护；下面记录当前工作树实现。
+
 ## 约束
 
 会话是**只追加**的事件日志：已落盘的消息不能改，只能追加一条 `surfaceOp: { op: 'replace', startSeq, endSeq }`
@@ -15,67 +34,97 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
 
 ## 宿主半（`src/index.ts`）
 
-三条路径，同一个追加。前两条都由**用户自己的下一轮**承载替换，第三条向 loop 借一轮。
+三条路径，同一个追加。撤回与重新生成都向 loop **借一轮**（各自的哨兵/真实消息由 loop 自己开 turn），
+仅恢复文件不开 turn；没有任何一条由插件自己写 `turn/start`。
+
+### 0. 一次只有一个破坏性操作（操作所有权）
+
+`/redo` 的三种模式（`retract`、`retract files`、`restore`）都是破坏性的，所以它们共用一个
+**agent 级操作槽**（`WeakMap<Agent, Operation>`）：
+
+- 命令 handler 在**第一个 `await` 之前**同步完成「检查 + 占用」；第二个点击在检查处被明确拒绝
+  （`another redo operation is already running`），不会排队，也不会覆盖前一个的登记；
+- token 带着哨兵消息 id、target、mode、预检得到的 plan、阶段（`preflight → queued → admitted → done`）和结果；
+- 释放是 **compare-and-delete**：只有槽里还是自己这个 token 才删除，晚到的清理不会释放后一个操作的所有权；
+- 队列清理只 `inbox.remove(本次 id)`，不 `clear()`——用户的 `nextTurn` / `nextStep` 队列归 loop 所有；
+- 预检是唯一横跨的 `await`，所以 followup 之前会重读：token 仍拥有、agent 未 dispose、target 仍在 surface、
+  `status === 'idle'`、两种队列仍为空。预检期间用户或 goal 消息进入队列 → 拒绝这次点击（用户消息优先），
+  一个哨兵都不排；
+- `restore` 模式不开 turn，走公开的 **`Agent.runMaintenance`**：它在 turn 或另一个 maintenance 占用时
+  **同步抛错**，天然与 loop 互斥，也不会推进 turn 计数器。maintenance 的 `AbortSignal` 一路传进应用阶段，
+  路径之间可取消；
+- 并发组合（files/files、files/restore、retract/restore）都有真实命令 + 真实 loop 的回归：冲突方拿到
+  `error`，不产生第二个哨兵、不产生额外模型调用。
 
 ### 1. 撤回（即时、永久）
 
 `/redo <seq>` 是客户端在背后调的命令，它自己一个事件都不写，而是：
 
-1. 校验 `agent.status === 'idle'`、`agent.inbox.nextTurn.length === 0`、目标合法；
+1. 同步占用操作槽，并校验 `agent.status === 'idle'`、`agent.inbox.nextTurn.length === 0`、目标合法；
 2. 需要恢复文件时先做**只读预检**（`readSnapshotRange` → `mergeSnapshots` → `planRestore`）：没有快照
-   （shell-only 轮次）、超限 / 符号链接 / 副本缺失，都在这一步直接返回 `{ kind: 'error', text }` ——**一个事件都
-   不写、不开任何 turn**。旧实现在 `agent/request` 里才发现恢复不了，于是每次被拒绝的点击都白留一个空
-   `aborted` turn；
-3. `agent.followup(哨兵消息)`（`source.kind === 'redo-retract'`，id 每次现铸）——**唤醒 loop，让 loop 自己开
-   `turn/start` + `step/start`**，`phase.lastTurn` 正常递增，绝不撞号。预检得到的 plan 随 `retraction` 一起带过去；
-4. `agent/pre-step` 认出哨兵：只让哨兵进入这一步（同批夹带的 injected context 全部丢弃——它们描述的是马上要被
-   撤回的那段对话），记下一份 plan；
+   （shell-only 轮次）、范围无法证明完整、超限 / 符号链接或父级 junction / 副本缺失 / exec-host 写入，
+   都在这一步直接返回 `{ kind: 'error', text }` ——**一个事件都不写、不开任何 turn**；
+3. 复核（见上一节）通过后 `agent.followup(哨兵消息)`（`source.kind === 'redo-retract'`，id 每次现铸）——
+   **唤醒 loop，让 loop 自己开 `turn/start` + `step/start`**，`phase.lastTurn` 正常递增，绝不撞号。
+   预检得到的 plan 随操作 token 一起带过去；
+4. `agent/pre-step` 认出哨兵：只让哨兵进入这一步（同批夹带的 injected context 全部丢弃——它们描述的是马上
+   要被撤回的那段对话），记下一份 plan。若同一批里还有用户消息，本插件认输：settle 一条错误、把
+   **所有**本插件内部哨兵（不只本次那一条）从这一批里滤掉，用户消息照常进入这一步；
 5. `agent/request` 命中 plan 时（step 已打开、哨兵尚未落盘、`request/header` 尚未写、还没发模型请求）：
    用**同一份已算好的 plan**（`applyRestorePlan`）落盘；落盘阶段仍失败（例如副本在预检之后被删）则拒绝撤回、
    把错误带回命令结果。成功则追加真正的空 `system/message`（`replace target..surface 尾`，`sourceEventSeqs`
    覆盖整段），**随即** `agent.cancel({ kind: 'hook', reason: RETRACT_HOOK }, { keepInbox: true })`；
 6. `prepareRequest` 下一行的 `signal.throwIfAborted()` 直接抛：哨兵不落盘、零模型请求、不触发 `agent/error`、
    `turn/end` 收成 `{ kind: 'aborted', reason: { kind: 'hook', reason: 'dsh-redo/retract' } }`；
-7. 命令 `await agent.whenIdle()` 后返回 `{ kind: 'success', sourceEventSeq: 替换节点 seq, text }`。
+7. 命令按**本次** turn 的 `turn/end`（或 operation 关闭）结算，之后只留一个**有界** macrotask 让驱动退休，
+   再返回 `{ kind: 'success', sourceEventSeq: 替换节点 seq, text }`。用户或 goal 的下一轮不再拖住命令。
 
 要点：
 
-- **为什么能即时**：以前要等用户"下一次发送"才能拿到一个已打开的 step，所以只能登记（`armed` + 5 分钟 TTL）。
-  现在把"下一次发送"换成了一条 loop 自己认领的哨兵消息：它同样换来一个合法的 step，却在落盘前就被取消，
-  于是既拿到了写入点，又一个事件都不多留。
+- **为什么能即时**：把"下一次发送"换成了一条 loop 自己认领的哨兵消息：它同样换来一个合法的 step，
+  却在落盘前就被取消，于是既拿到了写入点，又一个事件都不多留。没有 `armed`、没有 TTL。
+- **`agent/request` 必须 `prepend` 且自己调 `next()`**：cordis 的 waterfall 里，一个不调 `next()` 就返回的
+  监听器会**否决**它后面所有监听器（官方 `fs-observation-policy` 正是这样占用自己的槽）。注册在别人后面时，
+  撤回接管会被这样一个合法监听静默跳过：哨兵落盘、模型多调一次、命令报错。现在本插件排在最前、
+  自己继续链，并在链返回**或抛错**之后都完成「写替换 → 取消 → 结算」；下游的错误在取消之后重新抛出。
+  支持边界如实记录：比本插件更晚注册的 `prepend` 监听仍可能抢在前面否决链，任意 prepend 组合不作承诺。
 - **取消原因必须落在日志里**（`RETRACT_HOOK`）：预检通过后落盘阶段仍失败的撤回不写替换，那一轮只能是
   `aborted`；客户端靠这个原因把它和"用户自己按了停止"区分开，才不会把用户停掉的回答也藏起来。
 - **预检在开 turn 之前**：这是"被拒绝的点击不留痕"的唯一办法。`planRestore` 只读盘分类，`applyRestorePlan`
-  只落盘应用，分类逻辑只有一处；撤回把预检结果带进 `retraction`，`agent/request` 直接应用它，所以同一批
+  只落盘应用，分类逻辑只有一处；撤回把预检结果带进 token，`agent/request` 直接应用它，所以同一批
   副本不会被两轮 `planRestore` 读两遍（`restoreSnapshot` 只是"分类 + 应用"的便捷串联入口）。
-- **同批竞争**：claim 一次只取一条 `next-turn` 消息，所以哨兵不会和别人的提示抢同一轮；万一 `next-step`
-  里有用户消息（同一个 batch），`pre-step` 认输——把哨兵丢掉、settle 一条错误、让用户的消息照常进入这一步，
-  绝不吞用户刚发的内容。
-- **失败不卡死**：`model.current()` 为空、prompt 装配抛错、agent 被 dispose 时，hook 根本不会跑；
-  命令用 `Promise.race([retraction.settled, agent.whenIdle()])` 收口，拿不到结果就报错而不是挂住。
-- 成功路径返回前会再 `whenIdle()` 一次：命中替换的时刻轮次还没关闭，命令不该在日志里留一个开着口的 turn。
-- `/redo off`、`ARM_TTL_MS`、`armed` 全部删除——它们是登记模型的产物，现在没有"待生效"的状态了。
+- **失败不卡死，也不被下一轮拖死**：`model.current()` 为空、prompt 装配抛错、agent 被 dispose 时，hook 根本
+  不会跑。所以命令的结算点是**本次 turn 的 `turn/end` 或 dispose**（`settleOnOwnTurn`：settled 与 closed
+  赛跑，step 前失败时按“queued 且未绑 turn 的下一个 `turn/end`”兜底），之后只留一个有界 macrotask 等驱动
+  退休，再拿结果；拿不到就报错而不是挂住，也不会因为用户接着发下一轮而一直 busy。
+- **哨兵不留队**：0.3.0-rc.1 在 `step/start` 结算 claim，但步前失败会把未结算的 claim 还回 `next-turn` 队头。
+  命令在 loop 静止后按**本次消息 id** 移除自己的残留项；`agent/pre-step` 也会丢弃没有活操作认领的内部哨兵。
+  正常用户队列不受影响。
 
 ### 2. 重新生成
 
-客户端把目标写进 prompt 的 `requestId`：`redo:<targetSeq>:<uuid>`（每次必须换 uuid，Host 按 rpcId 去重）。
-`agent/pre-step` 从认领到的消息上读回来，`agent/request` 在 loop 已打开的 step 里写同样的替换；新的用户消息
-在这之后落盘，所以不会被遮蔽。
+**由 Host 的一条命令完成（S06）**：客户端点一下 = `/redo <seq> retry`（有文件改动时 `retry-files`），
+Client 不再组织 prompt、不再传 base64、也不再手铸 `requestId`。
 
-这条路径**只管对话**：request id 里没有 `files:` 段（`REDO_REQUEST_ID` 是 `/^(\d+):/`），宿主的 retry 路径
-不会去动文件。要连文件一起恢复时，客户端先调 `/redo <seq> files`（预检 + 严格恢复 + 永久撤回），成功后再用
-**普通 prompt** 发原内容（不带 `redo:`，因为对话已经撤回）。这样"严格文件恢复"只有一处实现。
+Host 侧的顺序是刻意的：
 
-旧实现把 `files:` 塞进 request id，恢复失败时只 `logger.warn` 一句就照常把消息发给模型——用户看到"重新生成
-并恢复文件"成功了，文件其实没回去。现在恢复失败会在行内报错、不撤对话、不发新请求。
+1. 从**持久日志**读回目标消息（`session.eventAt(target)`）——不是从客户端带过来的内容，所以断连、
+   重新打开、甚至换一个视图都不影响；
+2. `retry-files` 先走严格文件恢复（与撤回同一条 `planRestore`/`applyRestorePlan` 路径，失败则
+   对话与文件都不动、不发新请求）；
+3. 用真实内容 `followup` 一条**新消息**（新 id），`agent/pre-step` 只登记、`return next()`
+   （不覆盖 user 批次的 decision）；
+4. `agent/request` 在 loop 已打开的 step 里写替换，**不 cancel**——loop 正常接纳这条消息并发出
+   **恰好一次**模型请求。
 
-这条路径的另一个次序要求：图片字节在调命令**之前**读完，撤回之后才发新 prompt。撤回是永久的，字节读不出来
-必须在那之前停下；而 `prompt` 在撤回之后失败时，已读到的字节会被重新挂成草稿返回给行，由行回填原文——
-否则这条消息已经从日志里消失，文字就真的丢了。
+所以重生成是“一次模型请求”，不是“先撤回、再 emulate 一次发送”。命令结果区分两种失败：
+未改动即拒绝（`changed`），与**已撤回但新消息未接纳**（`RETRY_NOT_ADMITTED`）——后者把原文
+（只有文字，图片字节在这条路径上从未被读取）回填到面板的恢复区，不假装成功。
 
 ### 3. 仅恢复文件
 
 `/redo <seq> restore` 立刻还原文件、一个事件都不写（Cline 的 "Restore Files"、Claude Code 的 "Restore code"）。
+它走 `runMaintenance`，与正在写盘的 turn 互斥。
 
 ### 文件恢复＝快照 + 多轮合并
 
@@ -86,25 +135,69 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
   （早轮已有前态就保留早轮的；后轮新出现的路径取它首次捕获的前态，后轮新建的文件前态是 `absent`，还原即删除），
   一次性应用并汇总成一份 `RestoreReport`。只还原目标那一轮会让工作区留着模型已经不记得的后续改动。
 - **两档严格度**由调用方选：撤回（`files`）是严格档——`planRestore` 先做**不写盘**的分类，任何路径注定
-  恢复不了（超限 / 符号链接 / 副本缺失）就在**命令里、开 turn 之前**拒绝（零事件），预检通过后写盘阶段的失败
-  也照样拒绝撤回并回传计数；仅恢复文件是宽松档——用户只要文件，部分成功加报告好过什么都不做。
+  恢复不了（超限 / 符号链接 / 父级 junction / 副本缺失 / exec-host）就在**命令里、开 turn 之前**拒绝（零事件），
+  预检通过后写盘阶段的失败也照样拒绝撤回并回传计数；仅恢复文件是宽松档——用户只要文件，部分成功加报告
+  好过什么都不做，但摘要后会追加 `range incomplete: …`，不会自称完整成功。
 - **顺序不能反**：先还原、再写替换。反过来的话，还原一失败就留下「对话已撤、文件还留着这一轮的工作」两个事实。
 - 覆盖范围与 Claude Code 的 `/rewind` 一致：`write`/`edit`/`apply_patch`/`str_replace_editor`；
-  **shell 改的文件撤不回来**，所以这种轮次根本没有索引，命令会明说"没有快照，终端命令的改动无法恢复"，
-  而不是假装恢复成功。
+  **shell 改的文件撤不回来**，命令会明说"没有快照，终端命令的改动无法恢复"，而不是假装恢复成功。
 - 快照必须持久：官方 `workspace-changes` 把捕获放在 `tmpdir()` 并随 Session 释放丢弃，展示够用，
   还原则重启即失效，所以这里自己存 `$DSH_HOME`。
 
+### 恢复只能作用于被捕获的路径身份（R3）
+
+只检查"末级是不是符号链接"不够：父目录可以被换成 junction/目录符号链接，写入就会穿透到另一个文件。
+所以预检与应用是同一套规则的两端：
+
+- `planRestore` 对**完整目录链**逐级 `lstat`（父级 + 末级），任一组件是符号链接或 junction 就 skip，
+  并记录"从哪一级开始不存在"；计划携带每级目录的 `dev + ino` 作为身份依据，以及 target 的种类；
+- `applyRestorePlan` 在**每个写入/删除之前**重新核对这条身份链，失配就按 `symlink` / `conflict` 报告，
+  不会"预检通过就一路写下去"；`absent` 的删除同样受父链约束，不会被重定向到别处；
+- 这不是第二套分类：预检决定"能不能做"，apply 只是复核"还是不是同一个地方"，规则仍在 `restore.ts` 一处；
+- **如实披露**：Node 没有 `openat`/`O_NOFOLLOW` 原子绑定，验证与写入之间仍有不可消除的残差竞态；
+  这里做到的是"每次写前复核并绑定到刚验证的身份"，不是原子写入。跨进程同理（见保留策略）。
+  另外，末级目标只校验"仍是普通文件 / 仍不存在"，不比较文件身份：预检到 apply 之间若有人用同名**新普通文件**
+  替换目标，覆盖或删除的会是那个新文件（覆盖策略本来就是用户确认的语义，但这不是"同一个文件"）。
+
+### 范围完整性：证明不了就拒绝（R4）
+
+旧实现只合并"还在盘上的索引"，于是目标轮的索引被回收、后轮索引还在时，严格恢复会**假成功**：
+A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事实：
+
+- **每个关闭的 Turn 都落一份索引**：真改了文件就记路径，没改就是一条空记录并标明这一轮有没有跑过工具。
+  因此"纯文本轮"能被证明为「已知未改」，不会因为"没有索引"被永久堵死；旧索引没有这个字段，按
+  **unknown** 读——缺失永远不等于"没改"；
+- **"没跑过工具"只对本插件真正观测过的轮成立**：轮次有没有跑工具由 `tools/pre-execute` 按会话的
+  `turn/start`/`turn/end` 边界记账，不依赖本插件的 `agent/pre-step`；没观测到起点的轮（被更早的
+  prepend 监听器直接 enter、或插件中途才加载）写成 `unknown`，不会把没看见的写入认证成"没改"；
+  轮关闭之后才到达的写入会把该轮记录降级为 `unknown`，而不是被静默忽略；撤回轮自己通过恢复写过的文件也不在
+  捕获集里，所以这类轮同样记 `unknown`，不会让更宽的后续撤回认证一个它无法撤销的状态；
+- **回收先写边界，再删索引**：`sweep` 在删除任何索引之前，先把会话级 `boundary.json`（tmp + rename）
+  单调推进到"从这里开始才可能完整"；重启后据此区分 `swept`（被回收）与 `unknown`；
+- `readSnapshotRange` 返回 `integrity`：`complete` / `swept` / `unknown` / `corrupt`，索引解析按格式校验，
+  坏文件是 `corrupt` 而不是"当作没有"；
+- 严格档：`integrity !== complete` 或存在任何 skip，就**零文件写入、零 replacement、零新 turn** 拒绝，
+  并说明原因；宽松档只恢复已知项，摘要后追加 `range incomplete: …`；
+- 索引写入排在本会话的写队列里，读取前 `whenRecorded()` 排空；但 `whenIdle()` 只证明 loop 静止，
+  **不等于 fsync**，崩溃持久性没有额外承诺。
+
 ### 保留策略
 
-- 加载时扫一次 + 每轮结束扫一次（**只在 turn 关闭后**，绝不在写路径上）：先删索引，再按幸存索引引用的 digest
-  删副本——共享 digest 只要还有索引引用就不删。
-- **跨会话并发**：清理按"盘上的索引"决定去留，而正在进行中的 Turn 还没有索引。所以扫的时候要把所有活跃
-  `TurnCapture` 已经写出的 digest（`capturedDigests()`，先 `settled()` 等读取完成）一起当作保护集传进
-  `sweepRetention` 的第 4 个参数，否则会话 A 结束时的清理会把会话 B 正在写的副本删掉，B 的撤回按钮就坏在
-  `missing-copy` 上。
-- 会话目录按**该会话自己的幸存数**判断是否删除（旧实现看全局，会把刚清空的会话目录留着）。
-- `stat` 失败按「刚写过」处理，宁可下次再收也不误删。
+- 加载时扫一次 + 每轮结束扫一次（**只在 turn 关闭后**，绝不在写路径上）：先写边界，再删索引，最后按幸存
+  索引引用的 digest 删副本——共享 digest 只要还有索引引用就不删。
+- **capture 的生命周期没有无引用空窗**：`CaptureLedger` 把 capture 从 `open` **同步**移到 `closing`，
+  索引写成功后才进入 `published`；`closing` 期间它的 digest 仍算保护集。关闭失败会释放保护并上报，
+  不会让副本永久占着。
+- **store 级进程内互斥**：对象写入、索引发布、sweep 的「取保护集 + 删除」都走同一个按 root 的锁，
+  所以 sweep 不会在"索引写了一半"或"副本刚写、索引还没发"的窗口里把活跃副本当 orphan 删掉；
+  保护集在锁内同步读取，不会 await 一个可能等锁的 capture。
+- **跨会话并发**由此覆盖；**跨进程没有锁**，两个进程共用同一个 `$DSH_HOME` 时的交错未实现，已披露。
+- 命令的结算**不再等 loop 静止**（S11）：收口点是本次 turn 的 `turn/end` 或 dispose，之后只有一个有界
+  macrotask，所以点撤回的 busy 时长不再包含用户后续那一整轮。S12 的 writer 锁同样在加载时取得，
+  锁被占用时这个进程按 reader 处理：不 capture、不发布索引、不 sweep、文件恢复明确拒绝。
+- ranged read 只报**第一个**不能证明完整的原因（回收 / 缺索引 / 损坏）；宽松档因此可能只说明其中一项。
+- 会话目录按**该会话自己的幸存数**判断是否删除；`stat` 失败按「刚写过」处理，宁可下次再收也不误删。
+- 会话被回收后，目录里可能只剩 `boundary.json`，直到边界本身超过 `keepDays` 才整目录删除。
 
 ### 配置
 
@@ -117,46 +210,108 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
 
 ## 浏览器半（`src/client/index.tsx`）
 
-- 接管 keyed `conversation.chat.node` 的 `user` 单元；气泡本体仍用官方 `conversation.chat.user.content` 工厂。
-- 气泡下**三个动作**：`复制`、`重新生成`、`撤回`。
-- **撤回**永远先确认（不可逆）：无文件改动给 `取消 / 仅撤回对话`；有文件改动给
-  `取消 / 仅撤回对话 / 仅恢复文件 / 撤回并恢复文件`，并注明「仅还原文件工具改动，终端命令改动无法自动还原」。
-  成功后**先**把焦点交回 composer，再经 `inputActions.setDraft` 放回原文、图片经 `readAttachment` → `File` →
-  `createDrafts` → `addAttachments` 挂成草稿。**图片字节在调命令之前读**（读不出来就什么都不做），
-  `createDrafts` 在命令成功**之后**才建——否则撤回被拒时会在草稿区留下一张没有主人的图。
-- **回填后自动聚焦**：`InputActions` 上没有 `focus()`，它只在 `SessionInput` 上。插件用
-  `ctx.sessions.scope(sessionId)` 借到该 Session 的 scoped context，再
-  `actx.get('conversation').input.for(actx).focus()` —— 和上游 `QueueDock.tsx` 拿同一个 facade 的路子一致。
-  `scope` / `input` 不可用时静默跳过（行可能在 Session 被 retain 之前就渲染），撤回已经成功时不能因为
-  composer 找不到而报失败。**focus 必须排在 `setDraft` 之前**：它是 Lexical 的 focus，恢复的是 composer
-  上一次的光标（刚提交完是 0），放在回填之后会把光标拽回开头；放在前面，`setDraft` 内部的
-  `root.selectEnd()` 才把光标落到末尾——真机里验证过（不点输入框直接键入，字符追加在末尾）。
-- **重新生成**：无后续轮次且无文件改动时一键直发（`redo:<seq>:<uuid>` 单轮快速通道）；否则同样的确认框，
-  主按钮是 `重新生成`。**`重新生成并恢复文件`** 先读图片字节、再调 `/redo <seq> files`，成功后才用普通 prompt
-  发原内容；恢复被拒时只显示宿主原文，对话与文件都不动。
-- **仅恢复文件**成功后短暂显示 `已恢复 N 个文件，删除 N 个，跳过 N 个`（4 秒后自己消失）。
-- 失败一律回显**宿主自己的说法**：`restoreFiles` 透传 `verdict.code` / `verdict.message`，不再把所有失败
-  硬编码成"命令没挂载"。
-- **隐藏的是整轮**：插件只接管 `user` 单元，回答/工具卡/用量行由官方 cell 渲染，所以被遮蔽的行挂载后
-  会把所在 Turn 的容器行（`data-chat-turn`）一并隐藏，`MutationObserver` 补上晚到的行。
-- **一个 flow 只有一个 DOM 观察器**：Turn 与命令的两个 effect 只注册稳定 reader；`TURN_MARKS` 按 reader
-  引用计数，共享候选节点索引。`hiddenTurns()` 仍由事件窗口推导，含 goal 轮、只装替换的撤回轮及被 hook 中止的
-  失败撤回轮。初次查询整个 flow，之后只索引新增子树；最后一个 reader 释放时断开观察器并撤标记。
-  命令卡仅追加文本结果、没有新 revision 时也会刷新 reader；移除页面会释放候选节点，跨 flow 移动不会撤掉
-  目标 flow 已持有的隐藏标记。
-- 区间不靠客户端记账：从会话自己的事件窗口（`binding.eventSource`）读 `surface replace` 反推
-  （`src/client/intervals.ts`，纯函数）。
-- **只认自己写的替换**：日志里的 `replace` 不都是撤回。压缩写 `user/message` + `compact-checkpoint`、
-  系统提示刷新写带正文的 `system/message`、裁剪/上下文注入各替换单个节点——它们的区间里都有真实用户消息。
-  判定依据是插件自己的签名：`system/message` 且 `content` 为空。把 harness 的替换当成撤回，会把整段对话
-  隐藏成白板（issue #1）。
-- 「之后还有几轮」用 `countLaterTurns` 数**轮**（不是数本插件的气泡）：goal 轮、通知唤醒的轮都能渲染，
-  只数自己的气泡会在后接 9 轮 goal 时显示成 0，于是不弹确认直接撤回。已存活的判定与隐藏规则共用
-  `liveTurns`，已被更早一次撤回抹掉的轮次不算。
-- 「这一轮改没改文件」用 `turnChangedFiles` 读官方的 `workspace/changes`（每轮改动后追加一条，没改就不写）：
-  判定范围是**目标轮及之后所有存活轮次**，因为文件恢复也覆盖这一段。零往返、零噪音——探针命令会往时间线追加
-  一张用户没问过的卡片。
-- 事件窗口的 entry 是**传输信封** `{type:'event', event}`，不是事件本身；把信封当事件读会让所有判断恒为 false。
+浏览器半边只占两个**两版宿主都有**的公共座位，官方气泡、时间、复制、`user.before` 与任何第三方 user action 全部保留：
+
+- `conversation.chat.turnTail`：每个已完成轮次（包括失败、被中断、没有回答的轮次）都会渲染的轮末 list 座位。
+  插件按 `owner.turn.turn` 从 Chat location index 取得本轮所有**直接用户消息**，每条消息各渲染一行
+  摘要 + `重新生成` / `撤回`。Chat 已经把 `steering`、注入的 `context`、`turn-trigger` 和 goal 轮区分开；
+  没有 durable id 的 synthetic 节点与已被更早撤回遮蔽的节点不参与。**绝不使用 tail 的 `owner.seq` 当撤回
+  target**——它是 tail 的 closing seq：有已结算回答时是那条 assistant 消息的 seq，否则是 tail 节点自己的 seq，
+  从来不是本条用户消息的 seq；0 条消息渲染 `null`，多条则逐条列出，不默认猜最后一条。
+- `conversation.input.dock`：输入框卡片上方的全宽块级 list 座位（与官方 `QueueDock` 同级），装两件东西——
+  整轮隐藏协调器（`redo-visibility`）与**确认/恢复面板**（`redo-panel`）。
+
+**为什么确认不放轮末行**：轮末行要保持紧凑，且官方历史行仍受 hover/focus 闸门影响；把多行正文、三个文件
+选项和错误行塞进去会撑坏布局、也会随悬停消失（R9）。`conversation.input.dock` 在真实输入框上方
+（本机实测与 contenteditable 间距 22px），是块级容器、不随轮次行卸载，撤回后的内容也正好要回到输入框，
+因此确认、恢复与反馈都放在这里。`data-action-ongoing` 保留在动作按钮上，让运行中的动作在宿主行内仍可见。
+
+### 撤回与重新生成
+
+撤回是**即时、永久**的，所以按钮永远先打开确认（即使后面没有别的轮次）。确认按证据给分组动作：
+
+- 无文件证据：`取消 / 仅撤回对话`（重新生成则是 `取消 / 重新生成`）；
+- 有改动或**无法确认**：主组 `取消 / 仅撤回对话 / 撤回并恢复文件`，
+  另起一行次级入口 `仅恢复文件`（只还原文件、不动对话）；
+  终端/符号链接/exec-host 的限制只说明一次。
+
+「无法确认」保留恢复入口：官方 `workspace/changes` 的 git 探针在新版 3 秒超时后什么都不写，
+没有卡片不能证明没改文件（详见 `src/client/intervals.ts` 的三态）。
+
+确认由**会话级操作状态**（`src/client/operations.ts`）承载，而不是行内组件：
+
+- 行只负责把「目标 seq、文字、图片、后续轮数、文件证据、确认时输入框是否为空」捕成一份 `PendingAction`，
+  然后打开确认；点击再次同一行不会有第二个确认；
+- 执行期间 `busy` 是 **Session 级唯一所有权**：第二个破坏性动作被拒绝而不是排成两条；
+- **每个破坏性提交点重验**：执行前、读图等 await 之后、以及还原之后写替换/发送之前，都重读目标是否
+  仍存活、Session binding 代次是否仍是同一代、`running` 是否仍为 false、确认时看到的「后续轮数 / 文件证据」
+  是否仍一致。范围变了不静默执行，而是刷新确认并让用户再点一次（`error.changed`）；
+- 执行只调**一条命令**（`/redo <seq>` 或 `/redo <seq> files|restore|retry|retry-files`）；S06 之后客户端
+  **不再组织 prompt、不再传 base64、也不再手铸 requestId**，所以“读图期间开始的运行中轮次被静默 queue”
+  这类问题在重生成路径上不存在了；
+- 失败分两类各自归位：命令拒绝 = 什么都没发生（文件与对话都不动）；命令报 `RETRY_NOT_ADMITTED`
+  = 已撤回但新消息未接纳，原文进恢复区，绝不假装成功。
+
+### 永久撤回后的回填
+
+撤回成功后，内容由**存活的 composer 面**承接，而不是已经卸载的行：
+
+- 图片字节在命令**之前**读到手里；命令成功后仍以 `File` 形式留在内存的恢复区（不是草稿，避免被拒时
+  留下无主上传）；
+- 只有「确认时输入框为空」且「此刻仍为空」才**自动采用**：先 `focus()`，再 `setDraft()`，再用
+  `createDrafts` 建附件并 `addAttachments()`；
+- 输入框此前有草稿，或用户在等待期间输入了新内容，**绝不覆盖**：恢复区保留，给出明确的
+  `采用恢复内容 / 放弃` 选择；采用本身是用户点下的，才允许替换；
+- `addAttachments` 的返回值要检查：被 composer 当前阶段拒绝时保留恢复区并说明原因
+  （`error.attachment-busy`），不丢图片字节；
+- 重新生成并恢复文件在「撤回已成功、发送失败」时同样把文字和已读图片放进恢复区；
+- 恢复区是未完成操作的临时内容，不持久化、不靠 TTL、不写 localStorage；页面刷新即丢弃，这是已知边界。
+
+### 整轮隐藏与 flow 生命周期
+
+撤回后要离开屏幕的是**整轮**（消息、回答、工具卡、过程行、用量行），插件仍然只负责这一步：
+
+- 协调器挂在 `conversation.input.dock`，只渲染一个隐藏锚点；它不认自己的 DOM 子树，而是从锚点的
+  `closest('[data-conversation-session]')` 找到本 Session 的 flow；`hiddenTurns()` /
+  `shadowedCommandKeys()` 仍由 `binding.eventSource` 的事件窗口推导，不建客户端账本；
+- **所有权与刷新分开**：每个协调器实例在 mount 时登记一个不可复制的 claim，cleanup 幂等释放；
+  表 revision 变化只刷新标记，不再登记新 claim（旧实现每变一次 revision 就 retain 一次、只 release
+  一次，最后一行卸载后标记泄漏，R7）；
+- **flow 发现靠 DOM，不靠日志 revision**：协调器在会话包装器上保留一个受控观察器，只对
+  「新增/移除了 flow 形状的节点」作出反应并调用同一套 reconcile；per-flow 观察器仍负责行级候选，
+  所以切 view 后重建的 flow 即使日志没有任何变化也会被认领（R8）；
+- Session 被释放/重新 materialize 时，range feed 与 running source 按 binding 代次重挂；
+  订阅的是新窗口，不会挂在已销毁的窗口上；
+- 一个 flow 仍然只有一个行级观察器：`TURN_MARKS` 按 reader 身份引用计数，初次查询整个 flow，
+  之后只索引新增子树，移除页面会释放候选，跨 flow 移动不会撤掉目标 flow 的标记；
+- 隐藏规则仍覆盖三类轮：被区间覆盖的轮、只装替换的撤回轮、被 `RETRACT_HOOK` 中止的失败撤回轮；
+  用户自己按停止的轮次不藏。迟到工具/用量行、分页、goal 轮、命令卡文本结果由观察器与 revision 覆盖。
+
+### 本地化
+
+- 字典仍由 `ctx.locale.register('redo', { zh, en })` 注册；seat 在注册时声明 `locale: 'redo'`，
+  组件使用框架给的 `t`（`PropsLocale`），**不再**自己读 `locale.getLocale()` 拼格式化函数（C1），
+  语言变体与 fallback 交给宿主的 locale 服务；
+- 文案只说一次损失范围与不可撤销；文件能力、终端限制、恢复结果各自只出现一次。
+
+### 文件能力（C2 边界）
+
+- 「这段改没改文件」仍是从会话自己的事件窗口读出的三态证据（`changed` / `none` / `unknown`），
+  不是快照能力；`none` 才允许一键重新生成，`unknown` 保留确认与恢复入口。
+- **C2 已接线**（S02）。Host 在官方 `webserver/index-inject` 表里推一行 `__DSH_REDO_BOOT__ =
+  {schema:1, snapshotRoot, pathSeparator}`，**只给 owner**（非 owner / 无 peer / Host 无 home 一律 `null`，
+  行内没有凭据、profile 配置或索引内容）；客户端读这一行，用**同一份** `index-format` 解码器与完整性规则，
+  经 Session ACL 的 `readBytes` 读同一个 index/boundary。
+- 一次确认一次查询：128 个 index、单 1 MiB、总 8 MiB、并发 4、8 秒，页 offset 必须连续；四态答案是
+  `available` / `partial` / `no-snapshot`（区分“纯文本未改”与“跑过工具无捕获”）/ `unknown`。
+  读取被拒、文件在读取中移动、预算或 deadline 用尽都是 `unknown`，**绝不是“没有快照”**。
+- 这仍然只是**索引证据**：它不证明路径身份、权限或副本字节，所以面板的措辞是“有 N 个路径有前态（提交时
+  宿主仍会严格预检）”，执行时由 Host 的 `planRestore` 决定。`remote.workspaceFiles` 走**嵌套 fiber** 注入
+  （`ctx.inject(['remote.workspaceFiles'], …)`）：浏览器端没有顶层 `workspaceFiles` 服务，而把完整路径放进
+  插件自身的 inject 列表又会因没有可选依赖语法让整个客户端永远 pending。
+- 双宿主激活（含发行 Slots/Renderer/SessionInput 组合）已在 2026-12-14 用同一 tarball 在 `0.2.2-rc.5` 与
+  `0.3.0-rc.1` 上完成交互验证，见[验证记录](<plans/verify-2026-12-14-dual-host.md>)。像素级视觉、Lexical 输入法、
+  Node 24 与 POSIX 仍未覆盖。
 
 ## 不给用户加命令
 
@@ -166,42 +321,89 @@ loop 的下一次轮次会复用同一个号，冷读直接报 `turn/start does 
 
 ## 验证
 
-**自动化**：173 项（172 通过，1 项在 Windows 上因创建符号链接需要提权跳过），直接跑 TS 源码，不需要构建。
+**2026-12-13 实施轮（S02–S13；本机 Windows，Node 26.14.0，DSH `0.3.0-rc.1` / cordis `4.2.0` / React 19.3.1）**：
 
-- `test/redo.test.ts`（14）：即时撤回只追加一条替换且落在 loop 自己的 turn/step；`sourceEventSeqs` 全覆盖；
-  取消原因为 `dsh-redo/retract`、不写 `request/header`、哨兵不落盘；各种拒绝不碰日志；同批竞争不吞用户消息；
-  模型路由缺失/装配失败不卡死命令；整条日志交上游 `assertReleasedV4Relationships` 冷读（含连续两次撤回）。
-- `test/restore-flow.test.ts`（9）：多轮合并还原（目标轮 + 后轮的编辑/新建）；注定恢复不了时**不写替换、不动盘、
-  零事件**（预检在开 turn 之前）；shell-only 轮次明说没有快照且零事件；预检通过但落盘失败时拒绝撤回；
-  仅恢复文件写零事件并回传计数；重试路径不再带文件恢复。
-- `test/intervals.test.ts`（25）：区间推导、撤回轮识别、文件改动判定、后续轮数；大区间表的查询开销及外部可变数组。
-- `test/hidden-turns.test.ts`（16）：goal / 通知 / 只装替换 / 被 hook 中止的轮都要离开屏幕；harness 替换、
-  用户自己停止的轮不许被藏；共享已推导的区间表避免重复扫描。
-- `test/client-hidden-rows.test.mjs`（21）：真实行组件 + 真实 DOM；共享观察、引用计数、迟到节点/文本结果、
-  跨 flow 移动、确认流、先焦点再回填、拒绝时不回填、撤回后发送失败把内容退回 composer。
-- `test/client-hidden-turns.test.mjs`（10）：生产浏览器入口、宿主窗口契约 stand-in 和真实会话 fixture；
-  窗口复用、流式增量过滤、命令快照缓存、运行态通知及 Session 重建后的订阅。
-- `test/client-attachments.test.mjs`（15）：读图 → 命令 → 建草稿的顺序；`重新生成并恢复文件` 先读字节、再跑
-  `/redo <seq> files`、最后用不带 `redo:` 的普通 prompt 发送；拒绝则不发；发送失败把字节退回草稿；
-  `focusComposer` 的 scope 解析与缺席跳过。
-- `test/retention.test.ts`（12）：两条保留边界、活跃捕获保护、会话目录按自身幸存数删除，以及新鲜索引的统计短路。
-- `test/snapshot.test.ts`（15）：内容寻址、首写优先、掩码、缺失副本、`planRestore` 不写盘分类、多轮合并、
-  `applyRestorePlan` 只应用给定计划（不再重新分类）。
-- `test/snapshot-performance.test.ts`（13）：真实文件的分配计数、句柄 stat 后/读取中增长和缩短、cap+1 拒绝、
-  二进制、异常传播与句柄关闭。
-- `test/wiring.test.ts`（2）：`prepend` 与"捕获必须 await"两条接线不变式。
-- `test/command-cards.test.ts`（8）/ `test/command-run.test.ts`（9）：卡片隐藏规则、命令结果 → 是否回填/计数解析。
-- `test/read-session.test.mjs`（4）：会话日志解码。
+```sh
+npm run typecheck                                  # exit 0
+npm test                                           # exit 0：303 项 / 302 通过 / 0 失败 / 1 跳过
+npm run build                                      # exit 0（lib/index.js 约 52 kB，lib/client.js 90.0 kB）
+node scripts/check-contract.mjs                    # exit 0
+node scripts/check-build.mjs                       # exit 0
+```
 
-本轮性能指标、复跑命令和测量边界见 [性能验证记录](performance-2026-12-10.md)。
+**本轮新增的窄测都能单独跑**：`index-format`（解码/完整性）、`index-evidence`（四态与预算）、`index-source`
+（启动数据/地址/页读器）、`index-c2`（Host 写、页面读的端到端）、`writer-lock`、`targets`（契约表）、
+`activation`（真实 cordis：fiber 到 ACTIVE、真实 `ctx.emit` 推出启动行、锁按 pid 写入并在 dispose 后释放、
+第二个实例降级为 reader）。
+变异检验用过：跳过 digest/size 校验、放宽 opaque 规则、把 `markTurnUnobserved` 移出队列、独占创建改回覆盖、
+retry 分支加 `cancel()`、reader 注册退化成“已注册即算自己”、每 claim 一只发现 observer、把 candidate 升成
+verified —— 各自都让对应测试转红，恢复后全绿。
 
-变异检验（每一种都会让测试变红）：把合并改成"最后一轮赢"、把 `agent/request` 的替换挪到 cancel 之后、
-`sourceEventSeqs` 少一个节点、把 abort 原因换成 `user`、去掉 `next-turn` 队列校验、`turnChangedFiles` 只看目标轮、
-`countLaterTurns` 把撤回轮算进去、把预检挪回 `agent/request` 之后（前两条"零事件"用例变红）、
-让 `applyRestorePlan` 自己再调一次 `planRestore`（"副本在预检后消失"用例从 `failed` 变回 `missing-copy`）、
-把 `resend` 的 restore 分支改回在 request id 里塞 `files:`（客户端次序用例与宿主"不再恢复文件"用例同时变红）。
+**2026-12-13 收口轮（历史，见下表的层次说明）**：
 
-**真机**（packaged GUI + `redo-test` profile + 本地 Cherry 网关）：见 `AGENTS.md` 的「已验证」一节。
+```sh
+npm run typecheck                                  # exit 0
+node --test --test-timeout=60000 "test/*.test.ts" "test/*.test.mjs"
+                                                   # exit 0：233 项 / 232 通过 / 0 失败 / 1 跳过
+npm run build                                      # exit 0（lib/index.js 51.8 kB，lib/client.js 65.2 kB）
+node scripts/check-contract.mjs                    # exit 0
+node scripts/check-build.mjs                       # exit 0
+```
+
+跳过项是原有的 Windows 文件符号链接用例（创建需要提权）；父目录 junction 的实盘回归改用
+`fs.symlink(..., 'junction')`，在本机真实执行。
+
+**历史接线的实际层级（2026-12-14 前）**：real-loop确实用生产Context/TestKit/Agent/Session/commands与离线Adapter，但它直接apply(ctx as never)，默认TestKit也未必挂fs，尚未证明必需inject完整激活；wiring是fakeCtx。客户端是生产组件+jsdom/public faces，尚未证明发行Slots/Renderer/SessionInput完整组合。2026-12-14 已用隔离宿主在 `0.2.2-rc.5`/`0.3.0-rc.1` 上补真实 GUI 激活、turnTail 渲染、input.dock 面板与 C2 证据；真实 Cordis 激活由 `test/activation.test.ts` 覆盖。N6 的像素/Lexical/Node24/POSIX 仍未跑。
+
+**前轮回归与变异记录（本次只回读，未重跑；不得将所有变异记录都等同于修复前TDD证据）**：
+
+- `test/redo.test.ts`（22）：三种模式在第一个 await 前占用同一操作槽；并发 files/files、files/restore、
+  retract/restore 冲突拒绝；预检期间用户/goal 入队则拒绝；release 比较 token；只按本次 id 清队列；
+  同批 rival 过滤**所有**内部哨兵，且把批次交回 pre-step 链（下游监听器仍执行、用户消息照常进入）；
+  缺模型/装配失败/dispose 不卡死；连续撤回冷读。
+- `test/real-loop.test.ts`（6）：不调 `next()` 的合法 request 监听、下游抛错、缺模型、装配失败、
+  dispose、正常 prompt 不被吞。断言命令结果、adapter 调用次数、哨兵 user/message 数、replacement 数、
+  `turn/end` 原因与 `agent/error` 缺席。
+- `test/restore-flow.test.ts`（20）：严格档在范围不完整（swept/unknown/corrupt）时零写入零替换零 turn；
+  keepTurns=1 实盘旧假成功；索引损坏；shell-only；纯文本；混合 exec-host；缺失副本；
+  预检后父目录被换成 junction 时命令拒绝。
+- `test/snapshot.test.ts`（30）/ `test/retention.test.ts`（16）：父 junction、多级链、预检后目录/目标被替换、
+  `absent` 删除不写穿；边界先写后删；closing 保护到索引发布；失败关闭释放保护。
+- `test/wiring.test.ts`（11）：`prepend` 接线、捕获必须 await、exec-host 不碰本地 fs；
+  未观测过的轮记为 `unknown`、观测过且没跑工具的轮可证明"没改"、轮关闭后的迟到写入把记录降级为 `unknown`。
+- `test/client-attachments.test.mjs`（21）：读图在命令之前、命令在草稿之前；读图期间开始新轮/换代/范围变化
+  都拒绝提交；发送失败保留恢复内容；focus→draft→attachments 顺序与附件接受结果；回填字节是复制后的自有
+  buffer，不是宿主视图；恢复区采用/放弃。
+- `test/client-hidden-rows.test.mjs`（38）：turnTail 的 0/1/多条直接用户消息、按 owner Turn 取节点、
+  goal/steering/context/hidden/synthetic 排除、`owner.seq` 不作 target；确认与恢复在 `conversation.input.dock`
+  的块级面板、不在 Turn tail 行；官方复制与第三方动作保留；busy/Escape/错误归属；revision 不累积 claim；
+  切 view 重建 flow 仍隐藏；StrictMode 下每 flow 单观察器、卸载后标记归零。
+- `test/client-hidden-turns.test.mjs`（11）：生产入口 + 真实 fixture；窗口复用、流式过滤、命令快照缓存、
+  运行态通知、Session 重建后重挂；注册面只剩两版共有的 turnTail/input.dock。
+- `test/intervals.test.ts`（27）/ `test/hidden-turns.test.ts`（16）：区间推导、goal 轮、撤回轮、
+  用户停止的轮不藏、三态文件证据。
+
+**变异检验**（每条都让指定回归变红）：revision 变化时重复 retain（R7 泄漏用例红）、
+去掉会话包装器上的 flow 发现观察器（R8 切 view 用例红）、读图后不再复核 running/代次/范围（R10 三条红）、
+忽略 `addAttachments` 的拒绝（R6 附件用例红）、把 `focus` 放到 `setDraft` 之后（顺序断言红）、
+pre-step 的 rival 分支只过滤本次哨兵（残留哨兵用例红）、去掉 closing 保护（ledger orphan 用例红）、
+让 integrity 恒为 `complete`（R4 七条红）、禁用目录链检查（R3 命令级用例红）。
+
+**未验证**：实际像素/缩放/读屏/触屏尺寸；Lexical 光标与输入法（自动回填后的末尾光标已在本机真机检查）；
+真实语言包与中文 fallback 变体；CI Node 24；POSIX 目录符号链接实跑（本机只跑 junction，代码路径相同）；
+跨进程共享 `$DSH_HOME` 的交错；崩溃后的 fsync 持久性。
+
+**2026-12-13 首轮历史基线（先于收口，保留作对照）**：185 项 / 184 通过 / 1 跳过，`typecheck`/`test`/`build`/
+两个契约脚本退出 0。它不能证明 R1–R10 已通过——复审用真实 loop、实盘故障注入和实际 React 生命周期探针
+分别复现了 request 短路、路径写穿、范围假成功、closing 保护缺口与 UI 泄漏。
+
+**2026-12-10 口径**：173 项（172 通过，1 项在 Windows 上因创建符号链接需要提权跳过）。
+
+本轮性能指标、复跑命令和测量边界见 [性能验证记录](performance-2026-12-10.md)（该记录针对 0.6.2，
+本轮没有重新测吞吐，也没有把 bundle 变化当作性能结论）。
+
+**真机**（packaged GUI + `redo-test` profile + 本地非官方网关）：见 `AGENTS.md` 的「已验证」一节；
+本轮**未运行**，那里的记录仍是 2026-12-09 的历史证据。
 
 ## 排障
 

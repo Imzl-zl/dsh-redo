@@ -10,9 +10,9 @@
  *
  * The same window answers the two questions a retraction has to ask before it
  * lands: how many Turns after the message would leave the screen
- * ({@link countLaterTurns}), and whether any of them touched the workspace
- * ({@link turnChangedFiles}). Both read the surface, so a Turn an earlier rewind
- * removed neither counts as a loss nor offers its edits back.
+ * ({@link countLaterTurns}), and what can be said about the files those Turns
+ * touched ({@link turnFileChanges}). Both read the surface, so a Turn an earlier
+ * rewind removed neither counts as a loss nor offers its edits back.
  *
  * Only the envelope fields the derivation needs are named here, so a test can
  * feed plain objects and the caller can pass `SessionEvent`s unchanged.
@@ -259,63 +259,118 @@ function liveTurns(
 }
 
 /**
- * The Turns the workspace recorder announced a file change for.
+ * What the loaded window can say about file changes in a retraction span.
  *
- * `workspace-changes` writes one `workspace/changes` event per Turn that changed
- * a file, and the payload carries only the Turn number — which is exactly the
- * key the surface rules use, so both sides of the decision below agree without a
- * translation table.
- *
- * @param events - loaded session events.
- * @returns the Turn numbers that recorded a change.
+ * Two facts matter before a retraction and they are not the same one: whether
+ * the span changed files at all, and whether this plugin holds usable snapshots
+ * for it. Only the first is derivable here, and only partly.
  */
-function changedTurns(events: readonly SurfaceEventLike[]): ReadonlySet<number> {
-  const changed = new Set<number>()
-  for (const event of events) {
-    if (event.type !== 'workspace/changes') continue
-    const value = (event.data as { turn?: unknown } | undefined)?.turn
-    if (typeof value === 'number' && Number.isSafeInteger(value)) changed.add(value)
-  }
-  return changed
+export type FileChangeEvidence =
+  /** A live Turn in the span recorded a file change. */
+  | 'changed'
+  /**
+   * The span ran no tool, so it cannot have changed a file.
+   *
+   * A model changes a file by calling a tool; a span with no tool activity has
+   * no way to reach the workspace. This is a proof, not an absence of evidence —
+   * which is what separates it from {@link 'unknown'}.
+   */
+  | 'none'
+  /**
+   * The window cannot answer.
+   *
+   * `workspace-changes` writes one `workspace/changes` event per Turn that
+   * changed something and none otherwise, so a missing card *used* to look like
+   * "unchanged". It no longer does: its recorder runs a git command with a
+   * 3-second timeout, and a timeout writes no event at all. Absence therefore
+   * cannot prove the negative, and saying so is the honest answer — the caller
+   * keeps its confirmation and its restore entry, and the Host's own strict
+   * pre-flight decides what can actually be restored.
+   */
+  | 'unknown'
+
+/** Per-Turn facts the file-change derivation reads. */
+interface TurnFacts {
+  /** Whether the window holds this Turn's opening boundary. */
+  started: boolean
+  /** Whether a `workspace/changes` event named this Turn. */
+  recorded: boolean
+  /** Whether a tool ran in this Turn, which is the only way a file can change. */
+  tool: boolean
 }
 
 /**
- * Whether the span a retraction removes changed any file.
+ * Collect the per-Turn file facts the file-change derivation needs.
  *
- * Read from the window rather than asked over the wire: the shipped
- * `workspace-changes` plugin appends one `workspace/changes` event per Turn that
- * changed something, and none for a Turn that did not. That is exactly the
- * question the confirmation needs, it is already in the log, and it costs no
- * round-trip — a probe command would append a visible `command/run` card to the
- * transcript for a question the user never asked.
+ * Attributed the way the Host attributes a row (see {@link rowTurnOf}), so a
+ * Turn that is only partly loaded is attributed the same way it renders.
  *
- * The span is not one Turn. A retraction removes the Turn holding the message
- * **and every later Turn**, and a file restore follows the same span, so a
- * change recorded by any of them offers the choice — including when the Turn
- * holding the message itself touched nothing. Waiting for that Turn alone would
- * restore the later Turns' edits without ever telling the user they were lost.
+ * @param events - loaded session events, oldest first.
+ * @returns every Turn the window names, with its facts.
+ */
+function turnFacts(events: readonly SurfaceEventLike[]): ReadonlyMap<number, TurnFacts> {
+  const facts = new Map<number, TurnFacts>()
+  const factOf = (turn: number): TurnFacts => {
+    const existing = facts.get(turn)
+    if (existing !== undefined) return existing
+    const created: TurnFacts = { started: false, recorded: false, tool: false }
+    facts.set(turn, created)
+    return created
+  }
+  let open: number | undefined
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      open = turnOf(event)
+      if (open !== undefined) factOf(open).started = true
+      continue
+    }
+    if (event.type === 'turn/end') {
+      open = undefined
+      continue
+    }
+    const turn = rowTurnOf(event, open)
+    if (turn === undefined) continue
+    const fact = factOf(turn)
+    // The shipped recorder writes one of these per Turn that changed a file.
+    if (event.type === 'workspace/changes') fact.recorded = true
+    // A tool call is the only mechanism by which a Turn can touch a file, so
+    // seeing one turns "nothing here" into "cannot tell".
+    else if (event.type.startsWith('tool/')) fact.tool = true
+  }
+  return facts
+}
+
+/**
+ * What the span a retraction removes can say about file changes.
  *
- * Only Turns still on the surface count. A Turn an earlier rewind removed is no
- * longer part of the conversation, and its edits are not this retraction's to
- * undo — offering them would restore files for work the user already dropped.
- *
- * A profile without `workspace-changes` simply never shows the file choice,
- * which degrades to the conversation-only retraction.
+ * The span is the Turn holding the message **and every later live Turn**, which
+ * is what the retraction and its restore both cover.
  *
  * @param events - loaded session events, oldest first.
  * @param target - session seq of the message being retracted.
- * @returns true when that Turn or a later live Turn recorded a file change.
+ * @returns the evidence: a recorded change, a proof that no tool ran, or unknown.
  */
-export function turnChangedFiles(events: readonly SurfaceEventLike[], target: number): boolean {
+export function turnFileChanges(
+  events: readonly SurfaceEventLike[],
+  target: number,
+): FileChangeEvidence {
   const turn = turnHolding(events, target)
-  if (turn === undefined) return false
-  const changed = changedTurns(events)
-  if (changed.size === 0) return false
+  if (turn === undefined) return 'unknown'
+  const facts = turnFacts(events)
   const live = liveTurns(events, deriveIntervals(events))
-  for (const value of changed) {
-    if (value >= turn && live.has(value)) return true
+  // The target's own Turn plus every later one still on the surface; a Turn an
+  // earlier rewind removed is not this retraction's to undo.
+  const span = [turn, ...[...live].filter(value => value > turn)]
+  let sawTools = false
+  for (const value of span) {
+    const fact = facts.get(value)
+    // A window that pages mid-Turn cannot see the tools it already ran, so its
+    // verdict is unknown rather than "none".
+    if (fact === undefined || !fact.started) return 'unknown'
+    if (fact.recorded) return 'changed'
+    if (fact.tool) sawTools = true
   }
-  return false
+  return sawTools ? 'unknown' : 'none'
 }
 
 /**

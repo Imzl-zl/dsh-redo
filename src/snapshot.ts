@@ -22,46 +22,15 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { open, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+import { isDigest, OBJECTS_DIRECTORY, objectRelativePath, type SnapshotSide } from './index-format.ts'
+
+export type { SnapshotEntry, SnapshotSide } from './index-format.ts'
 
 /** Bytes read in one probe: enough for git's own binary heuristic. */
 const BINARY_PROBE_BYTES = 8000
-
-/**
- * What one path held before a Turn touched it.
- *
- * `absent` is a real value, not a missing entry: restoring it means deleting the
- * file the Turn created, which is the difference between "put the old bytes
- * back" and "undo the write".
- */
-export type SnapshotSide =
-  /** No file existed at the path. */
-  | { readonly kind: 'absent' }
-  /** Content was altered by the configured mode mask, so the bytes cannot be restored. */
-  | { readonly kind: 'masked'; readonly reason: 'large' | 'irregular' }
-  /** A stored copy, named by the SHA-256 of its bytes. */
-  | { readonly kind: 'file'; readonly digest: string; readonly size: number; readonly binary: boolean }
-
-/** One path as a Turn's snapshot recorded it. */
-export interface SnapshotEntry {
-  /** Absolute process path the file lived at, canonicalized when captured. */
-  readonly path: string
-  /** What the path held before the Turn's first write to it. */
-  readonly side: SnapshotSide
-  /** Unix epoch milliseconds of the capture. */
-  readonly at: number
-}
-
-/** Every path one rewind would touch. */
-export interface TurnSnapshot {
-  /** Session the Turn belongs to. */
-  readonly sessionId: string
-  /** Turn number the snapshot belongs to. */
-  readonly turn: number
-  /** Captured paths in capture order. */
-  readonly entries: readonly SnapshotEntry[]
-}
 
 /** Why a path could not be captured, carried into the restore report. */
 export type CaptureRefusal = 'large' | 'irregular'
@@ -95,6 +64,44 @@ function isMissing(error: unknown): boolean {
 }
 
 /**
+ * In-process store locks, keyed by resolved root.
+ *
+ * A sweep decides what to delete from the object directory, while a Turn that
+ * is still running publishes new objects and indexes. Deleting between an
+ * object's write and the index that names it would leave an index pointing at
+ * bytes this process just stored, so the two sides take this lock: object
+ * writes and index publication serialize with the sweep's keep-then-delete
+ * phase, and the sweep asks for the live protection set *inside* it. That
+ * closes the in-process window entirely; a second Host process sharing the same
+ * home is **not** covered (there is no cross-process lock here).
+ *
+ * The lock is not re-entrant. Internal helpers that already hold it must call
+ * their unlocked variants.
+ */
+const storeLocks = new Map<string, Promise<void>>()
+
+/**
+ * Run one store mutation with exclusive access to that store's root.
+ * @param config - store root.
+ * @param task - the mutation. It must not call this function again for the same root.
+ * @returns the task's value.
+ */
+export async function withStoreLock<T>(config: StoreConfig, task: () => Promise<T>): Promise<T> {
+  const key = resolve(config.root)
+  const previous = storeLocks.get(key) ?? Promise.resolve()
+  let release: () => void = () => {}
+  const mine = new Promise<void>((settle) => { release = settle })
+  storeLocks.set(key, mine)
+  await previous
+  try {
+    return await task()
+  } finally {
+    release()
+    if (storeLocks.get(key) === mine) storeLocks.delete(key)
+  }
+}
+
+/**
  * Whether bytes look binary: a NUL byte in the head, the check git uses.
  * @param bytes - the file's bytes.
  * @returns true when the content is binary.
@@ -113,11 +120,19 @@ function isBinary(bytes: Buffer): boolean {
  *
  * @param absolute - absolute path to capture.
  * @param config - store root and byte cap.
+ * @param reserve - called synchronously with the content digest once the bytes
+ *   are known and before the copy is written. A live capture uses this to
+ *   register the digest it is about to publish, so a sweep that runs before the
+ *   Turn's index exists cannot treat the copy as unreferenced.
  * @returns the captured side, or a refusal the caller records as `masked`.
  * @throws when the path cannot be read for a reason other than absence, or a
  *   copy cannot be written.
  */
-export async function capturePath(absolute: string, config: StoreConfig): Promise<CaptureOutcome> {
+export async function capturePath(
+  absolute: string,
+  config: StoreConfig,
+  reserve?: (digest: string) => void,
+): Promise<CaptureOutcome> {
   let handle
   try {
     handle = await open(absolute, 'r')
@@ -151,32 +166,97 @@ export async function capturePath(absolute: string, config: StoreConfig): Promis
     await handle.close()
   }
   const digest = createHash('sha256').update(bytes).digest('hex')
-  const file = join(config.root, 'objects', digest)
-  await mkdir(join(config.root, 'objects'), { recursive: true })
-  // Identical content shares one copy: `wx` keeps an existing one as is.
-  await writeFile(file, bytes, { flag: 'wx' }).catch((error: unknown) => {
-    if ((error as { code?: unknown }).code !== 'EEXIST') throw error
+  // Register the digest before the write: from here on the caller's live set
+  // protects the copy, and a concurrent sweep keeps it instead of treating the
+  // not-yet-written object as garbage.
+  reserve?.(digest)
+  const file = join(config.root, ...objectRelativePath(digest).split('/'))
+  await withStoreLock(config, async () => {
+    await mkdir(join(config.root, OBJECTS_DIRECTORY), { recursive: true })
+    // Identical content shares one copy: `wx` keeps an existing one as is.
+    await writeFile(file, bytes, { flag: 'wx' }).catch((error: unknown) => {
+      if ((error as { code?: unknown }).code !== 'EEXIST') throw error
+    })
   })
   return { ok: true, side: { kind: 'file', digest, size: bytes.byteLength, binary: isBinary(bytes) } }
 }
 
 /**
- * Read one stored copy back.
+ * A stored copy that cannot be handed back as the bytes the index describes.
+ *
+ * The restore reports this instead of writing the bytes: a copy whose size or
+ * hash disagrees with its index is not the file the Turn saw, and putting it back
+ * would silently rewrite the workspace with something that never existed there.
+ */
+export class CopyIntegrityError extends Error {
+  /**
+   * @param message - what disagreed, in terms a user can act on.
+   */
+  constructor(message: string) {
+    super(message)
+    this.name = 'CopyIntegrityError'
+  }
+}
+
+/**
+ * Read one stored copy back, verifying that it is what the index says.
+ *
+ * Content addressing is the whole safety argument of this store, so the address
+ * is treated as a claim to check rather than a path to concatenate: a digest
+ * that is not 64 lowercase hex characters would name a file outside `objects/`,
+ * and a copy that no longer hashes to its name is either corrupt or from another
+ * store. Both are reported; neither is returned.
+ *
+ * The size comes from the index, so the read is bounded by it — a copy that grew
+ * cannot make this allocate more than the index announced, and a copy that shrank
+ * fails on size before the hash is computed.
+ *
  * @param side - a `file` side produced by {@link capturePath}.
- * @param config - store root.
+ * @param config - store root and the copy cap.
  * @returns the exact bytes.
- * @throws when the copy is gone, which a retention sweep can cause.
+ * @throws {CopyIntegrityError} when the address, size, or content disagrees.
+ * @throws an `ENOENT` error when the copy is gone, which a retention sweep can cause.
  */
 export async function readCopy(
   side: Extract<SnapshotSide, { kind: 'file' }>,
   config: StoreConfig,
 ): Promise<Buffer> {
-  return await readFile(join(config.root, 'objects', side.digest))
-}
-
-/** Whether one side carries restorable bytes. */
-export function isRestorable(side: SnapshotSide): boolean {
-  return side.kind === 'absent' || side.kind === 'file'
+  if (!isDigest(side.digest)) {
+    throw new CopyIntegrityError(`redo: the index names "${side.digest}", which is not a SHA-256 address`)
+  }
+  if (side.size > config.maxBytes) {
+    throw new CopyIntegrityError(
+      `redo: the index names a ${String(side.size)}-byte copy, above this store's ${String(config.maxBytes)}-byte cap`,
+    )
+  }
+  const file = join(config.root, ...objectRelativePath(side.digest).split('/'))
+  const handle = await open(file, 'r')
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new CopyIntegrityError(`redo: ${side.digest} is not a regular file`)
+    if (info.size !== side.size) {
+      throw new CopyIntegrityError(
+        `redo: the stored copy ${side.digest} is ${String(info.size)} bytes but the index says ${String(side.size)}`,
+      )
+    }
+    const bytes = Buffer.alloc(side.size)
+    let read = 0
+    while (read < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, read, bytes.length - read, read)
+      if (bytesRead === 0) break
+      read += bytesRead
+    }
+    if (read !== bytes.length) {
+      throw new CopyIntegrityError(`redo: the stored copy ${side.digest} ended after ${String(read)} of ${String(bytes.length)} bytes`)
+    }
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    if (digest !== side.digest) {
+      throw new CopyIntegrityError(`redo: the stored copy ${side.digest} hashes to ${digest}`)
+    }
+    return bytes
+  } finally {
+    await handle.close()
+  }
 }
 
 /**
@@ -192,7 +272,7 @@ export function isRestorable(side: SnapshotSide): boolean {
  * @returns the number of removed copies.
  */
 export async function sweepObjects(config: StoreConfig, keep: ReadonlySet<string>): Promise<number> {
-  const directory = join(config.root, 'objects')
+  const directory = join(config.root, OBJECTS_DIRECTORY)
   let names: string[]
   try {
     names = await readdir(directory)

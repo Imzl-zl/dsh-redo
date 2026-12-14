@@ -21,14 +21,15 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, symlink, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { listTurns, readSnapshotRange, readTurnSnapshot, TurnCapture } from '../src/record.ts'
+import { listTurns, readSnapshotRange, readTurnSnapshot, recordEmptyTurn, TurnCapture } from '../src/record.ts'
 import { mergeSnapshots, applyRestorePlan, planRestore, restoreSnapshot } from '../src/restore.ts'
-import { capturePath, sweepObjects, type StoreConfig } from '../src/snapshot.ts'
+import { capturePath, sweepObjects, type SnapshotSide, type StoreConfig } from '../src/snapshot.ts'
+import { coverage, OBSERVED } from './support/coverage.ts'
 
 /** A throwaway store and workspace for one test. */
 async function fixture(options: { maxBytes?: number } = {}): Promise<{
@@ -70,7 +71,7 @@ async function runTurn(
   for (const path of paths) capture.capture(path)
   await capture.settled()
   for (const [path, content] of writes) await writeFile(path, content)
-  const stored = await capture.close()
+  const stored = await capture.close(OBSERVED)
   assert.ok(stored !== undefined, `turn ${turn} captured nothing`)
 }
 
@@ -85,7 +86,7 @@ test('a captured existing file restores its exact bytes', async () => {
     // which the host guarantees by awaiting the intent waterfall.
     await capture.settled()
     await writeFile(path, 'changed by the turn')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     const report = await restoreSnapshot(stored, { config: f.config, overwrite: true })
@@ -105,7 +106,7 @@ test('a file the turn created is removed by the restore', async () => {
     capture.capture(path)
     await capture.settled()
     await writeFile(path, 'the turn made this')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     const report = await restoreSnapshot(stored, { config: f.config, overwrite: true })
@@ -128,7 +129,7 @@ test('the first capture of a turn wins over later edits in that turn', async () 
     await writeFile(path, 'v2')
     capture.capture(path)
     await writeFile(path, 'v3')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
     assert.equal(stored.entries.length, 1)
 
@@ -149,7 +150,7 @@ test('binary content round-trips byte for byte', async () => {
     capture.capture(path)
     await capture.settled()
     await writeFile(path, 'replaced')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
     assert.equal(stored.entries[0]?.side.kind, 'file')
 
@@ -168,7 +169,7 @@ test('a file past the cap is masked, and the restore reports rather than guesses
     const capture = recorder(f.config)
     capture.capture(path)
     await capture.settled()
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
     assert.deepEqual(stored.entries[0]?.side, { kind: 'masked', reason: 'large' })
 
@@ -213,7 +214,7 @@ test('a file changed after the turn is a conflict unless overwriting is allowed'
     capture.capture(path)
     await capture.settled()
     await writeFile(path, 'during turn')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
     // The user edits it again after the turn.
     await writeFile(path, 'user edit after the turn')
@@ -239,7 +240,7 @@ test('a stored copy that went missing is reported, not treated as an empty file'
     capture.capture(path)
     await capture.settled()
     await writeFile(path, 'during turn')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     // A retention sweep removed the copy the index still names.
@@ -259,7 +260,7 @@ test('a turn index survives being written and read back', async () => {
     await writeFile(path, 'stored')
     const capture = recorder(f.config)
     capture.capture(path)
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     const back = await readTurnSnapshot(f.config, 'session-1', 3)
@@ -347,20 +348,30 @@ test('restoring from an earlier turn merges every later turn\'s pre-state', asyn
     await runTurn(f.config, 'session-merge', 4, [one, two], [[one, 'one v3'], [two, 'two v2']])
     // Turn 5 creates a file, which its own snapshot records as absent.
     await runTurn(f.config, 'session-merge', 5, [three], [[three, 'three v1']])
+    // A Turn that wrote no file still records "nothing changed", which is what
+    // makes the span from Turn 2 provable instead of "missing".
+    await recordEmptyTurn(f.config, 'session-merge', 3, OBSERVED)
 
-    const range = await readSnapshotRange(f.config, 'session-merge', 2)
-    assert.deepEqual(range.map(stored => stored.turn), [2, 4, 5], 'ascending, only turns with an index')
-    assert.deepEqual((await readSnapshotRange(f.config, 'session-merge', 4)).map(stored => stored.turn), [4, 5])
-    assert.deepEqual(await readSnapshotRange(f.config, 'session-merge', 9), [], 'a turn without an index is not a snapshot')
+    const range = await readSnapshotRange(f.config, 'session-merge', 2, 5)
+    assert.deepEqual(range.snapshots.map(stored => stored.turn), [2, 3, 4, 5], 'every Turn of the span has a record')
+    assert.deepEqual(range.integrity, { kind: 'complete' }, 'every Turn of the span is accounted for')
+    assert.deepEqual(
+      (await readSnapshotRange(f.config, 'session-merge', 4, 5)).snapshots.map(stored => stored.turn),
+      [4, 5],
+    )
+    assert.deepEqual(
+      (await readSnapshotRange(f.config, 'session-merge', 9, 9)).snapshots,
+      [],
+      'a turn without an index is not a snapshot',
+    )
 
-    const merged = mergeSnapshots(range)
+    const merged = mergeSnapshots(range.snapshots)
     assert.ok(merged !== undefined)
     assert.equal(merged.turn, 2, 'the earliest turn is the state being restored to')
     assert.deepEqual(merged.entries.map(entry => entry.path), [one, two, three], 'first-seen order, one entry per path')
     // The merge is defined on Turn order, not on the order the caller found them.
-    assert.deepEqual(mergeSnapshots([...range].reverse()), merged)
+    assert.deepEqual(mergeSnapshots([...range.snapshots].reverse()), merged)
     assert.equal(mergeSnapshots([]), undefined)
-
     const report = await restoreSnapshot(merged, { config: f.config, overwrite: true })
     assert.deepEqual(report.restored, [one, two], 'every later turn\'s edits are undone')
     assert.deepEqual(report.removed, [three], 'a file a later turn created did not exist before turn 2')
@@ -387,7 +398,7 @@ test('planRestore names what it cannot restore without touching the workspace', 
     for (const path of [big, lost, fine, created]) capture.capture(path)
     await capture.settled()
     await writeFile(created, 'the turn made this')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     // Drop only `lost-copy.txt`'s copy: a sweep that missed the digest leaves
@@ -432,7 +443,7 @@ test('applyRestorePlan applies the plan it is given instead of classifying again
     capture.capture(path)
     await capture.settled()
     await writeFile(path, 'changed by the turn')
-    const stored = await capture.close()
+    const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
 
     // One classification, one apply: this is the shape the host uses when it
@@ -445,11 +456,440 @@ test('applyRestorePlan applies the plan it is given instead of classifying again
 
     const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
     // Re-planning would report `missing-copy` and write nothing at all; applying
-    // the given plan reaches the read and reports the failure, which is the
-    // honest difference between "decided" and "done".
+    // the given plan reaches the read, which reports exactly the same reason —
+    // the copy is gone — without re-deciding anything the plan had settled.
     assert.deepEqual(report.restored, [])
-    assert.deepEqual(report.skipped.map(item => item.reason), ['failed'])
+    assert.deepEqual(report.skipped.map(item => item.reason), ['missing-copy'])
     assert.equal(await readFile(path, 'utf8'), 'changed by the turn')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Path identity: the whole directory chain, not just the last component
+// ---------------------------------------------------------------------------
+
+/**
+ * Store one copy in the fixture store and return its file side.
+ * @param config - fixture store.
+ * @param workspace - fixture workspace used for the source bytes.
+ * @param content - bytes to store.
+ */
+async function storedSide(
+  config: StoreConfig,
+  workspace: string,
+  content: string,
+): Promise<Extract<SnapshotSide, { kind: 'file' }>> {
+  const source = join(workspace, `.side-${createHash('sha256').update(content).digest('hex').slice(0, 12)}.txt`)
+  await writeFile(source, content)
+  const outcome = await capturePath(source, config)
+  assert.ok(outcome.ok && outcome.side.kind === 'file')
+  return outcome.side
+}
+
+/**
+ * Create a directory link. Windows needs a junction (no elevation); POSIX a
+ * directory symlink. Both make the same nominal child path resolve elsewhere,
+ * which is exactly the write-through this module has to refuse.
+ * @param target - existing absolute directory.
+ * @param linkPath - path to create.
+ */
+async function directoryLink(target: string, linkPath: string): Promise<void> {
+  await symlink(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+}
+
+test('a parent junction is skipped instead of written through', async () => {
+  const f = await fixture()
+  try {
+    const decoy = join(f.workspace, 'decoy')
+    await mkdir(decoy)
+    const decoyFile = join(decoy, 'code.js')
+    await writeFile(decoyFile, 'decoy bytes that must not change')
+    const alias = join(f.workspace, 'alias')
+    await directoryLink(decoy, alias)
+    const side = await storedSide(f.config, f.workspace, 'captured bytes')
+    const stored = {
+      sessionId: 'session-1',
+      turn: 3,
+      entries: [{ path: join(alias, 'code.js'), side, at: 0 }],
+    }
+
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.ready, [], 'the path must not be planned as writable')
+    assert.deepEqual(plan.skipped.map(skip => skip.reason), ['symlink'])
+
+    const report = await restoreSnapshot(stored, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.equal(await readFile(decoyFile, 'utf8'), 'decoy bytes that must not change', 'the junction target was never touched')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a multi-level chain with a junction anywhere in it is skipped', async () => {
+  const f = await fixture()
+  try {
+    const decoy = join(f.workspace, 'decoy')
+    await mkdir(join(decoy, 'inner'), { recursive: true })
+    const decoyFile = join(decoy, 'inner', 'code.js')
+    await writeFile(decoyFile, 'lower decoy bytes')
+    const alias = join(f.workspace, 'alias')
+    await directoryLink(decoy, alias)
+    const side = await storedSide(f.config, f.workspace, 'captured bytes')
+    const stored = {
+      sessionId: 'session-1',
+      turn: 3,
+      entries: [{ path: join(alias, 'inner', 'code.js'), side, at: 0 }],
+    }
+
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.ready, [])
+    assert.deepEqual(plan.skipped.map(skip => skip.reason), ['symlink'])
+    await restoreSnapshot(stored, { config: f.config, overwrite: true })
+    assert.equal(await readFile(decoyFile, 'utf8'), 'lower decoy bytes')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a directory replaced after the plan is not written through', async () => {
+  const f = await fixture()
+  try {
+    const work = join(f.workspace, 'work')
+    await mkdir(work)
+    const file = join(work, 'code.js')
+    await writeFile(file, 'before the turn')
+    const side = await storedSide(f.config, f.workspace, 'captured bytes')
+    const stored = {
+      sessionId: 'session-1',
+      turn: 3,
+      entries: [{ path: file, side, at: 0 }],
+    }
+    const plan = await planRestore(stored, f.config)
+    assert.equal(plan.ready.length, 1, 'the untouched path is planned')
+
+    // Between the plan and the apply, the directory becomes a junction into an
+    // unrelated place. The apply must re-check what it planned against.
+    await rename(work, join(f.workspace, 'work-real'))
+    const decoy = join(f.workspace, 'decoy')
+    await mkdir(decoy)
+    const decoyFile = join(decoy, 'code.js')
+    await writeFile(decoyFile, 'decoy bytes that must not change')
+    await directoryLink(decoy, work)
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['symlink'])
+    assert.equal(await readFile(decoyFile, 'utf8'), 'decoy bytes that must not change')
+    assert.equal(await readFile(join(f.workspace, 'work-real', 'code.js'), 'utf8'), 'before the turn')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a target replaced by a junction after the plan is skipped', async () => {
+  const f = await fixture()
+  try {
+    const file = join(f.workspace, 'code.js')
+    await writeFile(file, 'before the turn')
+    const side = await storedSide(f.config, f.workspace, 'captured bytes')
+    const plan = await planRestore({ sessionId: 'session-1', turn: 3, entries: [{ path: file, side, at: 0 }] }, f.config)
+    assert.equal(plan.ready.length, 1)
+
+    await rm(file, { force: true })
+    const decoy = join(f.workspace, 'decoy-target')
+    await mkdir(decoy)
+    await directoryLink(decoy, file)
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['symlink'])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a directory that appears after the plan is not adopted', async () => {
+  const f = await fixture()
+  try {
+    const missing = join(f.workspace, 'newdir')
+    const file = join(missing, 'code.js')
+    const side = await storedSide(f.config, f.workspace, 'captured bytes')
+    const stored = { sessionId: 'session-1', turn: 3, entries: [{ path: file, side, at: 0 }] }
+    // The plan records that `newdir` did not exist; a restore may create it.
+    const plan = await planRestore(stored, f.config)
+    assert.equal(plan.ready.length, 1)
+    assert.equal(plan.ready[0]?.identity.missingFrom, missing)
+
+    // Something else creates the directory first: its identity is unproven.
+    await mkdir(missing)
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['conflict'])
+    assert.match(report.skipped[0]?.detail ?? '', /appeared after the plan/)
+    await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Empty-Turn records: proof, not silence
+// ---------------------------------------------------------------------------
+
+test('an empty Turn that ran no tool proves it changed nothing', async () => {
+  const f = await fixture()
+  try {
+    await recordEmptyTurn(f.config, 'session-empty', 1, OBSERVED)
+    const range = await readSnapshotRange(f.config, 'session-empty', 1, 1)
+    assert.deepEqual(range.integrity, { kind: 'complete' })
+    assert.deepEqual(range.snapshots.map(stored => stored.entries), [[]])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('an empty Turn that ran an uncaptured tool is unknown, not "unchanged"', async () => {
+  const f = await fixture()
+  try {
+    await recordEmptyTurn(f.config, 'session-shell', 1, coverage({ opaqueTools: ['pwsh'] }))
+    const range = await readSnapshotRange(f.config, 'session-shell', 1, 1)
+    assert.equal(range.integrity.kind, 'unknown')
+    assert.match(range.integrity.kind === 'unknown' ? range.integrity.detail : '', /terminal commands/)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a span with a missing index is unknown, and a corrupt one is corrupt', async () => {
+  const f = await fixture()
+  try {
+    await recordEmptyTurn(f.config, 'session-gap', 1, OBSERVED)
+    // Turn 2 never happened as far as the store knows: the span cannot be
+    // proven, so a strict caller must refuse rather than skip it.
+    await recordEmptyTurn(f.config, 'session-gap', 3, OBSERVED)
+    const gap = await readSnapshotRange(f.config, 'session-gap', 1, 3)
+    assert.equal(gap.integrity.kind, 'unknown')
+    assert.match(gap.integrity.kind === 'unknown' ? gap.integrity.detail : '', /turn 2 has no index/)
+    assert.deepEqual(gap.snapshots.map(stored => stored.turn), [1, 3])
+
+    await writeFile(join(f.config.root, 'index', encodeURIComponent('session-gap'), '3.json'), '{not json')
+    // A Turn that did record "nothing changed" restores completeness; the
+    // unreadable index is then the remaining problem and is named as corruption.
+    await recordEmptyTurn(f.config, 'session-gap', 2, OBSERVED)
+    const corrupt = await readSnapshotRange(f.config, 'session-gap', 1, 3)
+    assert.equal(corrupt.integrity.kind, 'corrupt')
+    assert.deepEqual(corrupt.snapshots.map(stored => stored.turn), [1, 2])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// R4: a copy is what its address says, or it is not restorable
+// ---------------------------------------------------------------------------
+
+/**
+ * Replace one stored copy's bytes without touching its name.
+ * @param config - fixture store.
+ * @param digest - the copy to corrupt.
+ * @param bytes - what to leave at the object path.
+ */
+async function corruptCopy(config: StoreConfig, digest: string, bytes: string): Promise<void> {
+  await writeFile(join(config.root, 'objects', digest), bytes)
+}
+
+test('a copy whose bytes no longer hash to its digest is reported, never written back', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'tampered.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close(OBSERVED)
+    const side = stored.entries[0]?.side
+    assert.equal(side?.kind, 'file')
+    if (side?.kind !== 'file') assert.fail('expected a stored copy')
+    // Same length, different bytes: only the hash can tell, which is exactly the
+    // check that used to be missing.
+    await corruptCopy(f.config, side.digest, 'tampered')
+
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.ready, [], 'the plan may not promise bytes it cannot verify')
+    assert.deepEqual(plan.skipped.map(skip => [skip.path, skip.reason]), [[path, 'bad-copy']])
+    assert.match(plan.skipped[0]?.detail ?? '', /hashes to/u)
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.equal(await readFile(path, 'utf8'), 'changed by the turn', 'the workspace was not rewritten with foreign bytes')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a copy whose size disagrees with the index is reported before the hash is trusted', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'resized.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close(OBSERVED)
+    const side = stored.entries[0]?.side
+    if (side?.kind !== 'file') assert.fail('expected a stored copy')
+    await corruptCopy(f.config, side.digest, 'much longer than the index says')
+
+    const report = await restoreSnapshot(stored, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['bad-copy'])
+    assert.match(report.skipped[0]?.detail ?? '', /but the index says/u)
+    assert.equal(await readFile(path, 'utf8'), 'changed by the turn')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('an index naming something that is not an address restores nothing', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'outside.txt')
+    await writeFile(path, 'current bytes')
+    // A hand-built record is exactly what a corrupted or hostile index can
+    // become: the reader must refuse the address, not join it onto the store.
+    const stored = {
+      sessionId: 'session-forged',
+      turn: 1,
+      entries: [{
+        path,
+        side: { kind: 'file' as const, digest: '../../escape', size: 4, binary: false },
+        at: 1,
+      }],
+      coverage: OBSERVED,
+    }
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.ready, [])
+    assert.deepEqual(plan.skipped.map(skip => skip.reason), ['bad-copy'])
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.equal(await readFile(path, 'utf8'), 'current bytes')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a same-named file replaced after the plan is not overwritten', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'replaced.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close(OBSERVED)
+
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.skipped, [])
+    // A different file now occupies the same name. Its bytes differ, so a
+    // bytes-only check would call this a conflict too — but the decisive fact is
+    // the identity, and the test that pins it is the one below.
+    await rm(path, { force: true })
+    await writeFile(path, 'impostor wrote this')
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [], 'the plan named a file that no longer exists')
+    assert.deepEqual(report.skipped.map(skip => [skip.path, skip.reason]), [[path, 'conflict']])
+    assert.match(report.skipped[0]?.detail ?? '', /replaced by a different file/u)
+    assert.equal(await readFile(path, 'utf8'), 'impostor wrote this', 'the other file keeps its bytes')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('identity, not content, decides: an identical file at the same name is still a conflict', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'same-bytes.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close(OBSERVED)
+
+    const plan = await planRestore(stored, f.config)
+    await rm(path, { force: true })
+    // Same bytes as the captured copy: a comparison of content alone cannot tell
+    // this is a different file, which is exactly why the plan records dev+ino.
+    await writeFile(path, 'original')
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: false })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['conflict'])
+    assert.equal(await readFile(path, 'utf8'), 'original')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a path the plan recorded as absent is created exclusively', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'recreated.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    // The Turn deleted the file, so the plan records "absent" and the restore's
+    // job is to bring the captured bytes back.
+    await rm(path, { force: true })
+    const stored = await capture.close(OBSERVED)
+
+    const plan = await planRestore(stored, f.config)
+    assert.deepEqual(plan.ready.map(entry => entry.path), [path])
+    // Somebody else re-created the path first.
+    await writeFile(path, 'the other file')
+
+    const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.skipped.map(skip => skip.reason), ['conflict'])
+    assert.match(report.skipped[0]?.detail ?? '', /appeared after the plan/u)
+    assert.equal(await readFile(path, 'utf8'), 'the other file', 'an exclusive create never overwrites')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a cancelled pass returns the report it reached instead of throwing', async () => {
+  const f = await fixture()
+  try {
+    const path = join(f.workspace, 'cancelled.txt')
+    await writeFile(path, 'original')
+    const capture = recorder(f.config)
+    capture.capture(path)
+    await capture.settled()
+    await writeFile(path, 'changed by the turn')
+    const stored = await capture.close(OBSERVED)
+
+    const plan = await planRestore(stored, f.config)
+    // Already cancelled: nothing is written, and the caller still learns what the
+    // plan would have done. A throw here would take the counts with it, which is
+    // the one thing a half-finished restore must not lose.
+    const report = await applyRestorePlan(plan, {
+      config: f.config,
+      overwrite: true,
+      signal: AbortSignal.abort(),
+    })
+    assert.equal(report.stopped, 'cancelled')
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.removed, [])
+    assert.equal(await readFile(path, 'utf8'), 'changed by the turn')
+    assert.deepEqual(report.skipped, plan.skipped, 'what the plan already refused is still reported')
   } finally {
     await f.cleanup()
   }

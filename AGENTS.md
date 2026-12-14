@@ -2,6 +2,35 @@
 
 DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
+## 当前收口任务
+
+后续唯一实施入口是[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**；[新会话提示词](<docs/plans/2026-12-13-single-plugin-dual-host-prompt.md>)已落盘。目标是**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支。两版统一使用公共 `conversation.chat.turnTail` 动作与 `conversation.input.dock` 块级确认/恢复；明确替代旧计划的新版专有 user-actions 位置要求，官方气泡/时间/复制/user.before/第三方按钮仍保留。
+
+**2026-12-14 双宿主收口轮已完成**：客户端从 `conversation.chat.user-actions` / `conversation.composer.dock` 迁到两版共有的 `conversation.chat.turnTail` / `conversation.input.dock`。Step 2 的同一 tarball（`sha256 b0956b37…f055b5a`）在 `0.2.2-rc.5`（当时需 `allow-version`）与 `0.3.0-rc.1` 的隔离 profile 中完成了加载、turnTail 渲染、input.dock 确认 + C2 证据、撤回+恢复（原文回填、末尾光标、刷新后仍隐藏）与重新生成（Host 单命令、新轮一次模型请求并 completed）。随后补上“`readAttachment` 字节显式复制到自有 ArrayBuffer”并收口契约；**最终 tarball `sha256 3752a965080bc2620e2d70e37976e92b93ee5e79c226e428ea418b7409bbc8fe`** 在全新 rc.5 profile **不加 `allow-version` 豁免**直接安装成功，rc.1 装同一文件，两边 `verify-tarball check` 同 SHA、页面加载与 C2 启动行正常。最终产物与完整交互产物**不是同一份 `lib/client.js`**：只差 `draftFile` 的显式字节复制（两版同一边界，不是版本分支）；最终产物只做了安装/加载检查，未重复跑完整交互。详细证据见[验证记录](<docs/plans/verify-2026-12-14-dual-host.md>)。
+
+**本轮（2026-12-13 实施轮）已落地 N1 的 S08–S10 与 N2 的客户端一半（S03–S05）**，全部先红后绿并做过变异检验：
+
+- **S08**：新增纯模块 `src/index-format.ts`（唯一 index/boundary 解析与范围完整性 reducer，Host 与 Client 共用）；digest 必须是 64 位小写 SHA-256、size 有界整数、path 必须绝对、重复路径/半截 coverage 一律 corrupt；`readCopy` 打开对象后核对常规文件/size/重算 hash，不符报 `bad-copy` 且不写盘；未读出的幸存索引让 sweep 放弃对象回收并上报 `unreadableIndexes`；失败写清理自己的临时文件。
+- **S09**：每轮 index 写 `coverage`（`observedFromStart`/`opaqueTools`/`selfRestored`/`lateWrites`），完整性只按它判定（有/无 entries 都参与）；同一轮里有文件工具写入 + 一个**没有任何 `fs` 活动**的执行（shell/spawn 搜索）⇒ 明确 unknown 并点名工具，不再假 complete；执行绑定在 `tools/pre-execute` 的那一轮，迟到工具不会记到下一轮。
+- **S10**：`close()` 在 `turn/end` 同步登记进 Session 写队列（`whenRecorded` 也覆盖等待 capture 的 closing）；`markTurnUnobserved` 在队列**内部**重读再改写，因此不会被排队中的 publish 覆盖；sealing 之后到达的 capture 计入 `lateWrites` 而非静默丢弃。
+- **S03/S04/S05**：恢复 payload 由显式 `committed` 阶段决定（不再用“有没有图片/有没有 files”推断）；prompt 抛错等同拒绝；自动采用核对 `generation + phase==='plain' + draftRev + attachmentIds`，期间编辑后清空也不再获得自动覆盖资格；`setDraft` 后回读核对，草稿只建一次可复用；未处理恢复内容禁止开新动作，面板在运行中有块级占位，反馈有显式关闭、无 TTL。
+- **S07**：`TargetIdentity` 现在带末级 `dev+ino`。计划里存在的文件走“先不截断打开 → 同一句柄 fstat 复核身份 → 同一句柄读现内容判冲突 → truncate+写”；计划里 `absent` 的路径用**独占创建**（`wx`），被人抢先建就报 conflict 而不是覆盖；删除仍复核父链与末级身份。同名同内容的新文件也会被拒（按身份，不按字节）。
+- **S11**：命令不再与全局 `whenIdle()` 赛跑——收口点是**本次** turn 的 `turn/end` 或 dispose（`turn/end` 时按 operation 绑定的 turn 结算，step 前失败则按“queued 且未绑 turn 的下一个 turn/end”兜底），之后只留一个**有界**的 macrotask 让驱动退休，用户/goal 的下一轮再也不会拖住命令。`applyRestorePlan` 遇到取消不再抛错，而是停下并返回已完成的计数（`stopped:'cancelled'`）；request 钩子对 partial/cancelled 一律不写替换。
+- **S06**：重生成移进 Host 的 `/redo <seq> retry|retry-files`——Host 用 `session.eventAt(target)` 读回原消息、铸新 id、`followup` 这条**真实内容**；`agent/pre-step` 只登记（`return next()`，不覆盖 user 批次的 decision），`agent/request` 先应用严格恢复、再写替换、**不 cancel**，让 loop 正常接纳并发出**一次**模型请求。Client 删掉了 `prompt(...,'queue')`、base64/wire、`redo:` 请求 id、`partsFor/toBase64/uuid` 与本地 running 档位判断；`retryAction` 只调命令，并且区分“未改动即拒绝”与“已撤回但新消息未接纳”（后者用 `RETRY_NOT_ADMITTED` 这一整行常量把原文回填给面板，payload 只有文字并如实说明）。
+- **S12**：新增 `src/writer-lock.ts`——store 根的 `writer.lock` 用**独占创建**决定唯一写者；锁被占用、或**任何**无法证明独占的原因（权限/不支持的文件系统）一律按 reader 处理：不 capture、不发布 index、不 sweep、所有文件恢复明确拒绝并点名持有者。释放比较自己的 token、绝不删别人的锁，且先等 `whenAllRecorded()` 收敛。崩溃残留锁只能由 `scripts/store-writer.mjs status|unlock --token` 人工确认后移除（活 pid / 别的 host / 不可读记录都拒绝）；无 TTL、无 heartbeat、不支持多写者。
+- **S13**：`MARKED_FLOWS` 改为 `claims` + **每 flow 的 `registered` token 集合**：每个 claim 把自己这一对 reader 注册到 flow，释放只摘自己那份（第二个 mount 或 reader 身份变化都真正被观测，不再只 refresh 旧 reader）；发现 observer 改为**每个 conversation wrapper 一只**、与 revision 无关（原来每个协调器一只且随 revision 重建），flow 搜索从 wrapper 开始、不扫 `document`；不在 conversation wrapper 内的 dock 不再标记任何 flow（它无法拥有那棵树的 flow）。`test/client-hidden-rows.test.mjs` 新增两条（不同 reader 的两个 claim、单发现 observer + 迟到 flow + 零 document 扫描），并用 MutationObserver 构造计数；变异（任意已注册即当作自己 / 每 claim 一只 observer）分别转红。
+
+
+**已完成与仍未覆盖的边界（2026-12-14 复核）**：**S02 C2 已接线并在两版真机激活**（Host 推 `__DSH_REDO_BOOT__` → 客户端 `index-source.ts` 读 boot/拼地址/`readBytes` 取页 → `index-evidence.ts` 四态 → 面板一行；确认时**一次** query，重开/取消/执行即 abort，迟到答案丢弃；`remote.workspaceFiles` 走**嵌套可选 fiber 注入**），`test/index-c2.test.ts` 用 Host 的真实写入验证两半相接；两版面板都实测显示「1 个路径有前态」。**S01 已完成**：唯一目标表 `scripts/dsh-targets.mjs`（契约/pin/CI 同源）、`scripts/verify-tarball.mjs`（同一 tarball 的 SHA 校验器）与双环境真实安装都已落地；`0.2.2-rc.5` 已是 `verified`，该系列从未发布 `@deepseek-ai/dsh-session-store`（表里 `omit` 记了原因）。**S14 的 Host 一半**由 `test/activation.test.ts` 用真实 `@deepseek-ai/cordis`（`reflect.provide` + `ctx.plugin` + 真实 `ctx.emit`）证明 fiber 到 ACTIVE、启动行按 owner 分发、writer 锁按 pid 写入并在 dispose 后释放、第二实例降级 reader；**客户端真实 GUI 激活已在两版隔离宿主完成**，但像素/Lexical/输入法、Node 24、POSIX 与性能计数仍无证据。未 commit/tag/push/发布。
+
+> 空会话元数据误告警已修：`warnUnassembled` 只在窗口包含真正对话事件（`user/message` / `assistant/message` / `command/run` / `turn/start`）而 Chat 节点仍为空时才告警，新建会话实测 0 error / 0 warn。
+
+> UI 已按原生极简风收口：单条用户消息的 `turnTail` 只渲染 `↻ 重新生成` / `↶ 撤回`，不复读原文（多条消息才带编号摘要）；`conversation.input.dock` 面板用 `--dsh-composer-card-max-width` 与输入框左右齐平居中，去掉 3 条圆点与次级下划线行，合并为最多 1 句大白话文件状态 + 单行 4 按钮（`取消` 靠右），纯对话确认收成 1 行。
+
+> 交付口径补充：S11 的“按本次 turn 收口”落实为 `turn/end` 或 dispose（`agent/request` 钩子本身没有 signal 通道，所以那里只能靠 token/target/身份复核，已如实披露，不宣称取消可穿透到 apply）。
+
+> 已接受的语义收紧（别再当 bug 修回去）：`coverage` 出现之前写下的 index 只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读（旧字段只说明"跑过工具"，不说明该工具能否隐藏写入）；任何没有 `fs` 活动的执行都按不透明处理（上游若给工具加"可写文件"能力声明，才能安全收窄这一档）；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
+
 ## 固定事实（无需每次重新交代）
 
 - **DSH 源码**：`D:\sudy\github\deepseek-harness`（monorepo，pnpm workspace）。
@@ -23,17 +52,20 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `npm run build`。`desktop` 那份是 npm tarball 拷贝，属于发布形态，不要当开发入口。
 - **兼容性契约是 `engines.dsh`**，不是 devDeps：DSH 在安装和 profile 启动时按这个范围决定装不装、加不加载
   （`packages/boot/app-boot/src/plugin-compatibility.ts`；声明了 `engines.dsh` 时 peer 依赖被忽略）。devDeps
-  只是**类型检查目标**。范围两端由 CI 的 `compatibility` 矩阵各装一次依赖验证，改范围必须同时改矩阵。
-  DSH ↔ vendored cordis 绑定：`0.2.0-rc.1`→`4.0.4`、`0.2.1-rc.5`→`4.0.5`、`0.2.2-rc.1`/`0.2.2-rc.2`→`4.1.0`。
+  只是**类型检查目标**。当前 manifest 声明 `0.2.2-rc.5 || 0.3.0-rc.1`，两者都是目标表中的 `verified` 行，
+  同一最终 tarball 已在各自隔离 profile 中安装并加载验证（完整交互由 Step 2 产物完成）。一份目标表服务 contract/pin/CI，两环境分别用其
+  DSH/Cordis/React 图，不能来回覆盖根锁文件；不把扩大 manifest 等同于兼容完成。
+  **契约是经过验证的有限精确集合，不是范围**：`>=0.2.2-rc.1 <0.3.0` 在 DSH 的 prerelease 求值下
+  （`semver.satisfies(v, range, {includePrerelease:true})`）其实也放行 `0.3.0-rc.1`，会声明没验证过的组合。
+  不自动准入未知 RC；两个代表属于最新与上一在用系列，用户只拿同一个插件版本/安装包。根开发图可保持当前版，
+  旧图在隔离环境准备。
+  DSH ↔ vendored cordis ↔ client React 绑定：`0.2.2-rc.1`/`0.2.2-rc.2`→cordis `4.1.0` + React 18；
+  **`0.3.0-rc.1`→cordis `4.2.0` + React / React DOM `19.3.1`**（React 19 迁移见上游
+  `docs/upgrade-guide/v0.2.3-alpha.2/react-19-client-runtime/guide.zh.md`）。
   `0.2.0-rc.1` 上 `renderFactorySlot` 和 `UserContentData` 还不存在（类型直接过不了），扩展点下界是
-  `0.2.1-rc.2`；当前插件还依赖 `Session.readAttachment(ImageAttachmentRef)`，所以已验证范围从 `0.2.2-rc.1` 开始。
-  `ctx.sessions.scope(SessionId)` 与 `SessionInput.focus()`（回填后自动聚焦用）在 `0.2.2-rc.1` 就存在，已在本机
-  用 `scripts/pin-dsh-deps.mjs` 装 rc.1 实跑过 `typecheck` + `test`。
-- **滚版本，不写兼容垫片**：需要更新的宿主 API 只在**更新**的 rc 里有时，直接抬高 `engines.dsh` 下界并同步
-  `.github/workflows/ci.yml` 的矩阵版本；源码里**一律不写**版本判断、`try/catch` 探测分支或双路径垫片。理由：
-  DSH 的 rc 之间没有语义化保证，探测分支会在某个 rc 上静默走错路，而抬高下界让不兼容的组合在安装/启动时
-  就被 DSH 自己挡掉。历史范围变更见 [CHANGELOG](CHANGELOG.md)（`0.4.1` 把下界从 `0.2.0-rc.1` 抬到
-  `0.2.1-rc.2`，`0.4.2` 又抬到 `0.2.2-rc.1`）。
+  `0.2.1-rc.2`。`scripts/pin-dsh-deps.mjs --target <dsh>` 现在按目标表**同时钉 cordis、React 与 @types**（表里写死的配对），
+  只钉宿主类型会检查一个没人跑的 React 18 + 0.3 组合。
+- **共同公开接口优先，不写版本垫片**：本阶段必须让同一产物支持两目标。旧版没有专有user-actions时选择两版都有的turnTail/InputDock，不因新版API方便就砍掉上一版。源码不加宿主版本判断、try/catch探测或双展示路径；真正无法共用时带具体失败证据与用户重定契约，不偷偷拆包/退回latest-only。历史范围变更见[CHANGELOG](CHANGELOG.md)，后续支持门槛见[主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)。
 - **插件对宿主零运行时依赖**：`src` 里对 `@deepseek-ai/*` 全是 `import type`，构建产物 `lib/*.js` 里出现
   0 次。这保证不需要把宿主包打进插件，但不代表宿主 API 跨版本兼容；修改公共 API 参数或行为时，必须重新验证并收窄 `engines.dsh`。
 - 结论与接入点调研见 [docs/research/2026-10-24-edit-resend-seams.md](docs/research/2026-10-24-edit-resend-seams.md)；
@@ -49,18 +81,26 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 6. 原生没有"编辑已发送消息"的 RPC；`updateQueue(edit)` 只作用于**未发送**的队列项，`sessions.fork({atSeq})` 是唯一公开的"回到过去"能力。
 7. **turn 边界归宿主，插件一律不许自己开 turn**：`turn/start` 只能在**没有未关闭 turn** 时开，且编号必须等于"已关闭
    turn 数 + 1"，否则冷读报 `SessionFormatError: turn/start does not open the expected turn`。loop 的编号来自它自己的
-   计数器（`agent-loop/src/agent.ts:329` `phase.turn + 1`），只在创建 agent 时从日志折叠取一次
-   （`agent-loop/src/index.ts:569`）——插件插进去的 turn 它看不见，下一次轮次必然复用同一个号并把会话写坏
-   （2026-10-29 就这样毁了一份 3700 事件的会话）。撤回只能写在 loop 已打开的 step 里（`agent/request`），
-   编号天然一致。
+   计数器（`agent-loop/src/agent.ts:322` `phase.turn + 1`，0.3.0-rc.1），只在创建 agent 时从日志折叠取一次
+   （`agent-loop/src/index.ts:331` `loopCtx.agents.turnBoundaryOf(session).lastTurn`）——插件插进去的 turn 它看不见，
+   下一次轮次必然复用同一个号并把会话写坏（2026-10-29 就这样毁了一份 3700 事件的会话）。撤回只能写在 loop 已打开的
+   step 里（`agent/request`），编号天然一致。
 8. **宿主会销毁并重建 Session，`eventSource` 与运行态 store 都是新对象**：最后一个视图释放会话时引用计数归零 →
    `retireScope` → `SessionManager.drop` 删掉实例（连同它的 `eventSource`）；再进入会话时 `materializeScope`
    新建一个 Session。`retainInfo(id).subscribe` 是宿主自己的代次信号（引用计数离开/回到 0 时发布）。所以任何按
    `sessionId` 缓存的订阅**必须按代次重挂**，只判断"订阅过没有"会让订阅永久挂在已销毁的窗口上：之后追加的
    `system/message replace` 再也不触发重算，撤回的 UI 要等下一次重新进入/重挂才生效（2026-12-09 "撤回后 UI 不消失、
-   切走再回来才消失"，`test/client-hidden-turns.test.mjs` 的 re-materialize 用例锁住它）。
+   切走再回来才消失"，[客户端代次回归](<test/client-hidden-turns.test.mjs>)的 re-materialize 用例锁住它）。
+9. **0.3.0-rc.1 起，没开 step 的失败会把 claim 还回队列**：`ReactLoopInbox` 在 `step/start` 结算 claim，
+   `turn()` 的 catch 在 `turn/end` 之前调 `returnClaims()`，把「认领了但没进 step」的消息**放回 `next-turn` 队头**
+   （`agent-loop/src/inbox.ts`，提交 `da3ba0f245`）。`cancel({keepInbox:true})` 不写 `claimDiscarded`，因此步前失败
+   的 claim 可能归还；**正常成功撤回已在 `step/start` 结算 claim，不会重新归还它**。`claim` 一轮只取 **1 条**
+   `next-turn`，所以步前失败残留的哨兵可能占掉用户下一次发送的认领位置。插件因此**必须按自己的消息 ID 清掉残留**，
+   同时防止 request 短路或登记失配把哨兵接纳落盘；不能用 `inbox.clear()`（那会清掉用户的队列）。
 
-## 插件协议（已实现并实测）
+## 首轮实现摘要（历史，不代表后续验收全部满足）
+
+下文记录当前工作树的首轮调用方式。后续重生成、C2、公共UI与安全报告按主计划替代；“零事件”指能力读取/预检和恢复算法本身，不包括commands transport的command/run、command/done。
 
 三条路径，同一个追加，**都不开 turn**：
 
@@ -73,13 +113,16 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   **同一份已算好的 plan**（`applyRestorePlan`）落盘，再写 `system/message(replace target..surface 尾)`，随即
   `agent.cancel({kind:'hook', reason:'dsh-redo/retract'}, {keepInbox:true})`。
   `prepareRequest` 下一行 `signal.throwIfAborted()` 抛错，于是哨兵不落盘、零模型请求、不触发 `agent/error`，
-  该轮收成 `aborted`（原因为 `RETRACT_HOOK`）。命令 `await whenIdle()` 后返回带 `sourceEventSeq` 的 success。
+  该轮收成 `aborted`（原因为 `RETRACT_HOOK`）。命令在 `whenIdle()` 后按本次哨兵消息 ID 清理可能归还的队列项，
+  然后返回带 `sourceEventSeq` 的 success。正常成功 claim 已结算；步前失败才可能归还。
+  **一次只有一个破坏性操作**：`retract` / `retract files` / `restore` 三种模式在命令的第一个 `await` 之前
+  同步占用同一个 agent 级 token；冲突点击明确拒绝（不排队）；释放是 compare-and-delete；队列清理只按本次
+  消息 id `remove`。预检是唯一横跨的 await，followup 前要重读 token/dispose/target/idle/两种队列；
+  预检期间用户或 goal 入队则拒绝这次点击。`restore` 走公开 `Agent.runMaintenance`（同步占用、不开 turn、
+  与正在写盘的 turn 互斥）。
   **没有登记状态**：旧的 `armed`/`ARM_TTL_MS`/`/redo off` 全部删除。
-- **重新生成**：客户端把目标写进 prompt 的 `requestId`：`redo:<targetSeq>:<uuid>`（每击一次必须换 uuid，Host 会按 rpcId 去重）；
-  `agent/pre-step` 从认领到的消息上读回来，`agent/request` 在已打开的 step 内写同样的替换。
-  **文件恢复不在这条路上**：request id 里没有 `files:` 段了（`REDO_REQUEST_ID` 是 `/^(\d+):/`），
-  要恢复文件时客户端先调 `/redo <seq> files`，成功后用**普通 prompt**（不带 `redo:`）发原内容。
-  这样“严格文件恢复”只有一处实现，宿主不会再有第二套更宽松的恢复路径。
+- **重新生成（这一节的写法已被 S06 取代，见上文）**：首轮把目标写进 prompt 的 `requestId`（`redo:<targetSeq>:<uuid>`）再由 `agent/pre-step` 读回；
+  现在由 Host 的 `/redo <seq> retry|retry-files` 自己从日志读回内容并发送，Client 不再组织 prompt、不再传 base64，也不再手铸请求 id。
 - **仅恢复文件**：`/redo <seq> restore`，只动文件、零事件。
 - **文件恢复＝快照 + 多轮合并**：`fs/write-intent` / `edit-intent` / `delete-intent` 在**真正改盘前**
   按 Turn 捕获整文件（`src/snapshot.ts` 内容寻址存到 `$DSH_HOME/redo/snapshots`，`src/record.ts` 每轮落一份索引）。
@@ -87,14 +130,33 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `absent`，还原即删除），一次应用、一份报告。顺序不能反：先还原、再写替换，否则还原失败会留下
   「对话已撤、文件还留着这一轮的工作」两个事实。
   - **两档严格度，且预检在开 turn 之前**：撤回（`files`）是严格档——`planRestore` 先做不写盘分类，任何注定
-    恢复不了的路径（超限 / 符号链接 / 副本缺失）在**命令**里就拒绝（不开 turn、零事件）；预检通过后落盘阶段
-    若仍失败（I/O 突发），也拒绝撤回并把计数带回结果，那时才走 cancel 兜底。仅恢复文件是宽松档——部分成功
-    + 报告，好过什么都不做。
+    恢复不了的路径（超限 / 符号链接或父级 junction / 副本缺失 / exec-host / 范围无法证明完整）在**命令**里
+    就拒绝（不开 turn、零事件）；预检通过后落盘阶段若仍失败（I/O 突发），也拒绝撤回并把计数带回结果，
+    那时才走 cancel 兜底。仅恢复文件是宽松档——部分成功 + 报告，摘要后追加 `range incomplete: …`，
+    不冒充完整成功。
   - **分类只有一处、副本只算一次**：`planRestore` 只读盘分类，`applyRestorePlan(plan)` 只落盘应用；
-    `restoreSnapshot` 只是两者串联的便捷入口。撤回把预检拿到的 plan 带进 `retraction`，`agent/request` 直接
+    `restoreSnapshot` 只是两者串联的便捷入口。撤回把预检拿到的 plan 带进操作 token，`agent/request` 直接
     应用它——旧实现里 `restoreRange` 与 `restoreSnapshot` 各调一次 `planRestore`，同一批副本被读了两遍。
+  - **恢复只作用于被捕获的路径身份**：预检对**完整目录链**逐级 lstat（父级 junction/符号链接也算 skip），
+    plan 带每级目录的 `dev+ino`；apply 在每次写入/删除前重新核对身份，`absent` 删除同样受父链约束。
+    规则仍只在 `restore.ts` 一处。Node 没有 `openat`，验证到写入之间的残差竞态如实披露，不宣称原子。
+  - **范围完整性要证明，不默认成立**：每个关闭的 Turn 都落索引（空记录标明这一轮有没有跑工具），
+    `boundary.json` 在**删除任何索引之前**原子写入（tmp+rename）并单调推进；ranged read 给出
+    `complete`/`swept`/`unknown`/`corrupt`。旧索引可读，但缺失字段/缺失索引是 unknown，绝不等于"没改"。
+    严格档无法证明完整时零写入/零替换/零新 turn；纯文本轮因为有空记录仍可证明。
+    "没跑工具"只对本插件**观测过起点**的轮成立（工具记账来自 `tools/pre-execute` + 会话 `turn/start`，
+    不依赖自己的 pre-step）；未观测的轮记 `unknown`，轮关闭后迟到的写入把该轮降级为 `unknown`。
   - **shell 改的文件撤不回来**：这种轮次没有索引，命令明说「没有快照，终端命令的改动无法恢复」，
     不假装成功、也不误报"命令没挂载"。
+  - **只有默认本地执行可以捕获/恢复**：判定用 `ToolExecution.host`（`undefined` = 本进程 `ctx.fs`），
+    在 `tools/pre-execute` 里按对象身份记进 `WeakMap`，`fs/*-intent` 只按 `actor` 查表——**不解析 `targetKey`**
+    （契约禁解析，exec-host 的 key 是 `handle\0realpath`），也**绝不**把 exec-host 的 target 交给本地
+    `fs.processPath`（那会得到一条任何 OS 都打不开的假路径，或读错同名本地文件）。非默认宿主写入记成
+    `unrestorable: [{path, reason:'exec-host'}]` 存进该轮索引：严格撤回在开 turn 前就拒绝，
+    `restore` 报为 skipped（`SkipReason: 'exec-host'`），本地+非本地混合范围不会被当成完整成功。
+    旧索引没有这个字段，按「当时没有已知不可恢复项」读——不清旧快照、不加版本探测分支。
+    公开层没有「这台 exec-host 是不是本机」的事实（`ExecHostInfo` 只有 handle/displayName，上游 README 明说
+    exec host 可能就是本机），所以这一档粗粒度就是上限；要支持同机 exec-host 快照是另一个决定。
   - **监听必须 `{ prepend: true }` 且自己调 `next()`**：`fs-observation-policy` 独占这个单槽决策位
     且**不调 `next()`**，注册在它后面的监听永远不执行。
   - **捕获必须在 intent 瀑布里 `await` 完成**：`next()` 只返回写入*决策*，工具是在瀑布结算后才落盘；
@@ -105,9 +167,10 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   - **保留策略可配置**（`Config`，见下）：加载时扫一次 + 每轮结束扫一次，先删索引、再按幸存索引引用的
     digest 删副本——共享 digest 只要还有索引引用就不能删。清理**绝不在写路径上**：删掉一个撤回正要读的
     索引，会毁掉用户最可能去撤回的那一轮。`stat` 失败按「刚写过」处理，宁可下次再收也不误删。
-  - **跨会话并发**：清理只看盘上的索引，而进行中的 Turn 还没有索引，所以必须把所有活跃 `TurnCapture`
-    已写出的 digest（`capturedDigests()`，先 `settled()`）当保护集传进 `sweepRetention` 的第 4 个参数；
-    否则会话 A 收尾时会把会话 B 正在写的副本删掉。会话目录按**该会话自己的幸存数**判断删除。
+  - **跨会话并发与 closing 保护**：`CaptureLedger` 把 capture 从 `open` **同步**移到 `closing`，索引写成功
+    （或失败并释放）之前它的 digest 一直在保护集里，所以不存在"既不在 open、也不在 closing、盘上也没索引"
+    的空窗。对象写入、索引发布与 sweep 的"取保护集 + 删除"共用同一个按 root 的**进程内** store 锁；
+    跨进程共享一个 `$DSH_HOME` 的交错**未实现**，已披露。会话目录按**该会话自己的幸存数**判断删除。
   - 配置用**手写 standard-schema**（`Config = {'~standard': {validate}}`），不引 schemastery：
     cordis 的 `resolveConfig` 只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。
     越界、非整数、非数字一律**抛错**而不是静默取默认值（`keepTurns` 1..10000、`keepDays` 1..3650、
@@ -120,7 +183,10 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   - 还原不能做成 `/redo-restore` 之类的独立命令；
   - 「这一轮改了文件吗」也不能靠探针命令去问，否则用户会在对话里看到一张自己没问过的卡片。
     改用**客户端从自己的事件窗口读**：官方 `workspace-changes` 每轮改动后追加一条 `workspace/changes`，
-    没改动就不写（`turnChangedFiles`，`src/client/intervals.ts`）。
+    没改动就不写。但它现在**只算正向证据**：`runInspection` 的 git 超时是 3 秒，超时就什么都不写，
+    所以「没有卡片」不再等于「没改文件」（`turnFileChanges`，`src/client/intervals.ts`）。
+    三态：`changed`（有卡片）/ `none`（这段**没跑过任何 tool**，模型没有别的改文件途径）/ `unknown`（其余）。
+    `none` 才留给一键重新生成；`unknown` 一样弹确认并**保留恢复入口**，由宿主自己的严格预检决定能不能恢复。
   - 事件窗口的 entry 是**传输信封** `{type:'event', event}`，不是事件本身；把信封当事件读会让所有判断
     恒为 false（实测踩过：`types` 全是 `'event'`）。必须 `if (entry.type === 'event') events.push(entry.event)`。
   - 用户只点按钮；`/redo` 是客户端在背后调的传输细节（其 `files` / `restore` 后缀也属于同一个调用）。
@@ -142,7 +208,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 - `inputActions.setDraft(text)` / `addAttachments(ids)` 公开；但 `ids` 只能由
   `ctx.conversation.createDrafts(sessionId, files, uploadImages)` 生成——该方法在导出的
   `ConversationController` 上，**不在** `IConversation` 里，所以客户端做了一次结构性窄转换
-  （`ConversationDraftsFace`），失败即禁用按钮而不是静默丢图。
+  （`ConversationDraftsFace`）。当前只有结构性类型转换，尚非可靠的运行期能力检查；N2/N5须用真实SessionInput接线处理缺失/冻结/附件拒绝，不把转换当作验证。
 - 采用的通道：`ctx.commands`（宿主命令注册）——客户端点一下 = 调 `/redo <seq>`，命令当场完成撤回并把结果
   交回来；客户端读完这个结果才回填 composer。纯公开扩展点，不需要 RPC，也不需要改 composer。
 - **排除** monkeypatch `beginSubmission`/`prompt`：提交回显 `pendingSubmissions` 是按 requestId 关联退休的，
@@ -150,33 +216,44 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 - **排除** 草稿里埋零宽标记：插件在 composer 序列化路径上没有挂点，标记会原样进 provider。
 - 代价（已知、可接受）：撤回时时间线会多一条 `/redo <seq>` 命令记录，替换落盘后它跟着被撤回的那段一起隐藏。
 
-## 交互
+## 交互（当前源码布局，2026-12-14 N5 已实施）
 
-- 气泡下的操作行：`时间`、`复制`、`重新生成`、`撤回`（三个动作按钮）。**撤回是回退箭头 ↶，不是垃圾桶**：
-  它删的是"这条消息及其之后"，语义是「回到这条消息之前」；垃圾桶会被读成"只删这一条"（用户看到过就提过）。
-- **撤回**＝立即、永久：点一下先展开行内确认（无文件改动 `取消 / 仅撤回对话`；有文件改动
-  `取消 / 仅撤回对话 / 仅恢复文件 / 撤回并恢复文件`，并注明「仅还原文件工具改动，终端命令改动无法自动还原」）。
-  成功后**先**把焦点交回 composer（`focusComposer`：`ctx.sessions.scope(sessionId)` →
-  `actx.get('conversation').input.for(actx).focus()`，与上游 `QueueDock.tsx` 拿 `SessionInput` 的路子一致；
-  `scope`/`input` 不可用时静默跳过，不抛错），**再**经 `inputActions.setDraft` 回填原文、图片经
-  `readAttachment` → `File` → `createDrafts` → `addAttachments` 挂成草稿。
+两版统一使用 `conversation.chat.turnTail` 与 `conversation.input.dock`；官方 renderer/复制/时间/user.before/第三方 user-actions 全部保留。**纯文本/图片payload、草稿CAS、忙态与反馈已在 S03–S05 修掉**；**重生成已在 S06 移交 Host**（`/redo <seq> retry|retry-files`，Client 不再 prompt）。
+
+- **轮末动作归公共 turnTail**：插件在 `conversation.chat.turnTail` 里按 `owner.turn.turn` 从 Chat location index 取本轮所有直接用户消息（`kind: 'user'`，排除 steering/context/turn-trigger/goal 轮/无 durable id/hidden 节点），每条消息渲染一行摘要 + `重新生成` / `撤回`。0 条渲染 `null`，多条逐条列出，**不默认最后一条**，也**绝不拿 `owner.seq` 当 target**——它是 tail 的 closing seq（有已结算回答时是 assistant 消息 seq，否则是 tail 节点 seq），从来不是本条用户消息的 seq。官方气泡、时间、复制、悬停显现、`user.before` 与第三方 user-actions 一行都不动。
+- **撤回**＝立即、永久：点一下先在**输入框卡片上方的块级面板**（`conversation.input.dock`）展开确认
+  （无文件证据 `取消 / 仅撤回对话`；有改动或**无法确认**时主组 `取消 / 仅撤回对话 / 撤回并恢复文件`，
+  另起一行次级入口 `仅恢复文件`，终端/exec-host 限制只说明一次，无法确认时说明「可尝试恢复」）。
+  确认**不能**塞进轮末动作行：那里要保持紧凑，且官方历史行仍受 hover 闸门影响（R9）。input dock 是真的块级容器、
+  不随轮次卸载，撤回后的内容也正好要回到输入框，因此确认、恢复与反馈都放在这里。
+  确认与执行归**会话级操作状态**（`src/client/operations.ts`）：动作行只捕获目标/文字/图片/后续轮数/文件证据/
+  输入框是否为空；执行期间 busy 是 Session 级唯一所有权；每个破坏性提交点都重验 target、binding 代次、
+  running 与确认范围，范围变了就刷新确认而不是换一段撤掉。
+  成功后由**存活的 composer 面**承接内容：确认时输入框为空且此刻仍为空才自动采用，
+  **先** `focusComposer`（`ctx.sessions.scope(sessionId)` → `actx.get('conversation').input.for(actx).focus()`，
+  与上游 `QueueDock.tsx` 拿 `SessionInput` 的路子一致），**再** `setDraft`，**再** `createDrafts` +
+  `addAttachments` 并检查返回值。输入框原有草稿、或等待期间新输入的内容**绝不覆盖**：恢复内容留在面板里，
+  由用户点「采用恢复内容」；附件被拒时保留内容并说明原因。
   **顺序不能反**：`focus()` 是 Lexical 的 focus，会恢复 composer「上一次的光标」——刚提交完是 0，所以放到
   `setDraft` 之后会把光标拽回开头；放前面则 `setDraft` 内部的 `root.selectEnd()` 把光标落到末尾（真机实测）。
-  **图片字节在读命令之前校验**（读不出来就什么都不做），`createDrafts` 在命令成功之后才建——撤回被拒时不能
-  在草稿区留一张没主人的图。
-- **重新生成**：无后续轮次且无文件改动时一键直发（原样重发，不经过输入框，走 `redo:<seq>:<uuid>` 单轮快速通道）；
-  否则同样的确认框，主按钮是「重新生成」。
-  - **「重新生成并恢复文件」不再是 prompt 里的 `files:` 标志**：客户端先把图片字节读到手里，再调
-    `/redo <seq> files`（预检 + 严格恢复 + 永久撤回），成功后才用**普通 prompt**发原内容。恢复失败时行内报错、
-    对话与文件都不动、不发新请求；`prompt` 在撤回之后才失败时，`resend` 把已读到的字节重新挂成草稿返回，
-    行内回填原文——否则这条消息已经被撤掉，文字就真的丢了。
-- **仅恢复文件**成功后短暂显示「已恢复 N 个文件，删除 N 个，跳过 N 个」。
+  **图片字节在读命令之前读**（读不出来就什么都不做），草稿在用户采用之后才建——撤回被拒时不能在草稿区
+  留一张没主人的图。
+- **重新生成**：`fileChanges === 'none'` 且无后续轮次时一键直发（不弹确认，直接调 Host 的 `retry`）；其余情况同样的确认框，主按钮是「重新生成」。
+  **不能用「没有 `workspace/changes` 卡片」当这个条件**——那张卡片只证有，不证无。
+  - **「重新生成并恢复文件」是一条命令**：`/redo <seq> retry-files` 在 Host 里先严格恢复文件、再撤回、再发原文；失败时面板报错、对话与文件都不动、不发新请求。Client 不再读图片字节、不再组 prompt；只有 Host 报“已撤回但新消息未接纳”时，面板才把**文字**放回恢复区（图片字节在这一路径上从未被读取，如实说明）。
+- **仅恢复文件**当前面板显示真实计数与range incomplete详情；反馈行带**显式关闭**按钮，没有 TTL、不自动消失（S05 已实施）。
 - 「之后还有几轮」按**轮**数（`countLaterTurns`），不是数本插件的气泡：goal 轮、通知唤醒的轮没有 `user` 气泡，
   只数气泡会在后接 9 轮 goal 时显示成 0，于是不弹确认直接撤回。
 - **被撤回的那一轮整轮从时间线撤掉**，不是变暗：消息、回答、工具卡、过程行、用量行一起消失。只变暗会让它
   读起来像「又发了一遍」，正是插件要避免的效果。
-- 撤掉靠两层：插件自己的 `user` cell（被遮蔽就渲染空 div），加上挂载后按 `data-chat-turn` 隐藏**整个 Turn**
-  ——回答/工具卡/用量行是官方 cell 渲染的，插件碰不到它们的组件。`MutationObserver` 负责补上晚到的行。
+- **整轮隐藏有一只专门的协调器，挂在 `conversation.input.dock`**（session 级 list 槽；只渲染一个隐藏锚点，用来定位本 Session 的会话包装器）。
+  **不能挂在动作组件里**：那个座位和本轮被撤掉的那一行一起卸载，撤回第一条消息时就一个也不剩，
+  而撤回轮自己的过程行/用量行正是那时要藏的。协调器不认自己的 DOM 子树，而是从
+  `flow.closest('[data-conversation-session]')` 认出本 Session 的 flow（`ConversationContent` 打的那个属性），
+  再把 `hiddenTurns()` / `shadowedCommandKeys()` 交给**同一个**每-flow 观察器（`TURN_MARKS`，引用计数、
+  每flow一只行级observer；发现 observer 每 conversation wrapper 一只且与 revision 无关 —— **S13 已实施**：
+  每个 claim 只摘自己注册的那对 reader，不再有“第二个 reader 不真正加入/释放错 reader”的问题；不新增客户端账本）。`MARKED_FLOWS` 只记"哪些 flow 已被认领"，
+  是 DOM 声明不是会话事实。
 - **只有一个隐藏 effect**（`hiddenTurns()` + 引用计数 `TURN_MARKS`）。`deriveHiddenTurns` 同时覆盖三类轮次：
   被区间覆盖的轮、只装替换的撤回轮（`deriveRetractionTurns`）、以及被 `RETRACT_HOOK` 中止的失败撤回轮
   （它没写替换，只剩一条过程行）。用户自己按停止的轮次**不许**被藏。
@@ -184,7 +261,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `surfaceOp: replace`、turn 边界和 `turn/end` 的取消原因反推（`src/client/intervals.ts`）。刷新后依然撤掉，
   没有 localStorage、没有 TTL。
 - 命令卡是 log-only 事件，seq 落在 replace 区间的**外面**，所以不能用 seq 判断，只能看它撤回的目标。
-- 生成期间按钮置灰：重发不走 queue，避免出现在输入框上方的「排队消息」里。
+- 生成期间按钮置灰；**重生成由 Host 的 `/redo <seq> retry|retry-files` 承接（S06）**，Client 不再调用 `prompt(queue)`；命令结果区分「未改动即拒绝」与「已撤回但新消息未接纳」，后者由面板回填文字。
 - 图片：存的图走 `session.readAttachment` 重新挂成草稿，不再由插件前端弹窗自己编码；文件块仍不可重发。
 
 ## 命令
@@ -197,12 +274,19 @@ npm run typecheck
 node scripts/dump-session.mjs <session.v4.jsonl.zstd>            # 解码会话日志
 node scripts/check-sessions.mjs <会话目录或文件>                  # 用上游 V4 校验器逐份冷读，报第一处坏事件
 node scripts/repair-session.mjs <session.v4.jsonl.zstd>           # 修 turn 号撞车：从第一处错位起整体后移，备份+校验后才写盘
-node scripts/pin-dsh-deps.mjs <dsh> <cordis>                      # 把 devDeps 钉到某个 DSH 版本（复验 engines.dsh 范围用，用完还原 package.json/package-lock.json）
+node scripts/pin-dsh-deps.mjs --target <dsh>                   # 按 scripts/dsh-targets.mjs 的表钉 devDeps（含 React/类型），不动 engines.dsh；用完还原 package.json/package-lock.json
+node scripts/check-contract.mjs                                   # CI 门：engines.dsh 与 devDeps/cordis/React 是否一致
+node scripts/verify-tarball.mjs pack [--out <dir>]                 # 只打一次包并打印 sha256（双环境装的就是这一份）
+node scripts/verify-tarball.mjs record <env> --tarball <tgz>       # 安装时记录该环境装的是哪个文件
+node scripts/verify-tarball.mjs check <env> --tarball <tgz>|--sha   # 比对 SHA，不一致退出 1
+node scripts/check-build.mjs                                      # CI 门：产物零宿主运行时依赖、React 没被内联
+node scripts/store-writer.mjs status [--root <store>]             # 谁持有 store 的 writer.lock（崩溃残留锁先看这里）
+node scripts/store-writer.mjs unlock --token <token> [--yes]      # 人工确认后才移除：活 pid / 别的 host / 不可读记录都拒绝
 node scripts/hidden-turns.mjs <session.v4.jsonl.zstd>             # 用真实日志回放「哪些轮会离开屏幕」
 node scripts/trim-fixture.mjs <session|fixture.json> <fromSeq> <toSeq> <out>  # 裁成 fixture，只保留事件结构字段（27 KB / 256 事件）
 ```
 
-上游源码仍**未安装依赖**；需要跑上游测试时才 `pnpm install`。
+本阶段上游始终只读，不安装其全量依赖。双版本测试依赖只在插件的隔离目录/job准备，高成本安装先说明并确认。
 
 ## 发版（规范化流程，别再用临时 token）
 
@@ -235,6 +319,78 @@ workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置�
 ```
 
 ## 已验证
+
+**2026-12-14 双宿主真机收口（本机 Windows，Node 26，Chrome DevTools MCP，本地 magpie `nexus/gpt-6.1-sol`）**：
+
+- **同一 tarball，两份隔离 profile**：Step 2 产物 `dsh-redo-0.6.2.tgz`（`sha256 b0956b37…f055b5a`）先装 rc.5
+  （官方 `allow-version` 豁免，因为当时 manifest 尚未扩大）再装 rc.1；两版都完成 turnTail 动作、input.dock
+  确认、C2 证据、撤回+恢复与重新生成。Step 3 收口后重新打包最终产物
+  `dsh-redo-0.6.2.tgz`（`sha256 3752a965080bc2620e2d70e37976e92b93ee5e79c226e428ea418b7409bbc8fe`，68 181 bytes），
+  在**全新 rc.5 profile 不加豁免**直接安装成功，rc.1 装同一文件；两边 `verify-tarball check` 均为同一 SHA，
+  `node_modules/dsh-redo/lib/client.js` 与仓库 `lib/client.js` 都是
+  `F41ABF8FD612477DB69263F1EB35550CB7562B04A0DC19F45F2D82AC0C9DD983`。
+- **rc.5（旧宿主）**：`conversation.chat.turnTail` 实际渲染出「重新生成 / 撤回」与消息摘要；官方气泡、时间、复制保留。
+  点「撤回」→ 面板位于 `[data-slot="conversation.input.dock"]`、在 contenteditable 上方 22px，C2 行显示
+  「这一段的文件快照可读：1 个路径有前态（提交时宿主仍会严格预检路径与副本）」；点「撤回并恢复文件」→
+  `.verify/rc5-e2e.txt` 被删除（前态 absent）、原文回填、焦点在编辑器且光标在末尾、整轮 `display:none`，
+  刷新后仍隐藏。日志 35 事件、`check-sessions` 0 refused；`system/message replace 8..22`
+  `src=[8,9,10,11,17,19,22]` 完整覆盖，`turn/end{aborted, hook, dsh-redo/retract}`，撤回轮**零 `request/header`**。
+  再发一轮并点「重新生成」→ 因该轮改过文件走确认 → 「重新生成并恢复文件」一条命令完成恢复、替换与重发；
+  turn 4 内 `system/message replace 39..48` + 新 `user/message` + **一条 `request/header`**，`turn/end{completed}`；
+  日志 72 事件、0 refused。
+- **rc.1（当前宿主）**：同样渲染 turnTail 与 input.dock（面板距编辑器 22px、C2 显示 1 个路径有前态）。
+  撤回+恢复后 `.verify/rc1-e2e.txt` 删除、原文回填、光标末尾、刷新后仍隐藏；日志 35 事件、0 refused、
+  `replace 8..21 src=[8,9,10,11,16,18,21]`、撤回轮零 `request/header`。无文件改动的一轮点「重新生成」→
+  **无确认框直接重发**；turn 4 内 `replace 40..44` + `replace 39..39` + 新消息 + **一条 `request/header`**，
+  `turn/end{completed}`；日志 61 事件、0 refused。
+- **Console**：交互全程 0 `error`；每次首次进入会话会出现 1 条既有 `warn`（Chat 尚未装配时
+  `shadowedCommandKeys` 的诊断），刷新后不再出现，command 卡实际仍被隐藏。未把它当作错误。
+- **清理**：两轮隔离宿主均停止，3080 端口释放；强停后的 `writer.lock` 用
+  `node scripts/store-writer.mjs unlock --token … --root … --yes` 按死 pid 清理；没有改 `redo-test`/`desktop`
+  profile，没有 commit/tag/push/发布。
+
+**2026-12-14 自动化（本机 Windows，Node 26，DSH 0.3.0-rc.1 根图）**：`npm run typecheck`、`npm test`
+（321 项 / 320 通过 / 1 跳过）、`npm run build`、`node scripts/check-build.mjs`、`node scripts/check-contract.mjs`
+全部退出 0；契约门现在读到 `dsh 0.2.2-rc.5 || 0.3.0-rc.1`。新增回归覆盖 turnTail 的 1 条/多条用户消息、
+goal 轮 0 条、steering/context/hidden/synthetic 排除、按 owner Turn 取节点，以及 `owner.seq` 绝不作为撤回 target。
+失败/无回答轮由上游 `TurnTailNodeView` 在 `closing === null` 时仍渲染 tail 保证（源码核对），插件座位不读取
+assistant 数据，因此没有额外兜底路径；本轮新增回归不声称覆盖该宿主行为。
+
+**2026-12-13 前一轮收口自动化（历史记录，不是本轮重跑）**：Node26.14.0/DSH0.3.0-rc.1的233项（232通过、1跳过）以及typecheck/build/契约脚本退出0已记录，但不能证明新台账全部满足。真实loop确实用了生产Context/TestKit/Session/Agent/commands及离线Adapter；其apply直调绕过inject。wiring实际是fakeCtx，不是完整真实Cordis激活。C2当前未接线，但两版共有官方index-inject/global + Session文件Remote，插件可自行实施；“只能猜路径/manifest/projection”的旧结论撤销。其余恢复payload/coverage/句柄/生命周期缺口与未验证项统一见[主计划S01–S16](<docs/plans/2026-12-13-single-plugin-dual-host.md>)；真机/像素/Lexical/语言fallback/Node24与CI仍无证据。
+
+**2026-12-13 首轮适配历史基线（先于收口；本机 Windows，Node 26，DSH `0.3.0-rc.1` / cordis `4.2.0` / React 19.3.1）**：
+
+- `npm run typecheck`、`node --test --test-timeout=60000 "test/*.test.ts" "test/*.test.mjs"`、
+  `npm run build`、`node scripts/check-contract.mjs`、`node scripts/check-build.mjs` **全部退出 0**。
+  自动化 **185 项 / 184 通过 / 0 失败 / 1 跳过**（原有 Windows 符号链接用例）。跳过项之外没有弱化断言。
+- **P1 先复现再修**：`test/support/fake-loop.ts` 补上 0.3.0-rc.1 的 claim 语义（`step/start` 结算、
+  `turn/end` 前 `returnClaims()`、`cancel(keepInbox:false)` 置 `claimDiscarded`、`inbox.remove`），
+  由此三条用例先红（`a retraction that failed before its step leaves no sentinel queued` 报
+  `actual: ['redo-retract']`；后面两条连带失败），修复后全绿。
+- **真实 loop 接线**（`test/real-loop.test.ts`，生产 `ReactLoopAgent` + 真实 Session/Inbox/commands，
+  只有模型 adapter 是替身）：成功撤回写在 loop 自己的 turn 2 里、`surfaceOp` 覆盖 target→surface 尾、
+  `turn/end` 是 `aborted/hook/dsh-redo/retract`、**adapter 调用次数保持 1（零模型请求）**；
+  同一份日志过 `assertReleasedV4Relationships`；**装配失败时哨兵不残留**且恢复后的下一条 prompt 只消费
+  用户那条消息（`['user','user']`，adapter 调用 2 次）。
+- `nodes.size` 修好后**先红后绿**：补装 `@deepseek-ai/dsh-client-store` 与 `dsh-client-ui-primitives` 让
+  `ObservableSnapshot` 不再因 `skipLibCheck` 退化成 `any`，`tsc` 立刻报
+  `src/client/index.tsx: Property 'size' does not exist on type 'ChatNodeStore'`；改成一次 `nodes.values()`
+  取数组按 length 判空后通过，DOM 替身也从 `Map` 换成只有 `values()` 的精确 face。
+- exec-host：`test/wiring.test.ts` 用本地同名文件做陷阱，断言 `processPath` 调用次数为 **0**、
+  索引落成 `unrestorable: [{path:'/srv/app/shared.txt', reason:'exec-host'}]`、`restoreSnapshot` 只报 skip
+  且本地文件字节未变。
+- 三态文件证据：`test/intervals.test.ts` 覆盖 `changed` / `none`（没跑过 tool）/ `unknown`（跑了 tool 无卡片、
+  分页缺 `turn/start`、target 不在窗口）/ 被更早撤回的轮不参与；`test/client-hidden-rows.test.mjs` 断言
+  `unknown` 仍给四键并显示 `restore.maybe`、`none` 仍一键直发。
+- **P5 user-actions 迁移（2026-12-13 已实施；2026-12-14 N5 已由 turnTail/input.dock 取代）**：整行 `conversation.chat.node` `user` cell 覆盖已删除，改为在
+  `conversation.chat.user-actions` 追加 `id: 'redo-actions'` 一格；隐藏协调器移到
+  `conversation.composer.dock`。DOM 测试同时渲染两个座位（`RedoUserActions` + `RedoVisibility`），
+  并断言：流里**不再有** `action.copy`（只剩两个动作，复制/时间是官方的）；撤回后整轮隐藏仍生效；
+  一个座位卸载不会撤掉另一个座位的标记（`MARKED_FLOWS` 引用计数）；一条 flow 只起**一个** observer
+  （`live observers=1`，StrictMode 双调用下 `full-flow queries: mount=2` 之后为 0）。
+- **未验证（历史口径，2026-12-14 已补两版 GUI 真机）**：当时的新版 GUI 真机、`agent/disposed` 与新 claim 语义的交叉路径、
+  真实 GUI 里与官方复制/第三方 user-actions 的**实际并排渲染**；N5 之后官方 user row 不再承载本插件动作，
+  第三方内容保留由 DOM 结构保证，仍无专门的第三方插件并排真机样本。
 
 **2026-12-10 性能优化后**：自动化 `npm test` 173 项（即时撤回与宿主不变式 14 / 区间推导与后续轮数 25 /
 隐藏轮次规则 16 / 撤回+恢复路径 9 / 快照与还原 15 / 捕获分配与并发变化 13 / 保留策略 12 / 钩子接线 2 /

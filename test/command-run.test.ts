@@ -28,12 +28,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { apply } from '../src/index.ts'
 import { classifyCommandRun, commandRunText } from '../src/client/command-run.ts'
 import { parseRestoreSummary } from '../src/protocol.ts'
-import { TurnCapture } from '../src/record.ts'
+import { TurnCapture, whenRecorded } from '../src/record.ts'
 import type { StoreConfig } from '../src/snapshot.ts'
 import {
   createFakeContext, createLoop, runRedo, StubSession,
   type StubEvent,
 } from './support/fake-loop.ts'
+import { coverage, OBSERVED } from './support/coverage.ts'
 
 // ---------------------------------------------------------------------------
 // The mapping itself
@@ -104,6 +105,21 @@ function storedLog(): StubEvent[] {
   return events
 }
 
+/**
+ * Let the store's queued index writes settle, then remove the fixture home.
+ *
+ * A `turn/end` schedules its Turn index on the Session's write chain without
+ * blocking the log, so a teardown that removes the directory immediately can race
+ * a `mkdir` and fail with `EBUSY`. This was a real flake (roughly one run in ten);
+ * the production reader waits with the same call before it reads the range.
+ *
+ * @param root - fixture temp home.
+ */
+async function settleThenRemove(root: string): Promise<void> {
+  await whenRecorded('session-command')
+  await rm(root, { recursive: true, force: true })
+}
+
 /** Install the plugin over one temp home and a loop over a fresh session. */
 function harness(root: string) {
   const services = new Map<string, unknown>([
@@ -132,7 +148,7 @@ test("the plugin's own refusal never reaches the composer as success", async () 
     assert.equal(verdict.ok, false, 'a refusal must never refill the composer')
     assert.equal(verdict.ok === false && verdict.message, result.text)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await settleThenRemove(root)
   }
 })
 
@@ -148,7 +164,7 @@ test('a legal target settles as success and reports the replacement', async () =
     assert.equal(typeof result.sourceEventSeq, 'number')
     assert.equal(session.events[result.sourceEventSeq as number]?.type, 'system/message')
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await settleThenRemove(root)
   }
 })
 
@@ -161,7 +177,7 @@ test('a restore-only run reports counts the client can read', async () => {
     const capture = new TurnCapture(config, 'session-command', 1, () => {})
     capture.capture(file)
     await capture.settled()
-    await capture.close()
+    await capture.close(OBSERVED)
     await writeFile(file, 'written by turn 1')
     const { commands, loop } = harness(root)
     const before = loop.session.events.length
@@ -174,7 +190,7 @@ test('a restore-only run reports counts the client can read', async () => {
     })
     assert.deepEqual(loop.session.events.slice(before), [], 'restore-only must not touch the log')
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await settleThenRemove(root)
   }
 })
 
@@ -193,6 +209,6 @@ test('a refused restore keeps the host reason intact', async () => {
     assert.equal(verdict.ok === false && verdict.code, 'rejected')
     assert.equal(verdict.ok === false && verdict.message, result.text)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await settleThenRemove(root)
   }
 })

@@ -9,6 +9,350 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1` (one plugin version, one tarball, no host-version branches).
+
+### Compact, native-aligned UI & clean console
+
+- **Minimal confirmation bar aligned to the composer card.** `RedoOperationPanel` in `conversation.input.dock`
+  now matches the host composer width (`--dsh-composer-card-max-width` / `--dsh-composer-side-clearance`),
+  replaces the 3-bullet disclaimer list and secondary link row with a single plain-language file-status
+  clause, puts all choices on one action row (`Retract & restore files` / `Conversation only` /
+  `Restore files only` / right-aligned `Cancel`), and shows a single-line message quote only when retracting
+  an earlier turn. Plain-text retractions collapse to one compact inline row.
+- **No repeated prompt on single-message Turn tails.** `conversation.chat.turnTail` renders only two compact
+  icon+label buttons (`Regenerate`, `Retract`) when a Turn has one direct human message, reserving numbered
+  summaries for multi-message Turns.
+- **No false `Conversation is not assembled` warning on brand-new sessions.** `warnUnassembled` now ignores
+  sessions whose event window only holds startup metadata (`permission/preset`, `sandbox/mode`,
+  `approval/policy`, `session/end-seed`) and no conversation events yet; verified at 0 console errors and 0
+  warnings on both `0.3.0-rc.1` and `0.2.2-rc.5`.
+
+### One artifact, two hosts (2026-12-14)
+
+- **The common seats replace the version-specific UI.** The browser half now appends its actions through
+  `conversation.chat.turnTail` and renders the confirmation/recovery panel plus the hidden visibility
+  coordinator in `conversation.input.dock`. Both seats exist in `0.2.2-rc.5` and `0.3.0-rc.1`; the old
+  `conversation.chat.user-actions` / `conversation.composer.dock` registrations are gone, so the same
+  artifact no longer depends on a seat one supported host lacks. The official user bubble, clock, copy,
+  `user.before` chain and third-party user actions are untouched.
+- **A Turn tail names messages, never the tail-closing seq.** The seat reads the Turn's direct human messages
+  from the host Chat location index (`kind: 'user'`, durable id and seq), so a goal round renders nothing,
+  a failed/unanswered Turn still exposes its message's actions (the host renders a turn-tail on
+  `turn/end`), and a Turn with several human messages lists each with its own action row. `owner.seq`
+  (the tail-closing seq: a settled assistant message's seq when one exists, otherwise the tail node's) is
+  never the user message's seq and is never used as a retraction target. Regression tests cover
+  0/1/many messages, the owner Turn selection, steering/context/hidden/synthetic nodes, the closing seq,
+  and the one-operation-at-a-time rule.
+- **The same tarball runs on both hosts.** The Step-2 build of `dsh-redo-0.6.2.tgz` was installed in
+  isolated `0.2.2-rc.5` and `0.3.0-rc.1` profiles. Both rendered the Turn-tail actions, opened the
+  `input.dock` confirmation with C2 evidence, retracted and restored a file (text back in the composer,
+  caret at the end), kept the Turn hidden across reloads, and regenerated through one Host command with
+  one model request in the completed new Turn. rc.5 needed the official `allow-version` exemption because
+  the manifest had not been widened yet. After the explicit `readAttachment` byte copy and the contract
+  change, the final tarball was installed in **fresh** profiles on both hosts; rc.5 needed **no**
+  exemption, both profiles recorded the same digest, both pages loaded the client bundle and the C2 boot
+  row, and the installed `lib/client.js` matches the repository bundle byte-for-byte. The final artifact
+  differs from the Step-2 build only in that byte copy, so the full interaction loop was not repeated on
+  it; the isolated load checks were.
+- **The contract is now the verified exact union.** `0.2.2-rc.5` is `verified` in the target table, and
+  `engines.dsh` is `0.2.2-rc.5 || 0.3.0-rc.1`. The manifest test now refuses an undeclared exact version
+  and a range, and accepts only the verified union.
+
+### Host activation and build gates (working tree, S14 preparation)
+
+- **Real Cordis activation, not a hand-written context.** `test/activation.test.ts` loads the plugin into the
+  vendored `@deepseek-ai/cordis`: services are registered with `ctx.reflect.provide`, the plugin is loaded
+  with `ctx.plugin({ name, apply, inject })`, and the assertions are about what the process did — the fiber
+  reaches ACTIVE, the startup row arrives through a real `ctx.emit('webserver/index-inject', …)` (owner gets
+  the store root, a non-owner gets `null`), the writer lock names this pid, and disposal releases it and
+  leaves the fiber DISPOSED. A second activation on the same home activates as a **reader** and cannot remove
+  the first instance's lock. Two failure classes were re-injected to prove the test can see them: adding an
+  `inject` name nobody provides leaves the fiber pending (both tests red), and skipping the lock release makes
+  disposal leak it (red). The activation test also captures the command definition the plugin registers and
+  types it as the host's own `CommandDefinition`: exactly one registration, the discovery text and input hint
+  it ships, and a malformed invocation answered with a `{kind:'error'}` result instead of a throw. Renaming
+  the command and turning that refusal into a throw each turned the test red.
+
+- **The shipped bundles are checked for the C2 contract, not just for imports.** `scripts/check-build.mjs`
+  now also asserts that `lib/index.js` still registers `webserver/index-inject` and mentions
+  `__DSH_REDO_BOOT__`, that `lib/client.js` reads that global, and that the browser half imports no `node:`
+  builtin. Each of the three was verified by breaking the built file on purpose: dropping the event name,
+  renaming the global, and appending `import('node:path')` each made the gate exit 1 with its own message.
+  This matters because a tree-shaken or mis-routed bundle would otherwise look healthy — the row simply
+  would never be published, or the page's evidence would always be `unknown`.
+
+### Compatibility contract (working tree, S01)
+
+- **The dual-target table is the single source for the manifest, the pins and CI (S01, table half).**
+  `scripts/dsh-targets.mjs` lists each host target with the cordis/React graph that release fixes, and marks it
+  `verified` only when the same tarball has been loaded in that graph. `engines.dsh` must name exactly the
+  verified set — one exact version or an exact union — and every `@deepseek-ai/*` dev dependency is pinned to the
+  root target. A candidate can never be declared by editing the manifest alone, and a range is refused (DSH
+  evaluates ranges with `includePrerelease`, so a range would admit releases nobody ran). The rule now runs both
+  as the CI gate and inside `npm test`, from one function. `scripts/pin-dsh-deps.mjs --target <dsh>` reads the same
+  table, so a pin cannot invent a cordis/React combination the table does not name, and it no longer rewrites
+  `engines.dsh` — a local experiment must not edit the claim the package ships. The CI compatibility matrix is
+  generated from the table too, and a `candidate` row runs with `continue-on-error` so a failure there is
+  evidence, not a release blocker.
+- **The candidate graph is missing a package, and the table says so.** Registry metadata (no install) shows
+  `@deepseek-ai/dsh-session-store` has no `0.2.2-rc.*` release at all — its published versions jump from
+  `0.0.0-stage` to `0.2.3-alpha.4` — so a 0.2.2-rc.5 dev-dependency graph that included it could not install.
+  The row now lists it in `omit` with the reason, and `pinManifest` removes it (one named package, not a
+  quietly thinner graph: the other 20 `@deepseek-ai/dsh*` pins move to the target). This plugin imports
+  nothing from that package, so nothing is being hidden — and pinning another version would have been a mixed
+  graph pretending to be one release.
+
+> These entries describe the working tree, not a published release. The first hardening implementation
+> has historical green tests, but remaining recovery, index coverage and real activation gaps are tracked
+> in the [single-plugin / dual-host plan](<docs/plans/2026-12-13-single-plugin-dual-host.md>).
+> **One plugin version and the same tarball support both host targets**, with common public UI seats and a
+> plugin-owned C2 bootstrap/read path. The manifest now names the verified exact union, and the same tarball
+> was loaded and exercised in both hosts on 2026-12-14. Pixel/Lexical, Node 24 and POSIX remain unverified.
+
+### Snapshot index integrity and recovery hand-off (working tree, 2026-12-13)
+
+- **An index is now parsed by one shared, strict decoder (S08).** `src/index-format.ts` is pure (no Node
+  builtin, no host import) so the host and the browser half read the same files with the same rules: a
+  copy digest must be 64 lowercase hex characters, a `size` must be a bounded integer, an entry path must
+  be absolute, duplicate paths are rejected, and a half-written `coverage` record is not adopted. A
+  malformed index is `corrupt` — never "this Turn changed nothing".
+- **Reading a copy verifies that it is what its index says (S08).** `readCopy` opens the object, requires a
+  regular file, requires the announced size, reads at most it, and recomputes SHA-256. A mismatch is
+  reported as `bad-copy` in the restore report and the file is left alone, instead of writing bytes that
+  never belonged there. A digest that is not an address is refused before any path is built.
+- **A sweep no longer deletes copies an unreadable index might reference (S08).** If a surviving index
+  cannot be read, the copy phase is skipped for that store and reported as `unreadableIndexes`; the next
+  healthy sweep collects them. A failed index write also removes its own temporary file.
+- **Every Turn's index states what its tools could change (S09).** The record carries `coverage`
+  (`observedFromStart`, `opaqueTools`, `selfRestored`, `lateWrites`), and completeness is decided from
+  that fact for records with or without entries. A Turn that edited files through a file tool **and**
+  ran a tool that showed no `fs` activity (a shell command, a spawn-backed search) is now honestly
+  `unknown` and names the tool, instead of passing as a complete restore. An execution is bound to the
+  Turn that started it, so a tool that finishes late is not credited to the next Turn.
+- **Closing a Turn and downgrading it share one write chain (S10).** The close is queued synchronously
+  when the Turn ends — before it waits for its captures — so a range read either waits for the index or
+  sees it. The late-write downgrade re-reads the record **inside** that chain, so a queued publish can no
+  longer overwrite it, and a capture that arrives after sealing is counted and makes the record
+  `lateWrites` instead of being silently dropped.
+- **A recovery payload is tied to a stated phase, not to "did the message carry images" (S03).** A
+  failure says whether the message had already left the log; a pure-text retraction whose re-send failed
+  keeps its text, an unreadable image before the permanent step hands nothing back, and a throw from the
+  prompt is treated like a rejection.
+- **Adoption is guarded by a composer CAS (S04).** Automatic adoption requires the same Session
+  generation, a plain composer phase, the same `draftRev` and the same attachment set as the
+  confirmation; an edit that was later cleared does not re-earn the right to overwrite. Drafts are
+  created once per payload and reused on a retry, and a composer that did not take the text keeps the
+  payload with an explicit reason instead of reporting success.
+- **The Session operation state machine no longer lets a new action drop unhandled content (S05).** A
+  pending recovery blocks a new confirmation; the panel renders a block-level busy placeholder while an
+  action runs and gives every feedback line an explicit close, with no timer.
+- **Restores are bound to the file they planned (S07).** A plan records the last component's `dev` + `ino`,
+  so a same-named file that appeared after the pre-flight is reported as a conflict instead of being
+  overwritten — even when its bytes happen to match. Existing files are opened **without** truncation,
+  the identity is re-read through that same handle, the conflict decision reads the current bytes through
+  it, and the write truncates and writes through it; a path the plan recorded as absent is created
+  exclusively, so a file somebody re-created is never replaced. Deletion still re-verifies the parent
+  chain and the target identity.
+- **A command settles on its own turn, and a cancelled pass keeps its report (S11).** The command races
+  its outcome against **this** turn's `turn/end` (or disposal) instead of waiting for global idleness,
+  with only a bounded one-macrotask drain so a fresh click does not read "still answering". A restored
+  turn that a user message or goal round runs next can no longer hold the command. Cancellation during
+  the apply stops the pass and returns the counts it reached (`stopped: 'cancelled'`) instead of throwing
+  them away, and the retraction hook refuses to write a replacement over a partial or cancelled restore.
+- **Regeneration is the Host's own mode, not a client prompt (S06).** `/redo <seq> retry` and
+  `/redo <seq> retry-files` retract and then send the target's own durable content: the Host reads the
+  message back from the log, mints a new message id, writes the replacement from the loop's request hook
+  and lets the turn finish, so the regeneration is exactly **one** model request. The client no longer
+  calls `prompt(..., 'queue')`, no longer base64-encodes images over the wire, no longer mints a
+  `redo:`-prefixed request id, and no longer needs a local `running` check to decide queue semantics.
+  The command distinguishes "refused before anything changed" from "rewound but the new message was not
+  admitted": in the second case it returns a fixed marker line and the panel hands the original text back
+  (the bytes were never read here, so the payload is text-only and says so).
+- **One store, one writer process (S12).** Acquisition is an exclusive create of `writer.lock` inside the
+  store root, so the filesystem decides the winner; a process that finds it held — or that cannot create
+  it for any other reason (permissions, an unsupported filesystem) — is a **reader**: it captures
+  nothing, publishes no index, sweeps nothing, and refuses every file restore with a message naming the
+  owner, instead of racing another Host's sweep. Release compares its own token and never removes
+  somebody else's lock, and it waits for queued index writes first. A lock left by a crashed Host is
+  reclaimed only by `scripts/store-writer.mjs` (`status` / `unlock --token`), which refuses a live pid, a
+  different host, or an unreadable record. No TTL, no heartbeat, no second writer.
+- **Claims, readers and discovery are paired (S13).** Each coordinator now registers its own reader pair
+  on each flow it marks, so a second mount (or a re-render with new reader identities) is actually
+  observed instead of only refreshing the first mount's readers — and a release removes exactly what that
+  claim installed, which is what stops one coordinator unpicking another's marks. Flow discovery is **one
+  observer per conversation wrapper**, retained independently of the table revision (it used to be one
+  per coordinator, recreated on every revision), and the flow search starts at that wrapper instead of
+  `document`. A coordinator outside a conversation wrapper no longer marks anything, because a dock that
+  is not inside a Session's conversation cannot own its flows.
+- **The page learns the store root from the Host, and the index evidence engine reads it (S02, first half).**
+  The Host pushes one `global` row into the official `webserver/index-inject` table: `__DSH_REDO_BOOT__`
+  carries `{schema: 1, snapshotRoot, pathSeparator}` for the **owner** page only, and `null` for any other
+  peer or a Host without a home — no credentials, no profile configuration, no index content, and no
+  authorization implied (every read still goes through the Session's own ACL). `parseBootInfo` refuses
+  anything off-format or non-absolute rather than trusting a partially right value.
+  `src/client/index-evidence.ts` turns one Session file-read channel into index evidence with the Host's own
+  decoder and completeness rule: at most 128 indexes, 1 MiB each, 8 MiB total, 4 concurrent reads, 8 s, one
+  `AbortController` per confirmation, page-offset continuity checked, and four answers (`available`,
+  `partial`, `no-snapshot` with a plain/tools reason, `unknown`). A refused read, a moved file, a budget or
+  a deadline answers `unknown` — never "there are no snapshots".
+- **The page's read path is wired to those two pieces (S02, still not displayed).** `src/client/index-source.ts`
+  reads `__DSH_REDO_BOOT__` through `parseBootInfo`, joins a store-relative address with the separator the
+  Host reported, and turns the client's Session-scoped `workspaceFiles` service into the page reader: one
+  `scopeOf` per query, byte windows through `readBytes`, `workspace-file/not-found` as `missing`, every
+  other refusal as `denied` with its reason. The service is looked up defensively instead of injected —
+  a required `inject` entry would keep the whole client plugin pending in a composition without it — so a
+  page that has no root or no service gets a reader that refuses every file, which the engine reports as
+  `unknown`. The confirmation panel does not show this evidence yet.
+- **The two halves of C2 are now tested where they meet.** `test/index-c2.test.ts` has the Host's own
+  `TurnCapture` write a real index under a real store root, then has `queryIndexEvidence` read it back
+  through `makeReadPage`: the page addresses the file the Host wrote, pages it a byte at a time, and answers
+  `available` with one candidate. A store root the page was not given answers `unknown` (never "no
+  snapshots"), a valid retention boundary answers `swept` with the retention reason, the Session scope is
+  authorized once per query, and two Sessions in one store never see each other. The fake file service now
+  enforces the Session scope the way the Remote does, so forcing one Session's scope onto another's path
+  turns that test red instead of passing silently. Two behaviours were pinned while writing it: a swept span
+  with nothing left to restore answers `unknown` rather than "nothing changed", and the read path's
+  missing-file contract is the Remote's coded error (`workspace-file/not-found`), not a bare `ENOENT`.
+- **One index can be larger than one page, and the page loop is what reads it.** A 1500-entry index reads
+  identically through a 256 KiB page and through 4 KiB pages (paging spends the budget, it never decides
+  correctness), while a total-bytes budget below the file's size answers `unknown` instead of decoding a
+  truncated record. Two queries over one Session run side by side: the overlapping span reports distinct
+  paths, not entries. Stopping the page loop after its first page turns the first case red.
+- **Cancelling a confirmation also clears its evidence.** `SessionOperations.cancel()` cleared `pending` but
+  left the published `evidence` in the snapshot, so a closed confirmation's span could still be read by
+  anything that renders without a pending action. The rule "evidence describes the span it was asked for"
+  now lives at the mouth of the store (`open`/`cancel`/`attachEvidence`), and four direct tests pin it: the
+  open confirmation receives it, a replaced one does not, a late answer after cancel cannot resurrect it, and
+  a new confirmation starts empty. Restoring the old `cancel()` turns one of them red.
+- **A transport that serves empty pages cannot hang the query.** The page loop already stopped on a page that
+  returns no bytes without reaching EOF; that guard was only in the implementation, so a test now pins it:
+  a reader that answers one real page and then empty non-EOF pages must end the query as `unknown`
+  ("served an empty page before EOF") instead of requesting the same offset forever. The assertion is a race
+  against a 2 s timer, so a regression shows up as a failing test rather than a hung suite. Its wording was
+  mutated to prove the assertion is live; the guard itself is not mutated on purpose — removing it spins the
+  loop, which is the failure the test exists to catch.
+- **A cancelled query says it was cancelled.** The first abort test found a real wart: aborting while the
+  retention boundary was being read reported "the retention boundary could not be read (This operation was
+  aborted)" — blaming a file the read never finished. The engine now answers `unknown` with "the query was
+  cancelled" whenever the signal is aborted, whether the cancel lands on the boundary or on an index page.
+  Both paths are pinned, together with "no page is requested after the abort" and "a fresh query on the same
+  store still answers `available`". Removing that check turns the test red.
+- **The confirmation panel shows what the page read (S02 complete).** Opening a confirmation starts **one**
+  evidence query with its own `AbortController`; a second confirmation, a cancel, or running the action
+  aborts it, and a late answer for a replaced confirmation is dropped. The panel adds one line: how many
+  paths have a captured pre-state (`available`), that the evidence covers only part of the span
+  (`partial`), or that the page cannot confirm it (`unknown`) — each phrased as evidence, not as a restore
+  promise, and a `no-snapshot` span adds nothing because the file-evidence line already says it. A span the
+  window cannot name answers `unknown` instead of borrowing the message seq as a Turn.
+
+### First hardening implementation (2026-12-13; remaining acceptance tracked separately)
+
+- **One destructive operation per agent, claimed before the first `await` (R1).** Retract,
+  retract-with-restore and restore-only now share one agent-level operation token; a second click is
+  refused explicitly instead of queuing behind a registration the first click is about to overwrite.
+  The token is released by compare-and-delete, so a late cleanup cannot drop a newer operation, and
+  queue cleanup removes only this run's own message id — a user's queued prompt or steering is never
+  cleared. Every fact the synchronous prologue granted is re-read after the read-only pass and before
+  the wake is queued. Restore-only runs on the public `Agent.runMaintenance` boundary, so it cannot
+  interleave with a Turn and still opens no turn.
+- **A legal request listener that returns without `next()` no longer bypasses the retraction (R2).**
+  `agent/request` is registered with `{ prepend: true }` and continues the chain itself; whether the
+  downstream returns a config, skips the chain, or throws, the replacement is written, the turn is
+  cancelled, and the command is settled. Real-loop evidence counts adapter calls directly: the
+  sentinel never lands, no request header is written, and no `agent/error` appears.
+- **A retraction can no longer write through a parent junction or symlink (R3).** Pre-flight checks
+  the whole directory chain, the plan carries each directory's `dev`+`ino` identity, and the apply
+  step re-verifies immediately before each write or delete — including `absent` removals. Node has no
+  `openat`, so the residual verification-to-write window is documented rather than claimed away.
+- **A recycled or unprovable snapshot range can no longer pass as a complete strict restore (R4).**
+  Every closed Turn now writes an index (an empty record still records whether the Turn ran a tool),
+  and retention persists a session boundary atomically **before** deleting any index. A ranged read
+  reports `complete` / `swept` / `unknown` / `corrupt`; strict restore refuses with zero file writes,
+  zero replacement and zero new turns when completeness cannot be proved, and loose restore reports
+  `range incomplete: …` instead of a clean count line. Older indexes stay readable, and their missing
+  fields read as unknown — never as "unchanged".
+- **A batch that carries a user message is never authored by this plugin.** When a retraction's
+  wake shares a batch with what the user sent, the internal sentinel is removed from the batch **in
+  place** and the pre-step chain continues, so the loop's default decision (runtime-context assembly)
+  and every later `agent/pre-step` listener still run. Returning an `enter` decision there would
+  have made this plugin the author of a user's turn and silently disabled context/policy/gate
+  listeners registered after it.
+- **"No tool ran, so nothing changed" is only claimed for a Turn the plugin actually watched.** Tool
+  activity is now recorded from `tools/pre-execute` against the Session's own `turn/start`/`turn/end`
+  boundaries instead of this plugin's pre-step, an unobserved Turn is recorded as `unknown` rather
+  than `false`, and a write that arrives after its Turn closed downgrades that record to `unknown`
+  instead of vanishing into a capture that would never be published. A Turn whose own retraction wrote
+  files through its restore is recorded as `unknown` too: those writes never pass the capture hooks, so
+  a wider later retraction must not certify them as absent.
+- **A closing capture is protected until its index is published (R5).** Captures move from `open` to
+  `closing` synchronously and leave `closing` only when the index write settles, so no sweep can see a
+  copy that is neither open nor closing nor named on disk. Object writes, index publication and sweeps
+  share an in-process store lock, a failed close releases protection and reports, and cross-process
+  sharing of one `$DSH_HOME` remains unimplemented and documented.
+- **A composer recovery panel now survives the message row (R6); the remaining draft-CAS and text-only/error recovery gaps are tracked in S03–S05.**
+  Confirmation, file choices, errors and the recovery payload moved to a block-level panel on
+  `conversation.composer.dock`; the message row only opens it. Recovered text and images are adopted
+  only when the composer was empty at confirmation time and still is — a draft typed meanwhile gets an
+  explicit "adopt recovered content" choice. Adoption is one path (focus → draft → attachments), the
+  attachment admission result is checked, and a refusal keeps the payload.
+- **Retain/release are paired and a rebuilt flow is discovered (R7, R8).** Table revisions refresh
+  marks without adding claims, so the last unmount really removes every mark; a conversation-root
+  observer claims flows that a view switch rebuilds even when the log does not change.
+- **Destructive commits re-verify after every await (R10).** Target, Session binding generation,
+  running flag and the confirmed span are re-read after image reads and before the send; a moved span
+  refreshes the confirmation instead of retracting a different one, and a Turn that started meanwhile
+  is never silently queued behind.
+
+### Changed
+
+- **The confirmation is a block-level panel, not part of the 28px icon row (R9).** The official
+  action row is a fixed-height icon strip whose reveal is hover-gated, so multi-line copy and three
+  file choices now render in the composer dock: primary group (cancel / retract or regenerate /
+  retract-and-restore) plus one secondary "restore files only" entry, with the terminal/exec-host
+  limitation stated once.
+- **The seats use the locale function the slot provides (C1).** The hand-written `zh`/`en` formatter
+  and its stale comment are gone; dictionaries are still registered under the `redo` namespace and
+  seats declare `locale: 'redo'`, so fallback and locale switching belong to the host.
+- **The compatibility contract is one exact release: `engines.dsh: "0.3.0-rc.1"`.** It was
+  `>=0.2.2-rc.1 <0.3.0`, which — under DSH's prerelease-aware evaluation — also admitted
+  `0.3.0-rc.1` while CI only ever installed the old lower bound. `0.3.0-rc.1` is now the only accepted
+  host, no later rc is auto-admitted, and adding a release means adding a row to
+  `scripts/check-contract.mjs` and moving the pins together.
+- Type-check target moved to DSH `0.3.0-rc.1`, cordis `4.2.0`, React/React DOM `19.3.1` and
+  `@types/react` 19. `scripts/pin-dsh-deps.mjs` pins the browser runtime too, because the client half
+  renders into DSH's own React.
+- CI: the `compatibility` matrix is replaced by a `contract` job that fails on drift between
+  `engines.dsh` and the pins, plus a post-build `scripts/check-build.mjs` gate for the out-of-tree rule.
+
+### Added
+
+- **Writes on a non-local execution host are refused and reported instead of silently ignored.** A
+  file tool bound to an exec host writes *that* host's files, so the plugin never asks the local `fs`
+  to name the target. The refusal is stored with the Turn: strict retraction refuses the span up
+  front, loose `restore` reports it as skipped, and a mixed local/non-local span cannot pass as a
+  complete restore.
+- `scripts/check-contract.mjs` and `scripts/check-build.mjs`.
+- `test/real-loop.test.ts`: production agent loop, real Session/Inbox/commands, offline adapter.
+
+### Removed
+
+- The `conversation.chat.node` `user` cell override, its bubble/clock/copy layout, its
+  `copyText`/`clockLabel`/`CopyIcon`/`CheckIcon` helpers, the row-level CSS and the row-anchored
+  hiding effects. Copy and the clock are the host's again.
+- The hand-written locale formatter, the row-local confirmation/error markup and the `draftIds`
+  return path that staged drafts before the user adopted them.
+
+### Unimplemented / downgraded (explicit)
+
+- **C2 is not wired yet, but its plugin-only design is now established.** Both targets support the official peer-scoped index-injection/global row and session-authorized workspaceFiles reads. The plugin can publish only its actual store root to an owner page and read the same index/boundary without a workspace manifest, custom RPC, guessed home, or session projection. The Client reports index evidence, not the Host restore plan. Unknown remains the explicit permission/connection/read-budget downgrade; see the single-plugin plan.
+- **Cross-process consistency** for one `$DSH_HOME` shared by two Host processes is not implemented;
+  the store lock is in-process only.
+- **No fsync/durability guarantee**: `whenIdle()` proves the loop is at rest, not that bytes reached
+  the disk.
+
+
 ## [0.6.2] - 2026-12-10
 
 Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); `engines.dsh` unchanged.
@@ -136,14 +480,14 @@ Built against DSH `0.2.2-rc.2` (cordis `4.1.0`); audited against `0.2.2-rc.5` an
   independent settings, both overridable from the profile's `redo` entry — the same way every DSH plugin
   takes configuration:
 
-  ```yaml
+  `yaml
   - id: redo
     name: dsh-redo
     config:
       keepTurns: 100        # turns per Session whose snapshot survives (default 100)
       keepDays: 30          # days after a Session's last write (default 30)
       maxFileBytes: 2097152 # byte cap on one stored copy (default 2 MiB)
-  ```
+  `
 
   The defaults match Claude Code's `/rewind`, which keeps the 100 most recent checkpoints and cleans up
   after about 30 days. A sweep runs once at load and once per closed Turn, off the write path — deleting an
@@ -443,7 +787,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.5.0...v0.6.0

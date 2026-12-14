@@ -1,0 +1,481 @@
+/**
+ * The host half wired into the **real** loop.
+ *
+ * Every other host test drives `test/support/fake-loop.ts`, which reproduces the
+ * loop's side of the contract as it was read from `agent-loop`. That stub is the
+ * right vehicle for races a real driver will not stage on demand, but it cannot
+ * by itself show that this plugin still fits the host it ships against: it is
+ * the plugin's own reading of the loop, and a misreading would agree with
+ * itself.
+ *
+ * So this file mounts the production pieces — `SessionStore`, the persisted
+ * Session data service, the projection registry, the system-prompt registry, the
+ * tool runtime, `AgentRegistry`, the production `ReactLoopAgent`, the real
+ * `commands` registry — and drives `/redo` through them. Only the model is a
+ * double, which is the one boundary a test may replace: it is the paid,
+ * third-party edge.
+ *
+ * What these tests are for, in order of how much they would have hurt:
+ *
+ * - a retraction on the real loop writes its replacement inside the turn the
+ *   loop opened, advances the loop's counter, and calls the model zero times;
+ * - a turn that fails **before** its step opens returns its claim to the inbox
+ *   (`Inbox.returnClaims`, new in 0.3.0-rc.1), and this plugin's sentinel must
+ *   not be left there to be consumed as if the user had typed it.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import {
+  createUserMessage, LlmAdapter,
+  type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import CommandRuntime from '@deepseek-ai/dsh-commands'
+import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import {
+  mountAgentLoopTestDependencies, mountAgentLoopTestHarness,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
+
+import { apply } from '../src/index.ts'
+import { RETRACT_HOOK } from '../src/protocol.ts'
+import { TurnCapture } from '../src/record.ts'
+import type { StoreConfig } from '../src/snapshot.ts'
+import { coverage, OBSERVED } from './support/coverage.ts'
+
+const HEADER = { id: 'session-real-loop', version: 4, createdAt: 1, cwd: 'D:\\test' }
+
+/** Event types the release reader knows; anything else is ignored by it. */
+const KNOWN_TYPES = new Set([
+  'turn/start', 'turn/end', 'step/start', 'step/end',
+  'system/message', 'user/message', 'assistant/message', 'request/header',
+  'agent/inbox/spliced', 'command/run', 'command/done',
+])
+
+/** The retraction's own source kind, which must never reach the log. */
+const SENTINEL_KIND = 'redo-retract'
+
+/**
+ * Narrow loaded events to one type, so a field read is the declared shape.
+ * @param events - loaded events, oldest first.
+ * @param type - the event type to keep.
+ * @returns the matching events, narrowed.
+ */
+function eventsOf<Type extends SessionEvent['type']>(
+  events: readonly SessionEvent[],
+  type: Type,
+): Extract<SessionEvent, { type: Type }>[] {
+  return events.filter((event): event is Extract<SessionEvent, { type: Type }> => event.type === type)
+}
+
+/**
+ * The one event of a type, failing the test when it is absent.
+ * @param events - loaded events, oldest first.
+ * @param type - the event type to find.
+ * @returns the single matching event, narrowed.
+ */
+function oneEventOf<Type extends SessionEvent['type']>(
+  events: readonly SessionEvent[],
+  type: Type,
+): Extract<SessionEvent, { type: Type }> {
+  const found = eventsOf(events, type)
+  assert.equal(found.length, 1, `expected exactly one ${type}`)
+  return found[0] as Extract<SessionEvent, { type: Type }>
+}
+
+/**
+ * The model boundary: one scripted reply per call, never a network request.
+ *
+ * `stream` is where a real adapter would spend money and time, so it is the only
+ * thing replaced here. Every call is recorded, which is how the tests prove a
+ * retraction makes none.
+ */
+class ScriptedAdapter extends LlmAdapter {
+  /** One entry per model call, in order. */
+  readonly calls: GenerateOptions[] = []
+  private readonly reply: string
+
+  constructor(reply: string) {
+    super()
+    this.reply = reply
+  }
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({ provider, id: model, name: model })
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.calls.push(options)
+    const { reply } = this
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: reply }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+    yield { type: 'usage', usage: { inputTokens: 1, outputTokens: reply.length } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+/**
+ * Mount the production host and this plugin on it.
+ * @param options - a private home for snapshots, and a hook that registers
+ *   listeners **before** the plugin so load-order-sensitive takeovers are real.
+ * @returns the context, the production agent, and the adapter.
+ */
+async function realLoop(options: {
+  readonly home?: string
+  readonly beforeApply?: (ctx: Context) => void
+} = {}) {
+  const adapter = new ScriptedAdapter('first answer')
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  ctx.llm.registerAdapter(['mock'], adapter)
+  // The real command registry: `/redo` is invoked the way the composer invokes
+  // it, so its lifecycle events and its result mapping are the shipped ones.
+  await ctx.plugin(CommandRuntime)
+  const home = options.home
+  if (home !== undefined) ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  // Listeners registered here sit *before* the plugin in the waterfall, which is
+  // the order that used to be able to veto the retraction takeover.
+  options.beforeApply?.(ctx)
+  apply(ctx as never)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(brandString<SessionId>('session-real-loop'), {
+    provider: 'mock',
+    model: 'mock',
+  })
+  return { ctx, agent, adapter }
+}
+
+/**
+ * Run one real turn so the log holds a human message to retract.
+ * @param agent - the production agent.
+ * @param text - what the human sends.
+ */
+async function sendHumanTurn(
+  agent: Awaited<ReturnType<typeof realLoop>>['agent'],
+  text: string,
+): Promise<void> {
+  agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+}
+
+/** The first human message's seq. */
+function firstUserSeq(agent: Awaited<ReturnType<typeof realLoop>>['agent']): number {
+  const event = agent.session.snapshotEvents().find(entry => entry.type === 'user/message')
+  assert.ok(event !== undefined, 'the seeded turn must have recorded a user message')
+  return event.seq
+}
+
+/** Run `/redo` the way the composer does, and return the handler's result. */
+async function runCommand(
+  ctx: Context,
+  agent: Awaited<ReturnType<typeof realLoop>>['agent'],
+  line: string,
+): Promise<{ kind: 'success' | 'error', text?: string }> {
+  const execution = await ctx.commands.execute(agent, line, [], new AbortController().signal)
+  assert.ok(execution !== undefined, `${line} must resolve a registered command`)
+  return execution.result
+}
+
+test('the real loop performs a retraction inside a turn it opened, with no model call', async () => {
+  const { ctx, agent, adapter } = await realLoop()
+  await sendHumanTurn(agent, 'first question')
+  assert.equal(adapter.calls.length, 1, 'the setup turn is the one real model call')
+  const target = firstUserSeq(agent)
+  // The span the retraction must shadow is the surface from the target to the
+  // tail at the moment it runs — the replacement is written before the claimed
+  // prompt is appended, so nothing after it survives.
+  const surfaceBefore = [...agent.session.surface.nodes]
+  const expectedSpan = surfaceBefore.slice(surfaceBefore.indexOf(target as never))
+  assert.ok(expectedSpan.length > 0, 'the target must still be on the surface')
+  const from = agent.session.snapshotEvents().length
+
+  const result = await runCommand(ctx, agent, `/redo ${String(target)}`)
+
+  assert.equal(result.kind, 'success', result.text)
+  const appended = agent.session.snapshotEvents().slice(from)
+  assert.equal(adapter.calls.length, 1, 'a retraction must not call the model')
+  assert.equal(appended.some(event => event.type === 'request/header'), false, 'no request header')
+  assert.equal(appended.some(event => event.type === 'user/message'), false, 'the sentinel must not be appended')
+  // The turn number is the loop's own, advanced from the log it seeded itself
+  // with: a plugin-opened turn would have reused this number and broken the log.
+  assert.deepEqual(
+    appended.filter(event => event.type === 'turn/start').map(event => event.data),
+    [{ turn: 2 }],
+  )
+  const replacement = oneEventOf(appended, 'system/message')
+  assert.equal(replacement.data.turn, 2)
+  assert.equal(replacement.data.step, 1)
+  assert.equal(replacement.data.message.role, 'system')
+  assert.deepEqual(replacement.data.message.content, [])
+  assert.deepEqual(
+    replacement.surfaceOp,
+    { op: 'replace', startSeq: target, endSeq: expectedSpan[expectedSpan.length - 1] },
+  )
+  assert.deepEqual(
+    [...(replacement.sourceEventSeqs ?? [])],
+    expectedSpan,
+    'the replacement must cover the whole shadowed span',
+  )
+  const closing = appended.findLast(event => event.type === 'turn/end')
+  assert.deepEqual(closing?.data, {
+    turn: 2,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: RETRACT_HOOK } },
+  })
+  assert.equal(agent.status, 'idle')
+})
+
+test('the log a real retraction leaves cold-reads through the release validator', async () => {
+  const { ctx, agent } = await realLoop()
+  await sendHumanTurn(agent, 'first question')
+  await runCommand(ctx, agent, `/redo ${String(firstUserSeq(agent))}`)
+
+  assert.doesNotThrow(() => {
+    assertReleasedV4Relationships(
+      {
+        header: HEADER,
+        events: agent.session.snapshotEvents(),
+        inheritedEventCount: 0,
+      } as never,
+      KNOWN_TYPES,
+    )
+  }, 'the shipped reader refused the log the plugin wrote on the shipped loop')
+})
+
+test('a turn that fails before its step leaves no sentinel queued for the next prompt', async () => {
+  const { ctx, agent, adapter } = await realLoop()
+  await sendHumanTurn(agent, 'first question')
+  const target = firstUserSeq(agent)
+  // A prompt section that throws makes `assemble()` fail between the claim and
+  // the waterfall — the new loop's "failure before the step opened" case, and
+  // the one that returns the claim to the inbox.
+  const retire = ctx.systemPrompt.section({
+    name: 'redo-test-broken-section',
+    order: 1000,
+    text: () => { throw new Error('prompt assembly failed') },
+  })
+  const from = agent.session.snapshotEvents().length
+
+  let result: { kind: 'success' | 'error', text?: string }
+  try {
+    result = await runCommand(ctx, agent, `/redo ${String(target)}`)
+  } finally {
+    retire()
+  }
+
+  assert.equal(result.kind, 'error')
+  const appended = agent.session.snapshotEvents().slice(from)
+  assert.equal(appended.some(event => event.type === 'step/start'), false, 'the step must never have opened')
+  assert.equal(appended.some(event => event.type === 'system/message'), false, 'nothing may be retracted')
+  assert.equal(agent.status, 'idle')
+  assert.deepEqual(
+    agent.inbox.nextTurn.map(message => (message.source as { kind?: string }).kind),
+    [],
+    'the failed retraction must not leave its own wake queued',
+  )
+
+  // With the section retired, the next prompt is the ordinary one it looks like:
+  // exactly one user message, and it is the human's.
+  await sendHumanTurn(agent, 'second question')
+  assert.deepEqual(
+    eventsOf(agent.session.snapshotEvents(), 'user/message')
+      .map(event => (event.data.source as { kind?: string }).kind),
+    ['user', 'user'],
+    'the sentinel must not be spent as a user message',
+  )
+  assert.equal(adapter.calls.length, 2, 'one model call per human turn, and no more')
+  assert.equal(
+    eventsOf(agent.session.snapshotEvents(), 'user/message')
+      .some(event => (event.data.source as { kind?: string }).kind === SENTINEL_KIND),
+    false,
+    'the sentinel source kind must not survive into the log',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// Taking the request slot back from an earlier listener
+// ---------------------------------------------------------------------------
+
+// A listener registered before the plugin owns the request decision slot under
+// a registration-order waterfall: returning a config without calling `next()`
+// leaves every later listener — including the retraction — unexecuted. That is
+// not hypothetical: the shipped `fs-observation-policy` does exactly this on the
+// fs intent slots. The retraction therefore registers first (`prepend`) and
+// always continues the chain itself.
+test('a request listener that returns a config without calling next cannot bypass the retraction', async () => {
+  const { ctx, agent, adapter } = await realLoop({
+    beforeApply: (context) => {
+      context.on('agent/request', () => Promise.resolve({ provider: 'mock', model: 'mock' }))
+    },
+  })
+  await sendHumanTurn(agent, 'first question')
+  const target = firstUserSeq(agent)
+  const from = agent.session.snapshotEvents().length
+
+  const result = await runCommand(ctx, agent, `/redo ${String(target)}`)
+
+  const appended = agent.session.snapshotEvents().slice(from)
+  // All four facts in one comparison: before the takeover fix the command
+  // reports an error, the model is asked once more, the sentinel lands as a
+  // user message, and no replacement exists.
+  assert.deepEqual({
+    command: result.kind,
+    adapterCalls: adapter.calls.length,
+    sentinelUsers: eventsOf(appended, 'user/message').length,
+    replacements: eventsOf(appended, 'system/message').length,
+  }, { command: 'success', adapterCalls: 1, sentinelUsers: 0, replacements: 1 }, result.text)
+  const closing = appended.findLast(event => event.type === 'turn/end')
+  assert.deepEqual(closing?.data, {
+    turn: 2,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: RETRACT_HOOK } },
+  })
+  assert.equal(agent.status, 'idle')
+})
+
+test('a request listener that throws still leaves a settled retraction', async () => {
+  const agentErrors: unknown[] = []
+  const { ctx, agent, adapter } = await realLoop({
+    beforeApply: (context) => {
+      context.on('agent/error', (payload) => { agentErrors.push(payload) })
+      context.on('agent/request', (payload, next) => (
+        // The setup turn is ordinary; the failure is staged for the retraction
+        // turn, which is the one the takeover has to survive.
+        payload.turn === 1 ? next() : Promise.reject(new Error('request config unavailable'))
+      ))
+    },
+  })
+  await sendHumanTurn(agent, 'first question')
+  const target = firstUserSeq(agent)
+  const from = agent.session.snapshotEvents().length
+
+  const result = await runCommand(ctx, agent, `/redo ${String(target)}`)
+
+  const appended = agent.session.snapshotEvents().slice(from)
+  assert.deepEqual({
+    command: result.kind,
+    adapterCalls: adapter.calls.length,
+    sentinels: eventsOf(appended, 'user/message').length,
+    replacements: eventsOf(appended, 'system/message').length,
+  }, { command: 'success', adapterCalls: 1, sentinels: 0, replacements: 1 }, result.text)
+  const closing = appended.findLast(event => event.type === 'turn/end')
+  assert.deepEqual(closing?.data, {
+    turn: 2,
+    reason: { kind: 'aborted', reason: { kind: 'hook', reason: RETRACT_HOOK } },
+  })
+  // The retraction completed and cancelled the turn before the request could be
+  // built, so the downstream exception never becomes a visible agent error.
+  assert.deepEqual(agentErrors, [], 'the cancelled retraction turn must not raise agent/error')
+  assert.equal(agent.status, 'idle')
+})
+
+// ---------------------------------------------------------------------------
+// Restore-only and the loop's non-turn boundary
+// ---------------------------------------------------------------------------
+
+/**
+ * Seed one Turn's snapshot the way the fs intents do, for the real agent's
+ * session id and Turn 1.
+ * @param home - snapshot home.
+ * @param sessionId - the real agent's session.
+ * @param file - path the Turn will be recorded as changing.
+ * @param before - bytes the file held before the Turn.
+ */
+async function seedTurnSnapshot(home: string, sessionId: string, file: string, before: string): Promise<void> {
+  await writeFile(file, before)
+  const config: StoreConfig = { root: join(home, 'redo', 'snapshots'), maxBytes: 2 * 1024 * 1024 }
+  const capture = new TurnCapture(config, sessionId, 1, () => {})
+  capture.capture(file)
+  await capture.settled()
+  await capture.close(OBSERVED)
+}
+
+test('restore-only runs on the maintenance boundary and never beside a running loop', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-restore-'))
+  try {
+    const { ctx, agent, adapter } = await realLoop({ home })
+    await sendHumanTurn(agent, 'first question')
+    const target = firstUserSeq(agent)
+    const file = join(home, 'code.js')
+    await seedTurnSnapshot(home, agent.session.id, file, 'before the turn')
+    await writeFile(file, 'written by the turn')
+
+    // While another maintenance task owns the agent, a restore-only click must
+    // decline: the public non-turn boundary is the only interlock with the loop.
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const held = agent.runMaintenance(async () => { await gate })
+    try {
+      const refused = await runCommand(ctx, agent, `/redo ${String(target)} restore`)
+      assert.equal(refused.kind, 'error')
+      assert.equal(await readFile(file, 'utf8'), 'written by the turn', 'a refused restore writes no file')
+    } finally {
+      release()
+      await held
+    }
+
+    // The restore's own disk pass claims that boundary: it is already owned when
+    // the command handler yields, so a concurrent maintenance task is rejected.
+    const running = runCommand(ctx, agent, `/redo ${String(target)} restore`)
+    assert.throws(
+      () => agent.runMaintenance(async () => {}),
+      /already has active work/,
+      'the restore must run on the agent maintenance boundary, not beside a turn',
+    )
+    const from = agent.session.snapshotEvents().length
+    const restored = await running
+    assert.equal(restored.kind, 'success', restored.text)
+    assert.equal(await readFile(file, 'utf8'), 'before the turn')
+    const appended = agent.session.snapshotEvents().slice(from)
+    assert.equal(appended.some(event => event.type === 'turn/start'), false, 'restore-only opens no turn')
+    assert.equal(appended.some(event => event.type === 'system/message'), false, 'restore-only writes no replacement')
+    assert.equal(adapter.calls.length, 1, 'restore-only spends no model call')
+    assert.equal(agent.status, 'idle')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// R6: regeneration is one Host-owned turn and one model call
+// ---------------------------------------------------------------------------
+
+test('a retry rewinds and sends the original content with exactly one model call', async () => {
+  const { ctx, agent, adapter } = await realLoop()
+  await sendHumanTurn(agent, 'first question')
+  assert.equal(adapter.calls.length, 1, 'the setup turn is the one call so far')
+  const target = firstUserSeq(agent)
+  const from = agent.session.snapshotEvents().length
+
+  const result = await runCommand(ctx, agent, `/redo ${String(target)} retry`)
+
+  assert.equal(result.kind, 'success', result.text)
+  const appended = agent.session.snapshotEvents().slice(from)
+  // The loop updates its own system prompt with a single-node `system/message`
+  // replacement as well, so the replacement this test is about is the one that
+  // starts at the message the user picked.
+  const replacements = appended.filter(event => (
+    event.type === 'system/message'
+    && (event as { surfaceOp?: { op?: string, startSeq?: number } }).surfaceOp?.op === 'replace'
+    && (event as unknown as { surfaceOp: { startSeq: number } }).surfaceOp.startSeq === target
+  ))
+  assert.equal(replacements.length, 1, 'one replacement of the picked span, written once')
+  const users = eventsOf(appended, 'user/message')
+  assert.equal(users.length, 1, 'exactly one new message was admitted')
+  // The content is the target's own, read back from the log by the Host — not a
+  // copy the client sent, and not the private sentinel.
+  assert.deepEqual(
+    (users[0]?.data as { content: readonly unknown[] }).content,
+    [{ type: 'text', text: 'first question' }],
+  )
+  assert.equal(adapter.calls.length, 2, 'the regeneration is one real model call, not zero and not two')
+  // A retry is a normal completed turn: the loop's request was made, so the turn
+  // must not be cancelled the way a retraction's turn is.
+  const ends = eventsOf(appended, 'turn/end')
+  assert.equal((ends[0]?.data as { reason: { kind: string } }).reason.kind, 'completed')
+})

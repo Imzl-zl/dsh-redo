@@ -97,6 +97,15 @@ function newEvents(session: StubSession, from: number): StubEvent[] {
   return session.events.slice(from).filter(event => event.type !== 'agent/inbox/spliced')
 }
 
+/** Wait until `predicate` holds, so a test can observe a boundary instead of a tick count. */
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    if (predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  throw new Error('the condition never held')
+}
+
 /** A composer message, as the Host hands it to the loop. */
 function humanPrompt(id: string): UserMessage {
   return {
@@ -200,6 +209,77 @@ test('a failed turn reports back instead of hanging the command', async () => {
   assert.equal((closing.data as { reason: { kind: string } }).reason.kind, 'error')
 })
 
+// The shipped loop settles a claim at `step/start`, not at `turn/end`, and
+// returns an unsettled claim to the `next-turn` head before the turn closes
+// (`Inbox.returnClaims`, new in 0.3.0-rc.1). A retraction whose turn failed
+// before its step opened therefore came back as a queued message: the command
+// only dropped its own registration, and the next turn consumed the sentinel as
+// if the user had typed it.
+test('a retraction that failed before its step leaves no sentinel queued', async () => {
+  for (const options of [{ noModel: true }, { failBeforePreStep: true }] as const) {
+    const { commands, loop } = harness(storedLog(), options)
+
+    const result = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+    assert.equal(result.kind, 'error')
+    assert.deepEqual(
+      loop.agent.inbox.nextTurn.map(message => (message.source as { kind?: string }).kind),
+      [],
+      `${JSON.stringify(options)}: the retraction's own wake must not survive it`,
+    )
+  }
+})
+
+test('a prompt sent after a failed retraction consumes only the human message', async () => {
+  const { commands, session, loop } = harness(storedLog(), { noModel: true })
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+  // A route is resolvable again: this is the ordinary send the exit criterion
+  // names, and it must spend the user's message rather than the wake that the
+  // failed retraction left behind.
+  loop.setModelAvailable(true)
+  const from = session.events.length
+
+  loop.agent.send(humanPrompt('after-failure'), 'next-turn', true)
+  await loop.agent.whenIdle()
+
+  const types = newEvents(session, from).map(event => event.type)
+  assert.deepEqual(types, [
+    'turn/start', 'step/start', 'user/message', 'assistant/message', 'step/end', 'turn/end',
+  ])
+  const sent = newEvents(session, from).filter(event => event.type === 'user/message') as StubEvent[]
+  assert.equal(sent.length, 1, 'the sentinel must not be admitted as a second message')
+  assert.equal((sent[0]?.data as { source?: { kind?: string } }).source?.kind, 'user')
+})
+
+test('a second retraction is refused while one is running', async () => {
+  // Manual mode: the first retraction is registered but its turn has not run, so
+  // the second call arrives exactly where a real overlapping click would.
+  const { commands, loop } = harness(storedLog(), { manual: true })
+  const first = runRedo(commands, loop.agent, String(FIRST_USER))
+  const second = await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.equal(second.kind, 'error')
+  assert.match(second.text ?? '', /already running/)
+
+  await loop.runTurn()
+  const settled = await first
+  assert.equal(settled.kind, 'success', settled.text)
+})
+
+test('a retraction that failed leaves the rest of the queue alone', async () => {
+  // The command refuses to retract in front of a queued prompt, so this exercises
+  // the cleanup the other way round: whatever the user queued *after* the failure
+  // must still be there, and nothing else may be.
+  const { commands, loop } = harness(storedLog(), { noModel: true })
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  loop.agent.inbox.nextTurn.push(humanPrompt('queued-later'))
+
+  await runRedo(commands, loop.agent, String(FIRST_USER))
+
+  assert.deepEqual(loop.agent.inbox.nextTurn.map(message => message.id), ['queued-later'])
+})
+
 test('a prompt-assembly failure also reports back instead of hanging', async () => {
   const { commands, session, loop } = harness(storedLog(), { failBeforePreStep: true })
   const from = session.events.length
@@ -208,6 +288,32 @@ test('a prompt-assembly failure also reports back instead of hanging', async () 
 
   assert.equal(result.kind, 'error')
   assert.equal(newEvents(session, from).some(event => event.type === 'system/message'), false)
+})
+
+test('a session disposed before the retraction turn settles the command and drops the wake', async () => {
+  // The command can outlive its agent: the driver may be torn down between the
+  // queued sentinel and the step that would consume it. Every path has to settle
+  // the result, and the orphaned wake must not become model-visible input.
+  const { dispatch, commands, session, loop } = harness(storedLog(), { manual: true })
+  const pending = runRedo(commands, loop.agent, String(FIRST_USER))
+  await waitFor(() => loop.agent.inbox.nextTurn.length === 1)
+
+  for (const handler of dispatch.handlers.get('agent/disposed') ?? []) {
+    await handler({ agent: loop.agent }, async () => {})
+  }
+  // The manual driver releases `whenIdle()` on its next turn; disposal already
+  // settled the result, so this only retires the wake it left behind.
+  await loop.runTurn()
+  const result = await pending
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /session closed/)
+  assert.deepEqual(loop.agent.inbox.nextTurn, [])
+  assert.equal(
+    session.events.some(event => (event.data as { source?: { kind?: string } }).source?.kind === 'redo-retract'),
+    false,
+    'the sentinel must never be appended, not even after disposal',
+  )
 })
 
 // ---------------------------------------------------------------------------
@@ -293,6 +399,100 @@ test('a message that races the sentinel into the same batch is never swallowed',
   assert.equal(types.includes('system/message'), false, 'no replacement may be written')
   assert.equal(types.includes('user/message'), true, "the user's own message must still be sent")
   assert.equal(types.includes('assistant/message'), true)
+})
+
+test('a rival batch continues the pre-step chain instead of letting the plugin author the turn', async () => {
+  // Returning an `enter` decision here would make this plugin the author of a
+  // user's turn: the loop's default decision (which appends assembled
+  // runtime-context) would be skipped, and every listener registered after this
+  // plugin would never run. The batch is edited in place and the chain continues.
+  const { context, commands, session, loop } = harness(storedLog(), { manual: true })
+  const from = session.events.length
+  const downstream: (readonly string[])[] = []
+  context.on('agent/pre-step', async (payload, next) => {
+    const batch = (payload as { messages: readonly UserMessage[] }).messages
+    downstream.push(batch.map(message => (message.source as { kind?: string }).kind ?? 'none'))
+    return next()
+  })
+  const settled = runRedo(commands, loop.agent, String(FIRST_USER))
+  loop.agent.inbox.nextStep.push(humanPrompt('rival'))
+
+  await loop.runTurn()
+  const result = await settled
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /nothing was retracted/)
+  assert.deepEqual(downstream, [['user']], 'the chain must continue, with the internal wake already gone')
+  const users = newEvents(session, from).filter(event => event.type === 'user/message')
+  assert.deepEqual(
+    users.map(event => (event.data as { source?: { kind?: string } }).source?.kind),
+    ['user'],
+    'the user message still runs and no internal wake is admitted',
+  )
+})
+
+test('a residual internal wake in a user batch also continues the chain', async () => {
+  // No retraction is running: the wake is residue from an earlier failure. The
+  // batch still belongs to the user, so the plugin must drop only the wake and
+  // hand the batch back to the chain.
+  const { context, commands, session, loop } = harness(storedLog(), { manual: true })
+  const from = session.events.length
+  const downstream: (readonly string[])[] = []
+  context.on('agent/pre-step', async (payload, next) => {
+    const batch = (payload as { messages: readonly UserMessage[] }).messages
+    downstream.push(batch.map(message => (message.source as { kind?: string }).kind ?? 'none'))
+    return next()
+  })
+  loop.agent.inbox.nextStep.push(humanPrompt('rival'))
+  loop.agent.inbox.nextStep.push({
+    id: 'residual-wake',
+    role: 'user',
+    content: [],
+    source: { kind: 'redo-retract' },
+  } as unknown as UserMessage)
+
+  await loop.runTurn()
+
+  assert.deepEqual(downstream, [['user']], 'the chain continues with only the human message')
+  const users = newEvents(session, from).filter(event => event.type === 'user/message')
+  assert.deepEqual(
+    users.map(event => (event.data as { source?: { kind?: string } }).source?.kind),
+    ['user'],
+  )
+})
+
+test('a leftover internal wake in the rival batch is dropped, not admitted', async () => {
+  // `Inbox.claim` takes all `next-step` messages plus one `next-turn` message.
+  // A wake left over from an earlier failed retraction can therefore sit in the
+  // same batch as the user's own steering. Only the user's messages may enter.
+  const { commands, session, loop } = harness(storedLog(), { manual: true })
+  const from = session.events.length
+  const pending = runRedo(commands, loop.agent, String(FIRST_USER))
+  await waitFor(() => loop.agent.inbox.nextTurn.length === 1)
+  loop.agent.inbox.nextStep.push(humanPrompt('rival'))
+  loop.agent.inbox.nextStep.push({
+    id: 'residual-wake',
+    role: 'user',
+    content: [],
+    source: { kind: 'redo-retract' },
+  } as unknown as UserMessage)
+
+  await loop.runTurn()
+  const result = await pending
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /nothing was retracted/)
+  const users = newEvents(session, from).filter(event => event.type === 'user/message')
+  assert.deepEqual(
+    users.map(event => (event.data as { source?: { kind?: string } }).source?.kind),
+    ['user'],
+    'only the human message may be admitted',
+  )
+  assert.equal(
+    session.events.some(event => (event.data as { source?: { kind?: string } }).source?.kind === 'redo-retract'),
+    false,
+    'the leftover wake must never reach the log',
+  )
 })
 
 // ---------------------------------------------------------------------------

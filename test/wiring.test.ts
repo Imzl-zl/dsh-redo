@@ -15,7 +15,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import fsp, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -23,9 +24,9 @@ import test from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 
 import { apply } from '../src/index.ts'
-import { readTurnSnapshot } from '../src/record.ts'
+import { readSnapshotRange, readTurnSnapshot } from '../src/record.ts'
 import { restoreSnapshot } from '../src/restore.ts'
-import type { StoreConfig } from '../src/snapshot.ts'
+import { readCopy, type StoreConfig } from '../src/snapshot.ts'
 
 /** One listener as the fake context keeps it. */
 interface Listener {
@@ -40,9 +41,12 @@ function fakeCtx(home: string, fs: { processPath(target: unknown): string }) {
     ['dshHomePath', (...segments: string[]) => join(home, ...segments)],
     ['fs', fs],
   ])
+  /** Everything the plugin warned about, so a failure can assert it was reported. */
+  const warnings: string[] = []
   const ctx = {
     listeners,
-    logger: { warn() {} },
+    warnings,
+    logger: { warn(message: string) { warnings.push(message) }, info() {} },
     on(event: string, handler: Listener['handler'], options?: Listener['options']) {
       const list = listeners.get(event) ?? []
       list.push({ handler, options })
@@ -59,8 +63,8 @@ function fakeCtx(home: string, fs: { processPath(target: unknown): string }) {
 }
 
 /** A session surface stub: the recorder only reads `id` and `snapshotEvents`. */
-function fakeSession() {
-  return { id: 'session-wiring', snapshotEvents: () => [] as readonly unknown[] }
+function fakeSession(id = 'session-wiring') {
+  return { id, snapshotEvents: () => [] as readonly unknown[] }
 }
 
 test('the intent listeners are registered ahead of the shipped policy', () => {
@@ -75,6 +79,96 @@ test('the intent listeners are registered ahead of the shipped policy', () => {
   }
 })
 
+/**
+ * Open one Turn for `agent` and bind one tool execution to it, the way the loop
+ * and the tool pipeline do before a file tool runs.
+ * @param ctx - the plugin's fake context.
+ * @param agent - agent the Turn belongs to.
+ * @param turn - Turn number to open.
+ * @param host - execution host the call is bound to, if any.
+ * @returns the execution object the intents receive as their actor.
+ */
+async function openTurnWithExecution(
+  ctx: ReturnType<typeof fakeCtx>,
+  agent: { session: ReturnType<typeof fakeSession> },
+  turn: number,
+  host?: { readonly id: string },
+  name = 'write',
+): Promise<{ readonly agent: unknown, readonly host?: { readonly id: string } }> {
+  // The loop appends `turn/start` before the step is admitted; the recorder
+  // reads that boundary to know which Turn a write belongs to.
+  await fireSessionEvent(ctx, agent.session, { type: 'turn/start', data: { turn } })
+  for (const handler of ctx.listeners.get('agent/pre-step') ?? []) {
+    await (handler.handler as unknown as (
+      payload: unknown, next: () => Promise<void>,
+    ) => Promise<unknown>)({ agent, messages: [], turn, step: 1 }, async () => {})
+  }
+  const execution = { agent, name, ...host === undefined ? {} : { host } }
+  for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
+    await (handler.handler as unknown as (
+      payload: unknown, next: () => Promise<void>,
+    ) => Promise<unknown>)(execution, async () => {})
+  }
+  return execution
+}
+
+test('a write on another execution host is refused, never read through the local fs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-host-'))
+  try {
+    // A same-named local file makes the failure mode visible: if the plugin let
+    // the local `fs` name the remote target, it would snapshot *this* file and
+    // a restore would overwrite it with the remote host's history.
+    const local = join(root, 'shared.txt')
+    await writeFile(local, 'local bytes that must never be captured')
+    let named = 0
+    const ctx = fakeCtx(root, {
+      processPath: () => {
+        named += 1
+        return local
+      },
+    })
+    apply(ctx as unknown as Context)
+    const agent = { session: fakeSession() }
+    const execution = await openTurnWithExecution(ctx, agent, 2, { id: 'build-host' })
+
+    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+      await handler(
+        { targetKey: 'build-host\u0000/srv/app/shared.txt', displayPath: '/srv/app/shared.txt' },
+        execution,
+        async () => undefined,
+      )
+    }
+    for (const handler of ctx.listeners.get('session/event') ?? []) {
+      await (handler.handler as unknown as (
+        session: unknown, event: unknown, next: () => Promise<void>,
+      ) => Promise<void>)(agent.session, { type: 'turn/end', data: { turn: 2 } }, async () => {})
+    }
+
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    let stored = await readTurnSnapshot(config, 'session-wiring', 2)
+    for (let attempt = 0; stored === undefined && attempt < 100; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      stored = await readTurnSnapshot(config, 'session-wiring', 2)
+    }
+    assert.ok(stored !== undefined, 'the refusal must be durable, not look like a Turn that changed nothing')
+    assert.equal(named, 0, 'the local fs must not be asked to name a non-local target')
+    assert.deepEqual(stored.entries, [])
+    assert.deepEqual(stored.unrestorable, [{ path: '/srv/app/shared.txt', reason: 'exec-host' }])
+
+    // The restore reports the refusal and writes nothing: no local file is
+    // touched, so the span cannot pass as a complete restore.
+    const report = await restoreSnapshot(stored, { config, overwrite: true })
+    assert.deepEqual(report.restored, [])
+    assert.deepEqual(report.removed, [])
+    assert.deepEqual(report.skipped.map(skip => [skip.path, skip.reason]), [
+      ['/srv/app/shared.txt', 'exec-host'],
+    ])
+    assert.equal(await readFile(local, 'utf8'), 'local bytes that must never be captured')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a write intent waits for the capture, so the bytes stored are the old ones', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-redo-wire-'))
   try {
@@ -85,8 +179,10 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
 
     const agent = { session: fakeSession() }
     // Open Turn 2 the way the loop does, then let a tool write through the hook.
-    // `agent/pre-step` and `tools/pre-execute` are ordinary events: payload, then
-    // `next`. Only the `fs/*-intent` waterfalls carry a target argument first.
+    // `turn/start`, `agent/pre-step` and `tools/pre-execute` are ordinary events:
+    // payload, then `next`. Only the `fs/*-intent` waterfalls carry a target
+    // argument first.
+    await fireSessionEvent(ctx, agent.session, { type: 'turn/start', data: { turn: 2 } })
     for (const handler of ctx.listeners.get('agent/pre-step') ?? []) {
       await (handler.handler as unknown as (
         payload: unknown, next: () => Promise<void>,
@@ -130,6 +226,393 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
     await restoreSnapshot(stored, { config, overwrite: true })
     assert.equal(await readFile(file, 'utf8'), 'before the turn')
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// R4: only a Turn this plugin watched may claim it changed nothing
+// ---------------------------------------------------------------------------
+
+test('a Turn the plugin never observed is recorded as unknown, not as unchanged', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-unobserved-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-unobserved')
+    // The Turn starts and ends without passing this plugin's `agent/pre-step`
+    // (another listener may have entered the step without calling `next()`).
+    await fireSessionEvent(ctx, session, { type: 'turn/start', data: { turn: 4 } })
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 4 } })
+
+    let stored = await readTurnSnapshot(config, 'session-unobserved', 4)
+    for (let attempt = 0; stored === undefined && attempt < 100; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      stored = await readTurnSnapshot(config, 'session-unobserved', 4)
+    }
+    assert.ok(stored !== undefined, 'every closed Turn writes a record')
+    assert.equal(stored.coverage?.observedFromStart, false, 'an unobserved Turn must not be certified as unchanged')
+    const range = await readSnapshotRange(config, 'session-unobserved', 4, 4)
+    assert.equal(range.integrity.kind, 'unknown', 'a strict restore must refuse this span')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a Turn the plugin watched and that ran no tool still proves it changed nothing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-observed-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-observed')
+    await fireSessionEvent(ctx, session, { type: 'turn/start', data: { turn: 6 } })
+    for (const handler of ctx.listeners.get('agent/pre-step') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<void>,
+      ) => Promise<unknown>)({ agent: { session }, messages: [], turn: 6, step: 1 }, async () => {})
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 6 } })
+
+    let stored = await readTurnSnapshot(config, 'session-observed', 6)
+    for (let attempt = 0; stored === undefined && attempt < 100; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      stored = await readTurnSnapshot(config, 'session-observed', 6)
+    }
+    assert.ok(stored !== undefined)
+    assert.equal(stored.coverage?.observedFromStart, true, 'a watched Turn is provable')
+    assert.deepEqual(stored.coverage?.opaqueTools, [], 'and no tool could hide a write')
+    const range = await readSnapshotRange(config, 'session-observed', 6, 6)
+    assert.equal(range.integrity.kind, 'complete')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a write that arrives after its Turn closed downgrades that record to unknown', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-late-write-'))
+  try {
+    const file = join(root, 'late.txt')
+    await writeFile(file, 'late bytes')
+    const ctx = fakeCtx(root, { processPath: () => file })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-late')
+    const agent = { session }
+    // The Turn is watched and runs no tool, so its record is provable.
+    await fireSessionEvent(ctx, session, { type: 'turn/start', data: { turn: 7 } })
+    for (const handler of ctx.listeners.get('agent/pre-step') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<void>,
+      ) => Promise<unknown>)({ agent, messages: [], turn: 7, step: 1 }, async () => {})
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 7 } })
+
+    let stored = await readTurnSnapshot(config, 'session-late', 7)
+    for (let attempt = 0; stored === undefined && attempt < 100; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      stored = await readTurnSnapshot(config, 'session-late', 7)
+    }
+    assert.equal(stored?.coverage?.lateWrites, false, 'the watched Turn first records a provable state')
+
+    // A tool that finishes after its Turn closed: the execution is bound now,
+    // and its write lands when no Turn is open. No capture can describe it, so
+    // the record must stop claiming the Turn changed nothing.
+    const execution = { agent }
+    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<void>,
+      ) => Promise<unknown>)(execution, async () => {})
+    }
+    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+      await handler({ targetKey: 'k', displayPath: file }, execution, async () => undefined)
+    }
+    await waitFor(async () => {
+      const current = await readTurnSnapshot(config, 'session-late', 7)
+      return current?.coverage?.lateWrites === true
+    })
+    const range = await readSnapshotRange(config, 'session-late', 7, 7)
+    assert.equal(range.integrity.kind, 'unknown', 'a late write makes the span unprovable')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// R5: a capture's copies are protected from turn/end until its index is on disk
+// ---------------------------------------------------------------------------
+
+/** Start one fs intent without awaiting its capture, so a test can stage a close. */
+function startWriteIntent(
+  ctx: ReturnType<typeof fakeCtx>,
+  target: { readonly targetKey: string, readonly displayPath: string },
+  execution: { readonly agent: unknown },
+): { readonly pending: Promise<unknown> } {
+  const [listener] = ctx.listeners.get('fs/write-intent') ?? []
+  if (listener === undefined) throw new Error('the plugin registered no fs/write-intent listener')
+  return { pending: listener.handler(target, execution, async () => undefined) }
+}
+
+/** Fire one `session/event` notification, the way the loop does. */
+async function fireSessionEvent(
+  ctx: ReturnType<typeof fakeCtx>,
+  session: { readonly id: string, readonly snapshotEvents: () => readonly unknown[] },
+  event: unknown,
+): Promise<void> {
+  for (const { handler } of ctx.listeners.get('session/event') ?? []) {
+    await (handler as unknown as (session: unknown, event: unknown) => Promise<void> | void)(session, event)
+  }
+}
+
+/** Wait until an async condition holds. */
+async function waitFor(predicate: () => Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  throw new Error('the condition never held')
+}
+
+/** List the object files currently in the store. */
+async function objectFiles(config: StoreConfig): Promise<string[]> {
+  try {
+    return await fsp.readdir(join(config.root, 'objects'))
+  } catch {
+    return []
+  }
+}
+
+test('a closing capture is protected until its index is published', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-closing-'))
+  const ctx = fakeCtx(root, {
+    processPath: (target) => {
+      const record = target as { displayPath?: unknown }
+      return typeof record.displayPath === 'string' ? record.displayPath : String(target)
+    },
+  })
+  apply(ctx as unknown as Context)
+  const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+  const file = join(root, 'a.txt')
+  await writeFile(file, 'A bytes')
+  const sessionA = fakeSession('session-a')
+  const agentA = { session: sessionA }
+  const execution = await openTurnWithExecution(ctx, agentA, 5)
+
+  // The object bytes reach the disk, then the write promise waits: this is the
+  // window in which the capture has left the open set but no index names it.
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const originalWrite = fsp.writeFile
+  const objectsRoot = join(config.root, 'objects')
+  const mock = t.mock.method(fsp, 'writeFile', async (
+    path: Parameters<typeof originalWrite>[0],
+    data: Parameters<typeof originalWrite>[1],
+    options?: Parameters<typeof originalWrite>[2],
+  ): Promise<void> => {
+    const delayed = typeof path === 'string' && path.startsWith(objectsRoot)
+    await originalWrite(path, data, options)
+    if (delayed) await gate
+  })
+  syncBuiltinESMExports()
+  try {
+    const intent = startWriteIntent(ctx, { targetKey: 'k', displayPath: file }, execution)
+    await waitFor(async () => (await objectFiles(config)).length === 1)
+
+    // Turn A ends while its capture is still in flight; another Session's Turn
+    // then ends and runs the sweep that used to collect the unprotected copy.
+    await fireSessionEvent(ctx, sessionA, { type: 'turn/end', data: { turn: 5 } })
+    await fireSessionEvent(ctx, fakeSession('session-b'), { type: 'turn/end', data: { turn: 1 } })
+
+    release()
+    await intent.pending
+    // A final sweep with an empty live set proves the copy is now protected by
+    // the published index rather than by the in-memory closing set.
+    const { sweepRetention } = await import('../src/record.ts')
+    await sweepRetention(config, { keepTurns: 100, keepDays: 3650 }, Date.now(), () => new Set())
+
+    const stored = await readTurnSnapshot(config, 'session-a', 5)
+    assert.ok(stored !== undefined, 'the closing capture published its index')
+    const side = stored.entries[0]?.side
+    assert.equal(side?.kind, 'file')
+    if (side?.kind !== 'file') assert.fail('expected a stored copy')
+    assert.equal((await readCopy(side, config)).toString(), 'A bytes')
+  } finally {
+    release()
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed close releases protection and reports the failure', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-close-fail-'))
+  try {
+    const ctx = fakeCtx(root, {
+      processPath: (target) => {
+        const record = target as { displayPath?: unknown }
+        return typeof record.displayPath === 'string' ? record.displayPath : String(target)
+      },
+    })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const file = join(root, 'a.txt')
+    await writeFile(file, 'A bytes')
+    const sessionA = fakeSession('session-a')
+    const agentA = { session: sessionA }
+    const execution = await openTurnWithExecution(ctx, agentA, 5)
+    const intent = startWriteIntent(ctx, { targetKey: 'k', displayPath: file }, execution)
+    await intent.pending
+    const [digest] = await objectFiles(config)
+    assert.ok(digest !== undefined)
+
+    // A directory at the index path makes the index write fail.
+    await mkdir(join(config.root, 'index', encodeURIComponent('session-a'), '5.json'), { recursive: true })
+    await fireSessionEvent(ctx, sessionA, { type: 'turn/end', data: { turn: 5 } })
+    await waitFor(async () => ctx.warnings.some(message => message.includes('cannot store the snapshot')))
+
+    // The failed capture must not stay protected: once the broken index is gone
+    // (nothing here can read what it did or did not reference), the next sweep
+    // collects the copy. A sweep that ran *with* the broken index present is
+    // refused instead — that is the corrupt-index guard, pinned in
+    // `retention.test.ts`.
+    await rm(join(config.root, 'index', encodeURIComponent('session-a')), { recursive: true, force: true })
+    await fireSessionEvent(ctx, fakeSession('session-b'), { type: 'turn/end', data: { turn: 1 } })
+    await waitFor(async () => (await objectFiles(config)).length === 0)
+  } finally {
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// R4: what a Turn's tools were allowed to change
+// ---------------------------------------------------------------------------
+
+test('a Turn that also ran a tool with no fs activity is unknown, and names that tool', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-opaque-'))
+  try {
+    const file = join(root, 'written.txt')
+    await writeFile(file, 'before')
+    const ctx = fakeCtx(root, { processPath: () => file })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-opaque')
+    const agent = { session }
+
+    // A `write` execution captures a file...
+    const writer = await openTurnWithExecution(ctx, agent, 3, undefined, 'write')
+    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+      await handler({ targetKey: 'k', displayPath: file }, writer, async () => undefined)
+    }
+    // ...and a shell command runs in the same Turn, touching nothing this plugin
+    // can see. Its writes would be invisible, so the Turn's record cannot claim
+    // the workspace was left alone.
+    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<void>,
+      ) => Promise<unknown>)({ agent, name: 'pwsh' }, async () => {})
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 3 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-opaque', 3)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-opaque', 3)
+    assert.deepEqual(stored?.coverage?.opaqueTools, ['pwsh'])
+    assert.equal(stored.entries.length, 1, 'the local write was still captured')
+    const range = await readSnapshotRange(config, 'session-opaque', 3, 3)
+    assert.equal(range.integrity.kind, 'unknown')
+    assert.match(range.integrity.kind === 'unknown' ? range.integrity.detail : '', /ran pwsh/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a tool that only read through ctx.fs is not an invisible-write risk', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-observed-tool-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-reader')
+    const agent = { session }
+    const execution = await openTurnWithExecution(ctx, agent, 4, undefined, 'read')
+    // The read tool observed a file through the service; it wrote nothing, and it
+    // cannot have written anything without an intent this plugin sees. The
+    // execution object is the same one the pipeline bound, or the plugin has no
+    // way to attribute the observation — which is the whole point of the lookup.
+    for (const { handler } of ctx.listeners.get('fs/observed') ?? []) {
+      // `fs/observed` is an emit, not a waterfall: target, observation, actor.
+      const observer = handler as unknown as (target: unknown, observation: unknown, actor: unknown) => void
+      await observer(
+        { targetKey: 'k', displayPath: join(root, 'seen.txt') },
+        { kind: 'absent' },
+        execution,
+      )
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 4 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-reader', 4)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-reader', 4)
+    assert.deepEqual(stored?.coverage?.opaqueTools, [], 'a read-only fs tool is not opaque')
+    assert.equal((await readSnapshotRange(config, 'session-reader', 4, 4)).integrity.kind, 'complete')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a late write during the index write still downgrades the record', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-publish-race-'))
+  const file = join(root, 'racing.txt')
+  await writeFile(file, 'before')
+  const ctx = fakeCtx(root, { processPath: () => file })
+  apply(ctx as unknown as Context)
+  const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+  const session = fakeSession('session-race')
+  const agent = { session }
+  const execution = await openTurnWithExecution(ctx, agent, 5)
+
+  // Hold the object write open so the Turn can close while its capture is still
+  // in flight: this is the window in which a downgrade and a publish both want
+  // to write the same index.
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const originalWrite = fsp.writeFile
+  const objectsRoot = join(config.root, 'objects')
+  const mock = t.mock.method(fsp, 'writeFile', async (
+    path: Parameters<typeof originalWrite>[0],
+    data: Parameters<typeof originalWrite>[1],
+    options?: Parameters<typeof originalWrite>[2],
+  ): Promise<void> => {
+    const delayed = typeof path === 'string' && path.startsWith(objectsRoot)
+    await originalWrite(path, data, options)
+    if (delayed) await gate
+  })
+  syncBuiltinESMExports()
+  try {
+    const intent = startWriteIntent(ctx, { targetKey: 'k', displayPath: file }, execution)
+    await waitFor(async () => (await objectFiles(config)).length === 1)
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 5 } })
+
+    // The same execution writes again after its Turn closed. The downgrade is
+    // queued behind the publish, so it must win: the record says a write escaped.
+    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+      await handler({ targetKey: 'k', displayPath: file }, execution, async () => undefined)
+    }
+    release()
+    await intent.pending
+
+    await waitFor(async () => {
+      const current = await readTurnSnapshot(config, 'session-race', 5)
+      return current?.coverage?.lateWrites === true
+    })
+    const stored = await readTurnSnapshot(config, 'session-race', 5)
+    assert.equal(stored?.coverage?.observedFromStart, true, 'the record keeps what was watched')
+    const range = await readSnapshotRange(config, 'session-race', 5, 5)
+    assert.equal(range.integrity.kind, 'unknown', 'a write that escaped its Turn makes the span unprovable')
+  } finally {
+    release()
+    mock.mock.restore()
+    syncBuiltinESMExports()
     await rm(root, { recursive: true, force: true })
   }
 })

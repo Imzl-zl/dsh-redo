@@ -1,22 +1,25 @@
 /**
- * DOM regression net for the row the plugin owns: what a rewound Turn does to
- * the flow, and what each of the three actions does to the composer.
+ * DOM regression net for the seats the plugin owns: what a rewound Turn does to
+ * the flow, and what each Turn-tail action does to the composer.
  *
  * Hiding: the reported session was rewound from its first message; the model
  * context lost every later Turn and the transcript kept showing them. Hiding
- * started from this plugin's own `user` cell, and a goal round renders no such
- * cell, so a rewound goal Turn had nothing to trigger its removal.
+ * must not depend on a plugin-owned user row: a goal round renders no such row,
+ * so a rewound goal Turn would otherwise have nothing to trigger its removal.
  *
- * Actions: `撤回` is an immediate, permanent retraction performed by the Host
- * command, and `重新生成` rewrites the same span through the prompt path. The
- * two share one inline confirmation because both are destructive, and the
- * composer is only refilled after the Host says the retraction landed — a
- * refusal that still clobbered the composer would be the worst outcome this UI
- * can produce.
+ * Actions: the plugin appends one row per direct human message to
+ * `conversation.chat.turnTail`, and the confirmation/recovery panel lives in
+ * `conversation.input.dock`. `撤回` is an immediate, permanent retraction
+ * performed by the Host command, and `重新生成` rewrites the same span through
+ * the prompt path. The two share one block-level confirmation because both are
+ * destructive, and the composer is only refilled after the Host says the
+ * retraction landed — a refusal that still clobbered the composer would be the
+ * worst outcome this UI can produce.
  *
- * This renders the **real row component** into a real DOM shaped like the Chat
- * flow, then reads the marks the component wrote. Nothing of the plugin's own
- * code is mocked; only the Host props it is handed are.
+ * This renders the **real seat components** into a real DOM shaped like the Chat
+ * flow and input dock, then reads the marks and controls the components wrote.
+ * Nothing of the plugin's own code is mocked; only the Host props it is handed
+ * are.
  */
 
 import assert from 'node:assert/strict'
@@ -25,6 +28,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
+import { en } from '../src/client/locales.ts'
 
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/index.tsx', import.meta.url))],
@@ -58,6 +62,14 @@ function realm() {
     const value = dom.window[name]
     if (value !== undefined) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
+  // Count observer constructions: the plugin's observer budget is a contract here.
+  const observers = { made: 0 }
+  class CountingObserver extends dom.window.MutationObserver {
+    constructor(callback) {
+      super(callback)
+      observers.made += 1
+    }
+  }
   const module = { exports: {} }
   runInNewContext(bundle.outputFiles[0].text, {
     module,
@@ -74,7 +86,8 @@ function realm() {
     setTimeout,
     clearTimeout,
     queueMicrotask,
-    MutationObserver: dom.window.MutationObserver,
+    MutationObserver: CountingObserver,
+    AbortController: dom.window.AbortController ?? globalThis.AbortController,
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node,
@@ -82,7 +95,7 @@ function realm() {
     File: dom.window.File,
     btoa: dom.window.btoa,
   })
-  return { dom, entry: module.exports }
+  return { dom, entry: module.exports, observers: () => observers.made }
 }
 
 const { createRoot } = await import('react-dom/client')
@@ -94,11 +107,16 @@ const act = react.act ?? (await import('react-dom/test-utils')).act
  * @returns the document, the flow element, and the anchor the row mounts into.
  */
 function flow(turns) {
-  const { dom, entry } = realm()
+  const { dom, entry, observers } = realm()
   const document = dom.window.document
+  // The conversation wrapper names the Session for every flow inside it, which
+  // is how the visibility coordinator finds the flows it has to mark.
+  const conversation = document.createElement('div')
+  conversation.setAttribute('data-conversation-session', 'session-rewound')
+  document.body.append(conversation)
   const flowElement = document.createElement('div')
   flowElement.setAttribute('data-slot', 'conversation.chat.flow')
-  document.body.append(flowElement)
+  conversation.append(flowElement)
   let anchor = null
   for (const turn of turns) {
     const row = document.createElement('div')
@@ -107,86 +125,154 @@ function flow(turns) {
     flowElement.append(row)
     anchor = row
   }
-  return { dom, document, flowElement, anchor, entry }
+  return { dom, document, flowElement, anchor, entry, observers }
+}
+
+/** The idle operation snapshot, identity-stable so useSyncExternalStore does not loop. */
+const IDLE_OPERATIONS = { pending: undefined, busy: false, feedback: undefined, recovery: undefined }
+
+/** Echo a dictionary key and its parameters, so tests assert keys and counts. */
+function echoTranslate(key, params) {
+  return params === undefined
+    ? key
+    : `${key}(${Object.entries(params).map(([name, value]) => `${name}=${String(value)}`).join(',')})`
 }
 
 /**
- * The props the Host hands one user row, with everything the row does not drive.
+ * One Chat snapshot holding the direct human messages of the Turn under test.
  *
- * `t` echoes its key and its parameters instead of looking prose up: these tests
- * assert which dictionary key and which counts reached the DOM, not how one
- * language happens to word them.
+ * The real Chat snapshot classifies steering, injected context and turn
+ * triggers before the seat reads it; this double only offers the two members
+ * `turnTargets` consumes, so a fixture can express every classification the
+ * production seat relies on. `nodes` may be an array for the default Turn 11 or
+ * a `Map<turn, nodes>` when a test needs two Turns at once.
+ * @param nodes - `{ kind, visibility, data }` nodes in Turn order, or per-Turn.
+ * @returns the snapshot face.
+ */
+function chatSnapshot(nodes, turn = 11) {
+  const byTurn = nodes instanceof Map ? nodes : new Map([[turn, nodes]])
+  const byKey = new Map()
+  for (const [turn, turnNodes] of byTurn) {
+    turnNodes.forEach((node, index) => byKey.set(`turn-${String(turn)}-node-${String(index)}`, { turn, node }))
+  }
+  return {
+    locations: {
+      getTurn: turn => [...byKey.entries()]
+        .filter(([, entry]) => entry.turn === turn)
+        .map(([key]) => key),
+    },
+    nodes: { get: key => byKey.get(key)?.node },
+  }
+}
+
+/**
+ * The default target list: one answered Turn whose human message is seq 251.
+ * A test overrides `chatNodes` to express several messages, a goal Turn, or a
+ * steering/context node.
+ */
+const DEFAULT_CHAT_NODES = [{
+  kind: 'user',
+  visibility: 'visible',
+  data: { messageId: 'msg-1', seq: 251, content: [{ type: 'text', text: 'a message the human sent' }] },
+}]
+
+/**
+ * The props the Host hands one Turn-tail seat, plus the readers the separate
+ * visibility seat needs.
+ *
+ * Both seats are mounted together because a real Session has both: the tail
+ * actions inside a completed Turn, the coordinator in the input dock. Keeping
+ * them apart is what proves the hiding no longer depends on an action row.
  */
 function rowProps(overrides) {
+  const nodes = overrides.chatNodes ?? DEFAULT_CHAT_NODES
+  const turn = overrides.turn ?? { turn: 11 }
   return {
-    node: {
-      data: {
-        seq: 251,
-        time: 1_700_000_000_000,
-        content: [{ type: 'text', text: 'a message the human sent' }],
-        source: { kind: 'user', rpcId: 'rpc-1' },
-      },
-    },
-    renderFactorySlot: () => null,
-    loadImage: () => {},
-    t: (key, params) => params === undefined
-      ? key
-      : `${key}(${Object.entries(params).map(([name, value]) => `${name}=${String(value)}`).join(',')})`,
-    sessionId: 'session-rewound',
-    localeId: 'zh',
+    // A completed Turn, and deliberately not the message: `seq` here is the
+    // tail-closing seq and must never become a retraction target.
+    turn,
+    seq: 9999,
+    openFile: () => {},
+    t: echoTranslate,
     inputActions: { setDraft() {}, addAttachments: () => true },
-    useInput: (selector) => selector({ draft: '', attachmentIds: [] }),
-    resend: async () => ({ ok: true }),
-    retract: async () => ({ ok: true, draftIds: [] }),
-    focusComposer: () => {},
-    restoreFiles: async () => ({ ok: true, restored: 0, removed: 0, skipped: 0 }),
+    useInput: (selector) => selector({ draft: '', attachmentIds: [], draftRev: 0, phase: 'plain' }),
+    useChat: (selector) => selector(chatSnapshot(nodes, turn.turn)),
+    operations: {
+      subscribe: () => () => {},
+      snapshot: () => IDLE_OPERATIONS,
+    },
+    openAction: () => {},
     laterTurns: () => 0,
     subscribeRunning: () => () => {},
     isRunning: () => false,
+    fileChanges: () => 'none',
+    sessionId: 'session-rewound',
     subscribeSuperseded: () => () => {},
     supersededRevision: () => 0,
-    isHidden: () => false,
     shadowedCommandKeys: () => [],
     hiddenTurns: () => [],
-    changedFiles: () => false,
     ...overrides,
   }
 }
 
-/** Render one row into the flow's last Turn and flush its effects. */
+/**
+ * The props the visibility seat is given, taken from the same fixture.
+ * @param overrides - reader overrides.
+ * @returns the injected visibility face.
+ */
+function visibilityProps(overrides) {
+  const props = rowProps(overrides)
+  return {
+    sessionId: props.sessionId,
+    subscribeSuperseded: props.subscribeSuperseded,
+    supersededRevision: props.supersededRevision,
+    hiddenTurns: props.hiddenTurns,
+    shadowedCommandKeys: props.shadowedCommandKeys,
+  }
+}
+
+/** Render both seats into the flow's last Turn and flush their effects. */
 async function renderRow(target, overrides) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const { RedoUserMessage } = target.entry
+  const { RedoTurnTail, RedoVisibility } = target.entry
+  const props = rowProps(overrides)
+  const visibility = {
+    sessionId: props.sessionId,
+    subscribeSuperseded: props.subscribeSuperseded,
+    supersededRevision: props.supersededRevision,
+    hiddenTurns: props.hiddenTurns,
+    shadowedCommandKeys: props.shadowedCommandKeys,
+  }
   const root = createRoot(target.anchor)
   await act(async () => {
-    root.render(react.createElement(RedoUserMessage, rowProps(overrides)))
+    root.render(react.createElement(react.Fragment, null,
+      react.createElement(RedoVisibility, visibility),
+      react.createElement(RedoTurnTail, props)))
   })
   return root
 }
-
 /** Whether the flow's row for `turn` is marked hidden. */
 function hidden(target, turn) {
   return target.flowElement.querySelector(`[data-chat-turn="${String(turn)}"]`)
     ?.hasAttribute('data-dsh-redo-hidden') === true
 }
 
-/** One of the three icon buttons, found by the label the row gave it. */
+/** One of the two icon buttons, found by the label the seat gave it. */
 function actionButton(target, label) {
   return target.document.querySelector(`.dsh-redo-action[aria-label="${label}"]`)
 }
 
 /** One button of the inline confirmation, found by its visible text. */
 function confirmButton(target, label) {
-  return [...target.document.querySelectorAll('.dsh-redo-confirm button')]
+  return [...target.document.querySelectorAll('.dsh-redo-panel button')]
     .find(node => node.textContent === label)
 }
 
 /** The visible labels of the inline confirmation, in DOM order. */
 function confirmLabels(target) {
-  return [...target.document.querySelectorAll('.dsh-redo-confirm button')]
+  return [...target.document.querySelectorAll('.dsh-redo-panel button')]
     .map(node => node.textContent)
 }
-
 /** Fire a real click in this realm and let React flush the resulting render. */
 async function press(target, node) {
   assert.ok(node !== undefined && node !== null, 'the button must be on screen before it is clicked')
@@ -293,16 +379,16 @@ test('one row unmounting does not bring back a turn another row still hides', op
   // un-hide a Turn its sibling is still responsible for.
   const target = flow([2, 11])
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const { RedoUserMessage } = target.entry
-  const props = rowProps({ hiddenTurns: () => [2] })
+  const { RedoVisibility } = target.entry
+  const props = visibilityProps({ hiddenTurns: () => [2] })
   const first = createRoot(target.anchor)
   const secondAnchor = target.document.createElement('div')
   secondAnchor.setAttribute('data-chat-turn', '11')
   target.flowElement.append(secondAnchor)
   const second = createRoot(secondAnchor)
   await act(async () => {
-    first.render(react.createElement(RedoUserMessage, props))
-    second.render(react.createElement(RedoUserMessage, props))
+    first.render(react.createElement(RedoVisibility, props))
+    second.render(react.createElement(RedoVisibility, props))
   })
   assert.equal(hidden(target, 2), true)
 
@@ -340,11 +426,11 @@ test('a shared flow handles late turns and command cards without rescanning per 
   })
   const queries = t.mock.method(flowElement, 'querySelectorAll')
   let keys = ['command-first']
-  const props = rowProps({ hiddenTurns: () => [2, 3], shadowedCommandKeys: () => keys })
+  const props = visibilityProps({ hiddenTurns: () => [2, 3], shadowedCommandKeys: () => keys })
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const root = createRoot(anchor)
   const render = count => root.render(react.createElement(react.StrictMode, null,
-    Array.from({ length: count }, (_, key) => react.createElement(entry.RedoUserMessage, { ...props, key }))))
+    Array.from({ length: count }, (_, key) => react.createElement(entry.RedoVisibility, { ...props, key }))))
   await act(async () => { render(8) })
   const live = active.size
   const startup = queries.mock.callCount()
@@ -393,14 +479,17 @@ test('moving a hidden row between retained flows preserves the destination claim
   otherFlow.setAttribute('data-slot', 'conversation.chat.flow')
   const otherAnchor = document.createElement('div')
   otherFlow.append(otherAnchor)
-  document.body.append(otherFlow)
+  const otherConversation = document.createElement('div')
+  otherConversation.setAttribute('data-conversation-session', 'session-rewound')
+  otherConversation.append(otherFlow)
+  document.body.append(otherConversation)
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const otherRoot = createRoot(otherAnchor)
   const root = createRoot(target.anchor)
-  const props = rowProps({ hiddenTurns: () => [2] })
+  const props = visibilityProps({ hiddenTurns: () => [2] })
   try {
-    await act(async () => { otherRoot.render(react.createElement(entry.RedoUserMessage, props)) })
-    await act(async () => { root.render(react.createElement(entry.RedoUserMessage, props)) })
+    await act(async () => { otherRoot.render(react.createElement(entry.RedoVisibility, props)) })
+    await act(async () => { root.render(react.createElement(entry.RedoVisibility, props)) })
     const moved = flowElement.querySelector('[data-chat-turn="2"]')
     assert.equal(moved.hasAttribute('data-dsh-redo-hidden'), true)
     await act(async () => {
@@ -419,270 +508,747 @@ test('moving a hidden row between retained flows preserves the destination claim
 })
 
 // ---------------------------------------------------------------------------
-// Actions
+// Actions: two compact controls in the official row, one block-level panel
 // ---------------------------------------------------------------------------
 
-test('a row offers exactly the three actions under the bubble', options, async () => {
+/** A minimal external store, the shape the injected operation feed exposes. */
+function operationStore() {
+  let state = { pending: undefined, busy: false, feedback: undefined, recovery: undefined }
+  const listeners = new Set()
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    snapshot: () => state,
+    set(patch) {
+      state = { ...state, ...patch }
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+/**
+ * Mount the real Turn-tail actions and the real input-dock panel over one shared store.
+ * @param target - the flow fixture.
+ * @param overrides - row props, plus optional `panel`, `inputActions`, `useInput`.
+ * @returns both roots, the store, and every boundary call the components made.
+ */
+async function actionHarness(target, overrides = {}) {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const store = operationStore()
+  const opened = []
+  const runs = []
+  const adopted = []
+  let cancelled = 0
+  let discarded = 0
+  let dismissed = 0
+  const row = {
+    ...rowProps(overrides),
+    operations: { subscribe: store.subscribe, snapshot: store.snapshot },
+    openAction: (action, instant) => {
+      opened.push({ action, instant })
+      // Production opens the confirmation immediately and only the one-click
+      // retry starts without one.
+      if (!instant) store.set({ pending: action })
+    },
+  }
+  // The dock lives beside the flow, inside the conversation wrapper, exactly
+  // where the shipped input dock renders.
+  const dock = target.document.createElement('div')
+  dock.setAttribute('data-input-dock', '')
+  target.document.querySelector('[data-conversation-session]').append(dock)
+  const panel = {
+    t: row.t,
+    inputActions: overrides.inputActions ?? row.inputActions,
+    useInput: overrides.useInput ?? row.useInput,
+    operations: { subscribe: store.subscribe, snapshot: store.snapshot },
+    run: async (mode) => { runs.push(mode) },
+    cancel: () => { cancelled += 1; store.set({ pending: undefined }) },
+    adopt: (actions) => { adopted.push(actions); store.set({ recovery: undefined }) },
+    discard: () => { discarded += 1; store.set({ recovery: undefined }) },
+    dismiss: () => { dismissed += 1; store.set({ feedback: undefined }) },
+    ...(overrides.panel ?? {}),
+  }
+  const rowRoot = createRoot(target.anchor)
+  const panelRoot = createRoot(dock)
+  await act(async () => {
+    rowRoot.render(react.createElement(target.entry.RedoTurnTail, row))
+    panelRoot.render(react.createElement(target.entry.RedoOperationPanel, panel))
+  })
+  return {
+    store, opened, runs, adopted, row, panel, rowRoot, panelRoot, target, dock,
+    get cancelled() { return cancelled },
+    get discarded() { return discarded },
+    get dismissed() { return dismissed },
+    async update(patch) { await act(async () => { store.set(patch) }) },
+    async unmount() {
+      await act(async () => {
+        rowRoot.unmount()
+        panelRoot.unmount()
+      })
+    },
+  }
+}
+
+/** The confirmation's primary copy line. */
+function panelText(target) {
+  return target.document.querySelector('.dsh-redo-panel-text')?.textContent
+}
+
+/** The compact meta notes in the panel header, stripped of separators. */
+function panelNotes(target) {
+  return [...target.document.querySelectorAll('.dsh-redo-panel-note')]
+    .map(node => node.textContent.replace(/^\s*·\s*/u, ''))
+}
+
+test('a completed Turn with one message renders compact actions without repeating the message text', options, async () => {
   const target = flow([11])
-  const root = await renderRow(target)
+  const harness = await actionHarness(target)
 
   assert.deepEqual(
-    [...target.document.querySelectorAll('.dsh-redo-action')].map(node => node.getAttribute('aria-label')),
-    ['action.copy', 'action.retry', 'action.retract'],
+    [...harness.target.anchor.querySelectorAll('.dsh-redo-action')].map(node => node.getAttribute('aria-label')),
+    ['action.retry', 'action.retract'],
   )
-
-  await act(async () => { root.unmount() })
-})
-
-test('撤回 asks first even when nothing follows the message', options, async () => {
-  // A retraction is permanent, so it never fires from the button itself — even
-  // for the newest message, where there is no "later turns" cost to confirm.
-  const target = flow([11])
-  const root = await renderRow(target, { laterTurns: () => 0 })
-
-  await press(target, actionButton(target, 'action.retract'))
-
-  assert.notEqual(target.document.querySelector('.dsh-redo-confirm'), null, 'the permanent retraction always asks')
-  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retractOnly'])
-  assert.equal(target.document.querySelector('.dsh-redo-confirm-text').textContent, 'confirm.retractLatest')
-
-  await act(async () => { root.unmount() })
-})
-
-test('a retraction of a middle message names how many turns it takes with it', options, async () => {
-  const target = flow([2, 3, 11])
-  const root = await renderRow(target, { laterTurns: () => 2 })
-
-  await press(target, actionButton(target, 'action.retract'))
-
   assert.equal(
-    target.document.querySelector('.dsh-redo-confirm-text').textContent,
-    'confirm.retractText(count=2)',
+    harness.target.anchor.querySelector('.dsh-redo-tail-quote'),
+    null,
+    'a single-message Turn does not repeat the prompt right under its own reply',
   )
+  assert.equal(harness.target.anchor.querySelector('.dsh-redo-panel'), null, 'the confirmation is not inside the Turn tail')
+  assert.equal(harness.target.document.querySelector('[data-input-dock] .dsh-redo-panel'), null, 'nothing is open yet')
+
+  await harness.unmount()
+})
+
+test('official copy and a third-party action survive beside the Turn-tail controls', options, async () => {
+  const target = flow([11])
+  // The official user row owns the bubble, the clock, the copy button and any
+  // other plugin's action. The tail seat is a separate element, so mounting it
+  // must not replace or hide anything in that row.
+  const official = target.document.createElement('div')
+  const copy = target.document.createElement('button')
+  copy.setAttribute('data-official-copy', '')
+  const thirdParty = target.document.createElement('button')
+  thirdParty.setAttribute('data-third-party', '')
+  official.append(copy, thirdParty)
+  target.document.querySelector('[data-conversation-session]').append(official)
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const seat = target.document.createElement('div')
+  target.anchor.append(seat)
+  const root = createRoot(seat)
+  await act(async () => {
+    root.render(react.createElement(target.entry.RedoTurnTail, rowProps({
+      operations: { subscribe: () => () => {}, snapshot: () => IDLE_OPERATIONS },
+    })))
+  })
+
+  assert.notEqual(official.querySelector('[data-official-copy]'), null, 'the host copy button is untouched')
+  assert.notEqual(official.querySelector('[data-third-party]'), null, 'another plugin\'s action is untouched')
+  assert.equal(official.querySelectorAll('.dsh-redo-action').length, 0, 'redo renders nothing into the official user row')
+  assert.equal(seat.querySelectorAll('.dsh-redo-action').length, 2, 'the tail adds two controls')
 
   await act(async () => { root.unmount() })
 })
 
-test('the file variant offers four choices and says what it cannot restore', options, async () => {
+test('one Turn with two direct messages lists both and each action names its own seq', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target, {
+    chatNodes: [
+      {
+        kind: 'user',
+        visibility: 'visible',
+        data: { messageId: 'msg-1', seq: 251, content: [{ type: 'text', text: 'first question' }] },
+      },
+      {
+        kind: 'user',
+        visibility: 'visible',
+        data: { messageId: 'msg-2', seq: 260, content: [{ type: 'text', text: 'second question' }] },
+      },
+    ],
+  })
+  const rows = [...target.anchor.querySelectorAll('[data-dsh-redo-target]')]
+  assert.deepEqual(
+    rows.map(row => row.querySelector('.dsh-redo-tail-quote')?.textContent),
+    ['1first question', '2second question'],
+    'both messages are listed with their own summary; neither is collapsed into "the last one"',
+  )
+
+  // Each row's buttons carry their own target, so acting on one message cannot
+  // silently retract another. The first click is the instant regenerate path,
+  // which does not open a confirmation; the second opens one afterwards.
+  await press(target, rows[0].querySelector('.dsh-redo-action[aria-label="action.retry"]'))
+  assert.equal(harness.opened.at(-1).action.messageId, 'msg-1')
+  assert.equal(harness.opened.at(-1).action.target, 251)
+
+  await press(target, rows[1].querySelector('.dsh-redo-action[aria-label="action.retract"]'))
+  assert.equal(harness.opened.at(-1).action.messageId, 'msg-2')
+  assert.equal(harness.opened.at(-1).action.target, 260)
+
+  await harness.unmount()
+})
+
+test('the Turn tail closing seq is never used as a retraction target', options, async () => {
+  const target = flow([11])
+  // `seq` is what the host closes the Turn with; the human message is seq 251.
+  const harness = await actionHarness(target, { seq: 9999 })
+
+  await press(target, actionButton(target, 'action.retract'))
+
+  assert.equal(harness.opened.length, 1)
+  assert.equal(harness.opened[0].action.target, 251, 'the target comes from the human message, not from the tail owner')
+  assert.notEqual(harness.opened[0].action.target, 9999)
+
+  await harness.unmount()
+})
+
+test('a goal Turn with no direct human message renders nothing', options, async () => {
+  const target = flow([11])
+  // A goal round is a Turn with a goal-source message and no direct human node.
+  const harness = await actionHarness(target, { chatNodes: [] })
+
+  assert.equal(target.anchor.querySelector('.dsh-redo-tail'), null)
+  assert.equal(target.anchor.querySelectorAll('.dsh-redo-action').length, 0)
+  assert.equal(harness.opened.length, 0)
+
+  await harness.unmount()
+})
+
+test('steering, injected context, hidden and synthetic nodes are not targets', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target, {
+    chatNodes: [
+      { kind: 'context', visibility: 'visible', data: { seq: 240, content: [{ type: 'text', text: 'skill catalog' }] } },
+      { kind: 'steering', visibility: 'visible', data: { messageId: 'steer-1', seq: 252, content: [{ type: 'text', text: 'steer' }] } },
+      { kind: 'user', visibility: 'visible', data: { messageId: 'msg-1', seq: 251, content: [{ type: 'text', text: 'the real question' }] } },
+      { kind: 'user', visibility: 'hidden', data: { messageId: 'old-1', seq: 230, content: [{ type: 'text', text: 'retracted' }] } },
+      { kind: 'user', visibility: 'visible', data: { seq: 241, content: [{ type: 'text', text: 'synthetic without id' }] } },
+    ],
+  })
+  const rows = [...target.anchor.querySelectorAll('[data-dsh-redo-target]')]
+  assert.deepEqual(rows.map(row => row.getAttribute('data-dsh-redo-target')), ['msg-1'])
+
+  await press(target, actionButton(target, 'action.retract'))
+  assert.equal(harness.opened[0].action.target, 251)
+
+  await harness.unmount()
+})
+
+test('the tail reads the Turn it was given, not a fixed location', options, async () => {
   const target = flow([2, 11])
-  const root = await renderRow(target, { laterTurns: () => 1, changedFiles: () => true })
+  // Both Turns hold a human message; only the owner Turn's node may be listed.
+  const harness = await actionHarness(target, {
+    turn: { turn: 2 },
+    chatNodes: new Map([
+      [2, [{
+        kind: 'user',
+        visibility: 'visible',
+        data: { messageId: 'msg-2', seq: 260, content: [{ type: 'text', text: 'the turn two message' }] },
+      }]],
+      [11, [{
+        kind: 'user',
+        visibility: 'visible',
+        data: { messageId: 'msg-11', seq: 251, content: [{ type: 'text', text: 'the turn eleven message' }] },
+      }]],
+    ]),
+  })
+  const rows = [...target.anchor.querySelectorAll('[data-dsh-redo-target]')]
+  assert.deepEqual(rows.map(row => row.getAttribute('data-dsh-redo-target')), ['msg-2'])
+
+  await press(target, actionButton(target, 'action.retract'))
+  assert.equal(harness.opened[0].action.target, 260)
+  assert.equal(harness.opened[0].action.text, 'the turn two message')
+
+  await harness.unmount()
+})
+
+test('撤回 asks first, in a block-level panel above the composer', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target, { laterTurns: () => 0 })
+
+  await press(target, actionButton(target, 'action.retract'))
+
+  assert.equal(harness.opened.length, 1)
+  assert.equal(harness.opened[0].instant, false, 'a permanent retraction always asks')
+  assert.equal(harness.opened[0].action.target, 251)
+  assert.equal(panelText(target), 'confirm.retractLatest')
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.equal(target.document.querySelector('.dsh-redo-panel-quote'), null, 'the latest turn needs no repeated quote')
+  const panel = target.document.querySelector('.dsh-redo-panel')
+  assert.equal(panel.parentElement.hasAttribute('data-input-dock'), true, 'the panel is a dock block, not a Turn-tail child')
+  assert.equal(target.anchor.querySelector('.dsh-redo-panel'), null)
+
+  await harness.unmount()
+})
+
+test('a retraction of a middle message names how many turns it takes with it and previews the message', options, async () => {
+  const target = flow([2, 3, 11])
+  const harness = await actionHarness(target, { laterTurns: () => 2 })
+
+  await press(target, actionButton(target, 'action.retract'))
+
+  assert.equal(panelText(target), 'confirm.retractText(count=2)')
+  assert.equal(target.document.querySelector('.dsh-redo-panel-quote')?.textContent, 'a message the human sent')
+  assert.deepEqual(panelNotes(target), [])
+
+  await harness.unmount()
+})
+
+test('the file variant puts all choices in one row with one plain file status', options, async () => {
+  const target = flow([2, 11])
+  const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
 
   assert.deepEqual(confirmLabels(target), [
-    'confirm.cancel', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.retractAndRestore',
+    'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
   ])
-  const notes = [...target.document.querySelectorAll('.dsh-redo-confirm-note')].map(node => node.textContent)
-  assert.ok(notes.includes('restore.files'), 'the row says the turn changed files')
-  assert.deepEqual(
-    notes,
-    ['restore.files', 'restore.shellNote'],
-    'the shell caveat sits next to the choice it limits',
-  )
+  assert.deepEqual(panelNotes(target), ['restore.files'])
 
-  await act(async () => { root.unmount() })
+  await harness.unmount()
+})
+
+test('an unknown file verdict still offers the restore instead of assuming no files', options, async () => {
+  const target = flow([2, 11])
+  const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'unknown' })
+
+  await press(target, actionButton(target, 'action.retract'))
+
+  assert.deepEqual(confirmLabels(target), [
+    'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
+  ])
+  assert.deepEqual(panelNotes(target), ['restore.maybe'])
+
+  await harness.unmount()
+})
+
+test('a span that provably ran no tool keeps the one-click regenerate', options, async () => {
+  const target = flow([2, 11])
+  const harness = await actionHarness(target, {
+    laterTurns: () => 0,
+    fileChanges: () => 'none',
+  })
+
+  await press(target, actionButton(target, 'action.retry'))
+
+  assert.equal(harness.opened.length, 1)
+  assert.equal(harness.opened[0].instant, true, 'nothing is in flight to lose, so there is nothing to confirm')
+  assert.equal(target.document.querySelector('.dsh-redo-panel'), null)
+  assert.equal(harness.runs.length, 0, 'the decision belongs to the injected action, not the row')
+
+  await harness.unmount()
 })
 
 test('a non-empty composer is named as replaced before a retraction refills it', options, async () => {
   const target = flow([11])
-  const root = await renderRow(target, {
+  const harness = await actionHarness(target, {
     useInput: (selector) => selector({ draft: 'half-typed question', attachmentIds: [] }),
   })
 
   await press(target, actionButton(target, 'action.retract'))
 
-  const notes = [...target.document.querySelectorAll('.dsh-redo-confirm-note')].map(node => node.textContent)
-  assert.deepEqual(notes, ['confirm.retractReplace'])
+  assert.deepEqual(panelNotes(target), ['confirm.retractReplace'])
 
-  await act(async () => { root.unmount() })
+  await harness.unmount()
 })
 
-test('仅撤回对话 refills the composer only after the host confirmed the retraction', options, async () => {
+test('each confirmation button asks the operation layer for its own mode', options, async () => {
   const target = flow([11])
-  const seen = { draft: undefined, drafts: undefined, retracted: undefined, order: [] }
-  const root = await renderRow(target, {
-    inputActions: {
-      setDraft(text) { seen.draft = text; seen.order.push('draft') },
-      addAttachments(ids) { seen.drafts = ids; seen.order.push('attachments'); return true },
-    },
-    focusComposer: () => { seen.order.push('focus') },
-    retract: async (seq, images, restore) => {
-      seen.retracted = { seq, images, restore }
-      return { ok: true, draftIds: ['draft-1'] }
-    },
-  })
-
-  await press(target, actionButton(target, 'action.retract'))
-  assert.equal(seen.draft, undefined, 'opening the confirmation must not touch the composer')
-
-  await pressAndSettle(target, confirmButton(target, 'confirm.retractOnly'))
-
-  // Field by field: the argument object was built inside the plugin's realm, so
-  // a structural deep-equal would trip over the foreign prototypes.
-  assert.equal(seen.retracted?.seq, 251)
-  assert.equal(seen.retracted?.images.length, 0)
-  assert.equal(seen.retracted?.restore, false)
-  assert.equal(seen.draft, 'a message the human sent')
-  assert.deepEqual(seen.drafts, ['draft-1'])
-  // The keyboard comes first: the composer's own `focus()` restores the caret
-  // it last held, so focusing after the refill would put the caret back at the
-  // start. `setDraft` is what moves it to the end of the restored text.
-  assert.deepEqual(seen.order, ['focus', 'draft', 'attachments'])
-  assert.equal(target.document.querySelector('.dsh-redo-confirm'), null)
-
-  await act(async () => { root.unmount() })
-})
-
-test('a refused retraction shows the host reason and refills nothing', options, async () => {
-  const target = flow([11])
-  const seen = { draft: undefined, drafts: undefined, focus: 0 }
-  const root = await renderRow(target, {
-    inputActions: {
-      setDraft(text) { seen.draft = text },
-      addAttachments(ids) { seen.drafts = ids; return true },
-    },
-    focusComposer: () => { seen.focus += 1 },
-    retract: async () => ({ ok: false, code: 'rejected', message: 'redo: the session is still generating' }),
-  })
+  const harness = await actionHarness(target, { fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
   await pressAndSettle(target, confirmButton(target, 'confirm.retractOnly'))
-
-  assert.equal(seen.draft, undefined, 'a refused retraction must leave the composer alone')
-  assert.equal(seen.drafts, undefined)
-  assert.equal(seen.focus, 0, 'and must not steal the caret either')
-  assert.equal(
-    target.document.querySelector('.dsh-redo-inline-error')?.textContent,
-    'redo: the session is still generating',
-  )
-
-  await act(async () => { root.unmount() })
-})
-
-test('撤回并恢复文件 asks the host for both in one call', options, async () => {
-  const target = flow([11])
-  const seen = { retracted: undefined }
-  const root = await renderRow(target, {
-    changedFiles: () => true,
-    retract: async (seq, images, restore) => {
-      seen.retracted = { seq, images, restore }
-      return { ok: true, draftIds: [] }
-    },
-  })
-
-  await press(target, actionButton(target, 'action.retract'))
   await pressAndSettle(target, confirmButton(target, 'confirm.retractAndRestore'))
+  await pressAndSettle(target, confirmButton(target, 'restore.onlyFiles'))
+  assert.deepEqual(harness.runs, ['retract', 'retract-restore', 'restore'])
 
-  assert.equal(seen.retracted?.seq, 251)
-  assert.equal(seen.retracted?.images.length, 0)
-  assert.equal(seen.retracted?.restore, true)
-
-  await act(async () => { root.unmount() })
+  await harness.unmount()
 })
 
-test('仅恢复文件 reports what the host actually restored', options, async () => {
+test('重新生成 confirms with its own modes when later turns would leave', options, async () => {
+  const target = flow([2, 11])
+  const harness = await actionHarness(target, { laterTurns: () => 3, fileChanges: () => 'changed' })
+
+  await press(target, actionButton(target, 'action.retry'))
+  assert.equal(panelText(target), 'confirm.retryText(count=3)')
+  assert.deepEqual(confirmLabels(target), [
+    'confirm.retryAndRestore', 'confirm.retryOnly', 'restore.onlyFiles', 'confirm.cancel',
+  ])
+
+  await pressAndSettle(target, confirmButton(target, 'confirm.retryAndRestore'))
+  await pressAndSettle(target, confirmButton(target, 'confirm.retryOnly'))
+  assert.deepEqual(harness.runs, ['retry-restore', 'retry'])
+
+  await harness.unmount()
+})
+
+test('a busy operation disables every confirmation control and stays visible', options, async () => {
   const target = flow([11])
-  const seen = { restored: 0 }
-  const root = await renderRow(target, {
-    changedFiles: () => true,
-    restoreFiles: async (seq) => {
-      seen.restored = seq
-      return { ok: true, restored: 2, removed: 1, skipped: 3 }
-    },
-  })
+  const harness = await actionHarness(target, { fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
-  await pressAndSettle(target, confirmButton(target, 'restore.onlyFiles'))
+  await harness.update({ busy: true })
 
-  assert.equal(seen.restored, 251)
+  const panel = target.document.querySelector('.dsh-redo-panel')
+  assert.equal(panel.getAttribute('aria-busy'), 'true')
+  for (const button of panel.querySelectorAll('button')) {
+    // Cancel stays available so a stuck panel is never a trap; the destructive
+    // choices are refused while one is already running.
+    if (button.textContent === 'confirm.cancel') continue
+    assert.equal(button.disabled, true, `${button.textContent} must be disabled while busy`)
+  }
+  // The Turn-tail actions keep their own busy signal, which is what shows the
+  // action is still running while the block panel states the same thing.
+  for (const button of target.anchor.querySelectorAll('.dsh-redo-action')) {
+    assert.equal(button.hasAttribute('data-action-ongoing'), true)
+    assert.equal(button.disabled, true)
+  }
+
+  await harness.unmount()
+})
+
+test('Escape cancels the open confirmation', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  await press(target, actionButton(target, 'action.retract'))
+  const panel = target.document.querySelector('.dsh-redo-panel')
+  await act(async () => {
+    panel.dispatchEvent(new target.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  })
+
+  assert.equal(harness.cancelled, 1)
+  assert.equal(target.document.querySelector('.dsh-redo-panel'), null)
+
+  await harness.unmount()
+})
+
+test('the panel keeps a block-level placeholder while an action runs', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  await harness.update({ pending: undefined, feedback: undefined, recovery: undefined, busy: true })
+
+  // A running action is not silence: the dock states that it is working, so the
+  // user does not read the empty panel as "nothing happened".
+  const placeholder = target.document.querySelector('[data-dsh-redo-busy]')
+  assert.equal(placeholder?.textContent, 'panel.busy')
+  assert.equal(placeholder?.closest('[data-dsh-redo-panel]') === null, false, 'the placeholder is the dock panel')
+
+  await harness.unmount()
+})
+
+test('the feedback line leaves only when it is explicitly dismissed', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+  await harness.update({ pending: undefined, feedback: { tone: 'status', counts: { restored: 1, removed: 0, skipped: 0 } } })
+
+  const dismiss = target.document.querySelector('.dsh-redo-panel-result .dsh-redo-link')
+  assert.equal(dismiss?.textContent, 'feedback.dismiss')
+  // No timer: the line is still there after a wait, so the only exit is a click
+  // the user makes. A restore report that vanished on its own would take away
+  // the one explanation of what the restore did.
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.ok(target.document.querySelector('.dsh-redo-panel-result') !== null)
+  await pressAndSettle(target, dismiss)
+  assert.equal(harness.dismissed, 1)
+  assert.equal(target.document.querySelector('.dsh-redo-panel-result'), null)
+
+  await harness.unmount()
+})
+test('an error is shown in the live panel, not in the row a retraction removed', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  await harness.update({ pending: undefined, feedback: { tone: 'error', failure: { ok: false, code: 'running' } } })
+
+  const error = target.document.querySelector('.dsh-redo-panel-error')
+  // The line carries its own explicit close ("dismiss") beside the message: the
+  // feedback has no timer, so the only way it leaves is a deliberate action.
+  assert.match(error?.textContent ?? '', /^error\.running/)
+  assert.match(error?.textContent ?? '', /feedback\.dismiss$/)
+  assert.equal(error?.getAttribute('role'), 'alert')
+  assert.equal(target.anchor.querySelector('.dsh-redo-inline-error'), null, 'no error is stranded in the action seat')
+
+  await harness.unmount()
+})
+
+test('a finished restore reports its counts once', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  await harness.update({
+    pending: undefined,
+    feedback: { tone: 'status', counts: { restored: 2, removed: 1, skipped: 3 }, detail: 'range incomplete: turn 3 was recycled' },
+  })
+
   assert.equal(
-    target.document.querySelector('.dsh-redo-inline-result')?.textContent,
+    target.document.querySelector('.dsh-redo-panel-result .dsh-redo-panel-text')?.textContent,
     'restore.result(restored=2,removed=1,skipped=3)',
   )
-  assert.equal(target.document.querySelector('.dsh-redo-confirm'), null, 'the choice closes once it ran')
-
-  await act(async () => { root.unmount() })
-})
-
-test('a refused file restore shows the host verdict instead of a count line', options, async () => {
-  const target = flow([11])
-  const root = await renderRow(target, {
-    changedFiles: () => true,
-    restoreFiles: async () => ({ ok: false, code: 'rejected', message: 'redo: turn 11 changed no files' }),
-  })
-
-  await press(target, actionButton(target, 'action.retract'))
-  await pressAndSettle(target, confirmButton(target, 'restore.onlyFiles'))
-
-  assert.equal(target.document.querySelector('.dsh-redo-inline-result'), null)
   assert.equal(
-    target.document.querySelector('.dsh-redo-inline-error')?.textContent,
-    'redo: turn 11 changed no files',
+    target.document.querySelector('.dsh-redo-panel-detail')?.textContent,
+    'range incomplete: turn 3 was recycled',
+    'a partial range is not reported as a clean count line',
   )
 
-  await act(async () => { root.unmount() })
+  await harness.unmount()
 })
 
-test('重新生成 with nothing after it and no file change is one click', options, async () => {
+test('recovered content is offered with an explicit adopt choice', options, async () => {
   const target = flow([11])
-  let resent = 0
-  const root = await renderRow(target, {
-    laterTurns: () => 0,
-    changedFiles: () => false,
-    resend: async () => { resent += 1; return { ok: true } },
-  })
+  const harness = await actionHarness(target)
 
-  await pressAndSettle(target, actionButton(target, 'action.retry'))
+  await harness.update({ recovery: { text: 'a message the human sent', files: [], auto: false } })
 
-  assert.equal(resent, 1)
-  assert.equal(target.document.querySelector('.dsh-redo-confirm'), null, 'nothing to confirm')
+  assert.equal(panelText(target), 'recovery.text')
+  assert.deepEqual(confirmLabels(target), ['recovery.adopt', 'recovery.discard'])
+  await pressAndSettle(target, confirmButton(target, 'recovery.adopt'))
+  assert.equal(harness.adopted.length, 1, 'the panel hands the live composer actions to the adoption path')
+  assert.equal(harness.adopted[0], harness.panel.inputActions)
 
-  await act(async () => { root.unmount() })
+  await harness.unmount()
 })
 
-test('重新生成 confirms when later turns would leave, and offers the file restore', options, async () => {
-  const target = flow([2, 11])
-  const seen = []
-  const root = await renderRow(target, {
-    laterTurns: () => 3,
-    changedFiles: () => true,
-    resend: async (_seq, _parts, restore) => { seen.push(restore); return { ok: true } },
-  })
-
-  await press(target, actionButton(target, 'action.retry'))
-  assert.deepEqual(confirmLabels(target), [
-    'confirm.cancel', 'confirm.retryOnly', 'restore.onlyFiles', 'confirm.retryAndRestore',
-  ])
-  // The text node itself: the notes below it are separate spans.
-  assert.equal(target.document.querySelector('.dsh-redo-confirm-text').firstChild.textContent, 'confirm.retryText(count=3)')
-
-  await pressAndSettle(target, confirmButton(target, 'confirm.retryAndRestore'))
-  assert.deepEqual(seen, [true])
-
-  await act(async () => { root.unmount() })
-})
-
-test('a retry whose send failed after the retraction puts the content back', options, async () => {
+test('discarding recovered content removes it', options, async () => {
   const target = flow([11])
-  const seen = { draft: undefined, drafts: undefined }
-  const root = await renderRow(target, {
-    changedFiles: () => true,
-    inputActions: {
-      setDraft(text) { seen.draft = text },
-      addAttachments(ids) { seen.drafts = ids; return true },
+  const harness = await actionHarness(target)
+
+  await harness.update({ recovery: { text: 'x', files: [], auto: false } })
+  await pressAndSettle(target, confirmButton(target, 'recovery.discard'))
+
+  assert.equal(harness.discarded, 1)
+  assert.equal(target.document.querySelector('.dsh-redo-panel'), null)
+
+  await harness.unmount()
+})
+
+test('an empty composer adopts recovered content automatically, a typed one never is', options, async () => {
+  const empty = flow([11])
+  const emptyHarness = await actionHarness(empty)
+  await emptyHarness.update({ recovery: { text: 'kept', files: [], auto: true } })
+  assert.equal(emptyHarness.adopted.length, 1, 'an empty composer at confirmation time and now adopts without asking')
+  await emptyHarness.unmount()
+
+  const occupied = flow([11])
+  const occupiedHarness = await actionHarness(occupied, {
+    useInput: (selector) => selector({ draft: 'typed while it ran', attachmentIds: [] }),
+  })
+  await occupiedHarness.update({ recovery: { text: 'kept', files: [], auto: true } })
+  assert.equal(occupiedHarness.adopted.length, 0, 'a draft typed meanwhile is never overwritten')
+  assert.equal(panelText(occupied), 'recovery.text', 'the explicit choice stays reachable')
+  await occupiedHarness.unmount()
+})
+
+test('the seat formats through the provided locale function, not an internal one', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target, {
+    t: (key, params) => {
+      const template = en[key] ?? key
+      if (params === undefined) return template
+      return Object.entries(params).reduce(
+        (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+        template,
+      )
     },
-    resend: async () => ({ ok: false, code: 'rejected', message: 'carrier stopped', draftIds: ['draft-7'] }),
   })
 
-  await press(target, actionButton(target, 'action.retry'))
-  await pressAndSettle(target, confirmButton(target, 'confirm.retryAndRestore'))
+  assert.deepEqual(
+    [...target.anchor.querySelectorAll('.dsh-redo-action')].map(node => node.getAttribute('aria-label')),
+    ['Regenerate', 'Retract'],
+  )
+  await press(target, actionButton(target, 'Retract'))
+  assert.equal(panelText(target), 'Retract this message?')
 
-  assert.equal(target.document.querySelector('.dsh-redo-inline-error')?.textContent, 'carrier stopped')
-  // 重新生成并恢复文件 retracts before it sends, so by the time the send fails
-  // the message is already out of the log. The drafts it returns are the only
-  // thing standing between that failure and losing what the user wrote.
-  assert.equal(seen.draft, 'a message the human sent')
-  assert.deepEqual(seen.drafts, ['draft-7'])
+  await harness.unmount()
+})
+// ---------------------------------------------------------------------------
+// Visibility ownership and flow discovery (R7, R8)
+// ---------------------------------------------------------------------------
+
+test('revisions never accumulate mark claims: one unmount releases them all', options, async () => {
+  const target = flow([2, 11])
+  let revision = 0
+  let turns = [2]
+  const listeners = new Set()
+  const props = visibilityProps({
+    hiddenTurns: () => turns,
+    supersededRevision: () => revision,
+    subscribeSuperseded: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(target.anchor)
+  await act(async () => { root.render(react.createElement(target.entry.RedoVisibility, props)) })
+  assert.equal(hidden(target, 2), true)
+
+  // Table changes are refreshes, not new coordinators: they must not add a
+  // claim that the single unmount below can never release.
+  for (let change = 0; change < 20; change += 1) {
+    await act(async () => {
+      revision += 1
+      turns = [2]
+      for (const listener of listeners) listener()
+    })
+  }
+  assert.equal(hidden(target, 2), true)
 
   await act(async () => { root.unmount() })
+  assert.equal(hidden(target, 2), false, 'the last coordinator leaving must take the marks down')
+})
+
+test('a flow rebuilt by a view switch is claimed without a log change', options, async () => {
+  const { dom, entry, observers } = realm()
+  const document = dom.window.document
+  // The conversation wrapper persists across a view switch; the flow inside it
+  // is replaced. The coordinator lives in the input dock, not in the flow.
+  const conversation = document.createElement('div')
+  conversation.setAttribute('data-conversation-session', 'session-rewound')
+  document.body.append(conversation)
+  const dock = document.createElement('div')
+  dock.setAttribute('data-input-dock', '')
+  conversation.append(dock)
+  const buildFlow = () => {
+    const element = document.createElement('div')
+    element.setAttribute('data-slot', 'conversation.chat.flow')
+    for (const turn of [2, 11]) {
+      const row = document.createElement('div')
+      row.setAttribute('data-chat-turn', String(turn))
+      row.setAttribute('data-chat-node-key', `node-${turn}`)
+      element.append(row)
+    }
+    conversation.append(element)
+    return element
+  }
+  const oldFlow = buildFlow()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(dock)
+  await act(async () => {
+    root.render(react.createElement(entry.RedoVisibility, visibilityProps({ hiddenTurns: () => [2] })))
+  })
+  assert.equal(oldFlow.querySelector('[data-chat-turn="2"]').hasAttribute('data-dsh-redo-hidden'), true)
+
+  // Switch away and back: no event-window revision, only new DOM.
+  await act(async () => { oldFlow.remove() })
+  let newFlow
+  await act(async () => {
+    newFlow = buildFlow()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+
+  assert.equal(
+    newFlow.querySelector('[data-chat-turn="2"]').hasAttribute('data-dsh-redo-hidden'),
+    true,
+    'a flow rebuilt with no log change must still hide the rewound turn',
+  )
+  assert.equal(newFlow.querySelector('[data-chat-turn="11"]').hasAttribute('data-dsh-redo-hidden'), false)
+
+  await act(async () => { root.unmount() })
+  assert.equal(newFlow.querySelector('[data-chat-turn="2"]').hasAttribute('data-dsh-redo-hidden'), false)
+})
+// ---------------------------------------------------------------------------
+// R8: claims, readers and discovery are paired
+// ---------------------------------------------------------------------------
+
+test('two coordinators with different readers each register their own claim', options, async () => {
+  const target = flow([2, 11])
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { RedoVisibility } = target.entry
+  const firstAnchor = target.document.createElement('div')
+  firstAnchor.setAttribute('data-chat-turn', '2')
+  const secondAnchor = target.document.createElement('div')
+  secondAnchor.setAttribute('data-chat-turn', '11')
+  target.flowElement.append(firstAnchor, secondAnchor)
+  const first = createRoot(firstAnchor)
+  const second = createRoot(secondAnchor)
+
+  await act(async () => {
+    first.render(react.createElement(RedoVisibility, visibilityProps({ hiddenTurns: () => [2] })))
+    second.render(react.createElement(RedoVisibility, visibilityProps({ hiddenTurns: () => [11] })))
+  })
+  assert.equal(hidden(target, 2), true)
+  assert.equal(hidden(target, 11), true)
+
+  await act(async () => { first.unmount() })
+  assert.equal(hidden(target, 2), false, 'the unmounted claim releases only its own reader')
+  assert.equal(hidden(target, 11), true, 'the survivor installed its reader on the flow too')
+
+  await act(async () => { second.unmount() })
+  assert.equal(hidden(target, 11), false)
+})
+
+test('every coordinator of one conversation wrapper shares a single discovery observer', options, async t => {
+  const target = flow([2, 11])
+  const { document, flowElement, entry, observers } = target
+  const conversation = document.querySelector('[data-conversation-session]')
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const props = visibilityProps({ hiddenTurns: () => [2] })
+  const roots = []
+  for (let index = 0; index < 3; index += 1) {
+    const anchor = document.createElement('div')
+    anchor.setAttribute('data-chat-turn', '11')
+    flowElement.append(anchor)
+    roots.push(createRoot(anchor))
+  }
+  // A coordinator must never search the whole document for flows: the wrapper it
+  // sits in is the only place its own Session can render.
+  const documentQueries = t.mock.method(document, 'querySelectorAll')
+  try {
+    const before = observers()
+    await act(async () => {
+      for (const root of roots) root.render(react.createElement(entry.RedoVisibility, props))
+    })
+    const documentFlowScans = documentQueries.mock.calls
+      .filter(call => String(call.arguments[0]).includes('conversation.chat.flow')).length
+    assert.equal(documentFlowScans, 0, 'flows are discovered inside the conversation wrapper, not the document')
+    // One line-level observer for the flow and **one** discovery observer for the
+    // wrapper, no matter how many coordinators live in it.
+    assert.equal(observers() - before, 2, `one discovery observer per wrapper, one per flow; made ${observers() - before}`)
+
+    // The shared observer is what finds a flow that arrives after the mount.
+    const late = document.createElement('div')
+    late.setAttribute('data-slot', 'conversation.chat.flow')
+    const lateRow = document.createElement('div')
+    lateRow.setAttribute('data-chat-turn', '2')
+    late.append(lateRow)
+    await act(async () => { conversation.append(late) })
+    assert.equal(lateRow.hasAttribute('data-dsh-redo-hidden'), true, 'a late flow inside the wrapper is marked')
+  } finally {
+    for (const root of roots) await act(async () => root.unmount())
+  }
+})
+
+test('the panel shows one snapshot status line and stays quiet on plain text', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+  const pending = {
+    kind: 'retract', messageId: 'msg-1', target: 5, text: 'a message', images: [],
+    laterTurns: 0, fileChanges: 'changed', composerEmpty: true, draftRev: 0, attachmentIds: [],
+  }
+  await harness.update({ pending, evidence: { state: 'available', candidates: 3, integrity: { kind: 'complete' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=3)'])
+
+  await harness.update({ evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsUnknown'])
+
+  await harness.update({ evidence: { state: 'partial', candidates: 2, integrity: { kind: 'swept', detail: 'reclaimed' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartial'])
+
+  // A plain-text span with no tool activity never shows an alarming "unknown"
+  // snapshot line even when C2 could not read the index.
+  await harness.update({
+    pending: { ...pending, fileChanges: 'none' },
+    evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } },
+  })
+  assert.deepEqual(panelNotes(target), [])
+
+  await harness.update({
+    pending: { ...pending, fileChanges: 'none' },
+    evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'complete' }, reason: 'plain' },
+  })
+  assert.deepEqual(panelNotes(target), [])
+
+  await harness.unmount()
 })

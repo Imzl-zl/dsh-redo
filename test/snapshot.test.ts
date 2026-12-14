@@ -795,11 +795,13 @@ test('a same-named file replaced after the plan is not overwritten', async () =>
 
     const plan = await planRestore(stored, f.config)
     assert.deepEqual(plan.skipped, [])
-    // A different file now occupies the same name. Its bytes differ, so a
-    // bytes-only check would call this a conflict too — but the decisive fact is
-    // the identity, and the test that pins it is the one below.
-    await rm(path, { force: true })
-    await writeFile(path, 'impostor wrote this')
+    // A different file now occupies the same name. Replacing via rename while
+    // the original still exists guarantees a distinct inode on POSIX as well as
+    // Windows (an unlink followed immediately by create can reuse the freed ino
+    // on ext4/tmpfs).
+    const replacement = join(f.workspace, 'replaced.new.txt')
+    await writeFile(replacement, 'impostor wrote this')
+    await rename(replacement, path)
 
     const report = await applyRestorePlan(plan, { config: f.config, overwrite: true })
     assert.deepEqual(report.restored, [], 'the plan named a file that no longer exists')
@@ -823,10 +825,12 @@ test('identity, not content, decides: an identical file at the same name is stil
     const stored = await capture.close(OBSERVED)
 
     const plan = await planRestore(stored, f.config)
-    await rm(path, { force: true })
-    // Same bytes as the captured copy: a comparison of content alone cannot tell
+    // Same bytes as the captured copy, replaced atomically via rename so the
+    // new file gets a distinct inode: a comparison of content alone cannot tell
     // this is a different file, which is exactly why the plan records dev+ino.
-    await writeFile(path, 'original')
+    const replacement = join(f.workspace, 'same-bytes.new.txt')
+    await writeFile(replacement, 'original')
+    await rename(replacement, path)
 
     const report = await applyRestorePlan(plan, { config: f.config, overwrite: false })
     assert.deepEqual(report.restored, [])

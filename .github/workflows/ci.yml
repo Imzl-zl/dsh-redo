@@ -83,9 +83,10 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/pin-dsh-deps.mjs --target ${{ matrix.target }}
-      # `npm install`, not `npm ci`: the pinned manifest no longer matches the
-      # root lockfile, and this graph is meant to be built fresh.
-      - run: npm install --no-audit --no-fund
+      # Drop the root lockfile before resolving a pinned target: keeping the
+      # root target's lockfile makes npm retain its transitive cordis/dsh tree
+      # and ERESOLVE against the pinned graph.
+      - run: rm -f package-lock.json && npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

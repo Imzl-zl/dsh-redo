@@ -25,7 +25,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 > 空会话元数据误告警已修：`warnUnassembled` 只在窗口包含真正对话事件（`user/message` / `assistant/message` / `command/run` / `turn/start`）而 Chat 节点仍为空时才告警，新建会话实测 0 error / 0 warn。
 
-> UI 已按原生极简风收口：单条用户消息的 `turnTail` 只渲染 `↻ 重新生成` / `↶ 撤回`，不复读原文（多条消息才带编号摘要）；`conversation.input.dock` 面板用 `--dsh-composer-card-max-width` 与输入框左右齐平居中，去掉 3 条圆点与次级下划线行，合并为最多 1 句大白话文件状态 + 单行 4 按钮（`取消` 靠右），纯对话确认收成 1 行。
+> UI 已按原生极简风收口：单条用户消息的 `turnTail` 只渲染 `↻ 重新生成` / `↶ 撤回`，不复读原文（多条消息才带编号摘要）；确认条与未撤回的报错/「仅还原文件」结果**直接原地展开在被点击轮次的 `turnTail` 正下方**（与正文区/编辑卡片同宽齐平，取消不强拉焦点到底部），避免长对话上下跨屏移动；撤回后已消失轮次的原文恢复（`recovery`）与无归属/提交后报错由 `conversation.input.dock` 承接（用 `--dsh-composer-card-max-width` 与输入框左右齐平居中）。
 
 > 交付口径补充：S11 的“按本次 turn 收口”落实为 `turn/end` 或 dispose（`agent/request` 钩子本身没有 signal 通道，所以那里只能靠 token/target/身份复核，已如实披露，不宣称取消可穿透到 apply）。
 

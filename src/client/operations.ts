@@ -134,8 +134,8 @@ export interface OperationFailure {
 
 /** The one line the panel shows after an action. */
 export type OperationFeedback =
-  | { readonly tone: 'error'; readonly failure: OperationFailure }
-  | { readonly tone: 'status'; readonly counts: RestoreCounts; readonly detail?: string }
+  | { readonly tone: 'error'; readonly failure: OperationFailure; readonly messageId?: string }
+  | { readonly tone: 'status'; readonly counts: RestoreCounts; readonly detail?: string; readonly messageId?: string }
 
 /** Everything the panel renders for one Session. */
 export interface OperationSnapshot {
@@ -143,6 +143,8 @@ export interface OperationSnapshot {
   readonly pending: PendingAction | undefined
   /** A destructive action is being carried out. */
   readonly busy: boolean
+  /** Durable id of the message whose action is currently running, if any. */
+  readonly activeMessageId?: string | undefined
   /** The last outcome, cleared when a new action starts. */
   readonly feedback: OperationFeedback | undefined
   /** Content that may need an explicit "adopt" choice. */
@@ -240,21 +242,40 @@ export class SessionOperations {
    */
   begin(): boolean {
     if (this.state.busy) return false
-    this.publish({ ...this.state, pending: undefined, busy: true, feedback: undefined })
+    const activeMessageId = this.state.pending?.messageId
+    this.publish({
+      ...this.state,
+      pending: undefined,
+      busy: true,
+      activeMessageId,
+      feedback: undefined,
+    })
     return true
   }
 
   /** Release the Session once the action settled, whatever the outcome. */
   end(): void {
-    this.publish({ ...this.state, busy: false })
+    this.publish({ ...this.state, busy: false, activeMessageId: undefined })
   }
 
   /**
    * Record a failure and close the confirmation.
+   *
+   * Failures before a permanent commit stay anchored to the message the user
+   * clicked (that Turn is still on screen); failures after commit, or during
+   * composer adoption, have no live Turn left and surface in the input dock.
+   *
    * @param failure - the failed branch to show.
    */
   fail(failure: OperationFailure): void {
-    this.publish({ pending: undefined, busy: this.state.busy, feedback: { tone: 'error', failure }, recovery: this.state.recovery })
+    const messageId = failure.committed === true ? undefined : this.state.activeMessageId
+    this.publish({
+      pending: undefined,
+      busy: this.state.busy,
+      activeMessageId: this.state.activeMessageId,
+      feedback: { tone: 'error', failure, ...messageId === undefined ? {} : { messageId } },
+      recovery: this.state.recovery,
+    })
   }
 
   /**
@@ -265,7 +286,8 @@ export class SessionOperations {
     this.publish({
       pending: action,
       busy: this.state.busy,
-      feedback: { tone: 'error', failure: { ok: false, code: 'changed' } },
+      activeMessageId: this.state.activeMessageId,
+      feedback: { tone: 'error', failure: { ok: false, code: 'changed' }, messageId: action.messageId },
       recovery: this.state.recovery,
     })
   }
@@ -275,7 +297,13 @@ export class SessionOperations {
    * @param recovery - text and files read before the permanent step.
    */
   recover(recovery: RecoveryContent): void {
-    this.publish({ pending: undefined, busy: this.state.busy, feedback: undefined, recovery })
+    this.publish({
+      pending: undefined,
+      busy: this.state.busy,
+      activeMessageId: this.state.activeMessageId,
+      feedback: undefined,
+      recovery,
+    })
   }
 
   /**
@@ -300,10 +328,17 @@ export class SessionOperations {
    * @param detail - the trailing explanation, when the Host gave one.
    */
   restored(counts: RestoreCounts, detail?: string): void {
+    const messageId = this.state.activeMessageId
     this.publish({
       pending: undefined,
       busy: this.state.busy,
-      feedback: { tone: 'status', counts, ...detail === undefined ? {} : { detail } },
+      activeMessageId: this.state.activeMessageId,
+      feedback: {
+        tone: 'status',
+        counts,
+        ...detail === undefined ? {} : { detail },
+        ...messageId === undefined ? {} : { messageId },
+      },
       recovery: this.state.recovery,
     })
   }

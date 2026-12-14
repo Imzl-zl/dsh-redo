@@ -9,6 +9,21 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-14
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1`.
+
+### Changed
+
+- **Confirmations now open in place right below the clicked Turn.** Clicking `撤回` or `重新生成` expands the
+  compact confirmation card directly inside that Turn's `conversation.chat.turnTail` (6px below the buttons,
+  aligned to the transcript column) instead of jumping down to the bottom composer dock, eliminating long
+  pointer travel on multi-turn chats. Cancelling also keeps scroll position instead of pulling focus to the
+  bottom composer.
+- **Anchored vs. post-commit outcomes stay separated cleanly.** Restore-only results and pre-commit failures
+  stay in place beneath the clicked Turn; recovered text/images (`recovery`) and post-commit failures whose
+  Turn already left the timeline continue to render in `conversation.input.dock` above the composer.
+
 ## [0.7.0] - 2026-12-14
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1` (one plugin version, one tarball, no host-version branches).
@@ -787,7 +802,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.0...v0.6.1

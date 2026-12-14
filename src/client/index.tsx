@@ -68,12 +68,13 @@ import {
   type FileChangeEvidence, type SupersededInterval, type SurfaceEventLike,
 } from './intervals.ts'
 import { parseRestoreSummary, restoreDetail, retryCommittedButNotSent, type RestoreCounts } from '../protocol.ts'
-import { queryIndexEvidence } from './index-evidence.ts'
+import { queryIndexEvidence, type IndexEvidence } from './index-evidence.ts'
 import { currentBootInfo, evidenceReadPage, turnSpan, workspaceFilesOf, type WorkspaceFilesFace } from './index-source.ts'
 import { en, zh, type RedoKey } from './locales.ts'
 import {
   SessionOperations,
   type OperationFailure,
+  type OperationFeedback,
   type OperationSnapshot,
   type PendingAction,
   type RecoveryContent,
@@ -186,7 +187,7 @@ export interface RedoTailInjected {
   /** The Session's one unfinished action, shared with the dock panel. */
   operations: OperationFeed
   /**
-   * Open one confirmation in the input dock.
+   * Open one confirmation directly beneath this Turn's action row.
    *
    * `instant` skips the confirmation for the one provably safe case — a retry
    * of the newest message whose span ran no tool — and starts it at once.
@@ -195,16 +196,22 @@ export interface RedoTailInjected {
    * @param instant - run immediately instead of showing the confirmation.
    */
   openAction: (action: PendingAction, instant: boolean) => void
+  /** Carry out the open confirmation in the named mode. */
+  run: (mode: OperationMode) => Promise<void>
+  /** Close the open confirmation without acting. */
+  cancel: () => void
+  /** Take an in-place outcome line away without starting another action. */
+  dismiss: () => void
 }
 
 /**
- * Business face injected into the input-dock panel.
+ * Business face injected into the input-dock recovery/fallback panel.
  *
- * The panel is the block-level surface the confirmation needs: the official
- * action row is a fixed 28px icon strip whose reveal is gated on hover, so
- * multi-line copy, three file choices and an error line cannot live there. The
- * input dock sits directly above the composer card, survives the Turn a
- * retraction removes, and is where the recovered content goes back.
+ * The confirmation itself expands in place inside `conversation.chat.turnTail`
+ * right below the clicked buttons so the user never has to cross the whole
+ * viewport on a long transcript. The input dock stays mounted after a
+ * retraction removes that Turn from the flow, so it owns recovered composer
+ * content (`recovery`) and any post-commit or unanchored feedback.
  */
 export interface RedoPanelInjected {
   /** The Session's one unfinished action. */
@@ -831,7 +838,7 @@ function RedoVisibility({ sessionId, subscribeSuperseded, supersededRevision, hi
  */
 function RedoTurnTail({
   turn, t, laterTurns, fileChanges, subscribeRunning, isRunning, operations, openAction,
-  useInput, useChat,
+  run, cancel, dismiss, useInput, useChat,
 }: RedoTailProps) {
   // Only the fields that matter here: the published input state carries much
   // more, and depending on the whole shape would break on an upstream addition.
@@ -901,86 +908,102 @@ function RedoTurnTail({
   return (
     <div className="dsh-redo-tail" data-dsh-redo-tail={turn.turn}>
       {rows.map((row, index) => {
+        const id = row.target.messageId
         const retryTitle = running
           ? t('action.running')
           : blocked ? t('action.busy') : row.canAct ? t('action.retryHint') : t('action.unsupported')
         const retractTitle = running
           ? t('action.running')
           : blocked ? t('action.busy') : row.canAct ? t('action.retractHint') : t('action.unsupported')
+        const rowPending = operation.pending?.messageId === id ? operation.pending : undefined
+        const rowBusy = operation.busy && (rowPending !== undefined || operation.activeMessageId === id)
+        const rowFeedback = operation.feedback?.messageId === id ? operation.feedback : undefined
         return (
           <div
-            key={row.target.messageId}
-            className="dsh-redo-tail-row"
-            data-dsh-redo-target={row.target.messageId}
+            key={id}
+            className="dsh-redo-tail-entry"
+            data-dsh-redo-target={id}
           >
-            {rows.length > 1
-              ? (
-                <span className="dsh-redo-tail-quote" title={row.layout.text}>
-                  <span className="dsh-redo-tail-index">{index + 1}</span>
-                  {excerptText(row.layout.text, row.layout, t)}
-                </span>
-              )
-              : null}
-            <span className="dsh-redo-tail-actions">
-              <button
-                type="button"
-                className="dsh-redo-action"
-                aria-label={t('action.retry')}
-                aria-expanded={row.expanded || undefined}
-                title={retryTitle}
-                disabled={!row.canAct}
-                aria-disabled={row.canAct ? undefined : true}
-                data-unavailable={row.canAct ? undefined : true}
-                data-busy={operation.busy ? true : undefined}
-                data-action-ongoing={operation.busy ? true : undefined}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  // The one-click path needs proof that the span cannot have
-                  // changed a file: a missing `workspace/changes` card is not
-                  // that proof now that its git probe gives up after three
-                  // seconds.
-                  open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none')
-                }}
-              >
-                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path
-                    d="M13 8a5 5 0 1 1-1.6-3.7M13 2.6V6h-3.4"
-                    stroke="currentColor"
-                    strokeWidth="1.3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>{t('action.retry')}</span>
-              </button>
-              <button
-                type="button"
-                className="dsh-redo-action"
-                aria-label={t('action.retract')}
-                aria-expanded={row.expanded || undefined}
-                title={retractTitle}
-                disabled={!row.canAct}
-                aria-disabled={row.canAct ? undefined : true}
-                data-unavailable={row.canAct ? undefined : true}
-                data-busy={operation.busy ? true : undefined}
-                data-action-ongoing={operation.busy ? true : undefined}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  open(row, 'retract', false)
-                }}
-              >
-                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path
-                    d="M6.4 3.5 3.1 6.8l3.3 3.3M3.1 6.8h6.3a3.3 3.3 0 0 1 3.3 3.3v1.6"
-                    stroke="currentColor"
-                    strokeWidth="1.3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>{t('action.retract')}</span>
-              </button>
-            </span>
+            <div className="dsh-redo-tail-row">
+              {rows.length > 1
+                ? (
+                  <span className="dsh-redo-tail-quote" title={row.layout.text}>
+                    <span className="dsh-redo-tail-index">{index + 1}</span>
+                    {excerptText(row.layout.text, row.layout, t)}
+                  </span>
+                )
+                : null}
+              <span className="dsh-redo-tail-actions">
+                <button
+                  type="button"
+                  className="dsh-redo-action"
+                  aria-label={t('action.retry')}
+                  aria-expanded={row.expanded || undefined}
+                  title={retryTitle}
+                  disabled={!row.canAct}
+                  aria-disabled={row.canAct ? undefined : true}
+                  data-unavailable={row.canAct ? undefined : true}
+                  data-busy={operation.busy ? true : undefined}
+                  data-action-ongoing={operation.busy ? true : undefined}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    // The one-click path needs proof that the span cannot have
+                    // changed a file: a missing `workspace/changes` card is not
+                    // that proof now that its git probe gives up after three
+                    // seconds.
+                    open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none')
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M13 8a5 5 0 1 1-1.6-3.7M13 2.6V6h-3.4"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>{t('action.retry')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="dsh-redo-action"
+                  aria-label={t('action.retract')}
+                  aria-expanded={row.expanded || undefined}
+                  title={retractTitle}
+                  disabled={!row.canAct}
+                  aria-disabled={row.canAct ? undefined : true}
+                  data-unavailable={row.canAct ? undefined : true}
+                  data-busy={operation.busy ? true : undefined}
+                  data-action-ongoing={operation.busy ? true : undefined}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    open(row, 'retract', false)
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M6.4 3.5 3.1 6.8l3.3 3.3M3.1 6.8h6.3a3.3 3.3 0 0 1 3.3 3.3v1.6"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>{t('action.retract')}</span>
+                </button>
+              </span>
+            </div>
+            <RedoInlinePanel
+              t={t}
+              pending={rowPending}
+              busy={rowBusy}
+              evidence={rowPending === undefined ? undefined : operation.evidence}
+              feedback={rowFeedback}
+              run={run}
+              cancel={cancel}
+              dismiss={dismiss}
+            />
           </div>
         )
       })}
@@ -1008,78 +1031,89 @@ function excerptText(
   return flat.length <= EXCERPT_LIMIT ? flat : `${flat.slice(0, EXCERPT_LIMIT - 1)}…`
 }
 
-/**
- * Readable one-line preview of the message a confirmation is about.
- * @param action - the pending choice.
- * @param t - locale seat, for the image-only case.
- * @returns the quoted text, shortened without splitting words.
- */
-function excerptOf(action: PendingAction, t: RedoTailProps['t']): string {
-  return excerptText(action.text, action, t)
+/** Translate one operation failure into user-facing text. */
+function formatFailure(failure: OperationFailure, t: RedoTailProps['t']): string {
+  if (failure.code === 'not-open') return t('error.notOpen')
+  if (failure.code === 'command') return t('error.command')
+  if (failure.code === 'attachment') return t('error.attachment')
+  if (failure.code === 'attachment-busy') return t('error.attachmentBusy')
+  if (failure.code === 'superseded') return t('error.superseded')
+  if (failure.code === 'running') return t('error.running')
+  if (failure.code === 'changed') return t('error.changed')
+  if (failure.code === 'draft') return t('error.draft')
+  return failure.message === undefined || failure.message === '' ? t('error.rejected') : failure.message
+}
+
+/** One dismissible status or error line shared by the inline card and the dock. */
+function RedoFeedbackView({
+  feedback, t, dismiss,
+}: {
+  readonly feedback: OperationFeedback
+  readonly t: RedoTailProps['t']
+  readonly dismiss: () => void
+}) {
+  if (feedback.tone === 'error') {
+    return (
+      <div className="dsh-redo-panel-error" role="alert">
+        <span className="dsh-redo-panel-status-text">{formatFailure(feedback.failure, t)}</span>
+        {/* An explicit close, not a timer: a line that disappears on its own
+            takes away the only explanation the user has. */}
+        <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+          {t('feedback.dismiss')}
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="dsh-redo-panel-result" role="status">
+      <div className="dsh-redo-panel-status-text">
+        <p className="dsh-redo-panel-text">
+          {t('restore.result', {
+            restored: feedback.counts.restored,
+            removed: feedback.counts.removed,
+            skipped: feedback.counts.skipped,
+          })}
+        </p>
+        {feedback.detail === undefined
+          ? null
+          : <p className="dsh-redo-panel-detail">{feedback.detail}</p>}
+      </div>
+      <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+        {t('feedback.dismiss')}
+      </button>
+    </div>
+  )
 }
 
 /**
- * The block-level confirmation and recovery surface.
+ * In-place confirmation and non-destructive outcome card inside `turnTail`.
  *
- * The Turn-tail action row is compact and may be hover-revealed by the host, and
- * the copy this plugin has to show (which turns leave, which file choice
- * applies, what the terminal cannot restore) needs real width. The
- * `conversation.input.dock` is the full-width block seat directly above the
- * composer card: it is always present while the composer is, it is not
- * hover-gated, and it survives the Turn a retraction removes.
- *
- * The panel also carries the content a permanent retraction took out of the log
- * until it is adopted: when the composer held nothing at confirmation time and
- * still holds nothing now, adopting is automatic; anything the user wrote is
- * never overwritten, and the explicit "adopt" choice is what replaces it.
- *
- * @param props - the Session's operation feed plus the execution verbs.
- * @returns the confirmation, recovery payload, and last outcome, or nothing.
+ * Rendered directly beneath the message's action buttons so confirming or
+ * cancelling an earlier Turn never forces the pointer or eyes down to the
+ * bottom of the viewport. Because the message itself sits directly above this
+ * card, no repeated message quote is needed.
  */
-function RedoOperationPanel({
-  t, inputActions, useInput, operations, run, cancel, adopt, discard, dismiss,
-}: RedoPanelProps) {
-  const state = useSyncExternalStore(operations.subscribe, operations.snapshot)
-  // The page's own reading of this span's index; absent until the query answers.
-  const evidence = state.evidence
-  const composerBusy = useInput((input: { readonly draft: string; readonly attachmentIds: readonly unknown[] }) =>
-    input.draft.trim() !== '' || input.attachmentIds.length > 0)
+function RedoInlinePanel({
+  t, pending, busy, evidence, feedback, run, cancel, dismiss,
+}: {
+  readonly t: RedoTailProps['t']
+  readonly pending: PendingAction | undefined
+  readonly busy: boolean
+  readonly evidence: IndexEvidence | undefined
+  readonly feedback: OperationFeedback | undefined
+  readonly run: (mode: OperationMode) => Promise<void>
+  readonly cancel: () => void
+  readonly dismiss: () => void
+}) {
   const panel = useRef<HTMLDivElement>(null)
-  const adoptedFor = useRef<RecoveryContent | undefined>(undefined)
-  const { pending, busy, feedback, recovery } = state
 
-  // The dock is above the composer, not where the pointer clicked: move focus
-  // into the disclosure so a keyboard user is taken to the decision.
+  // Focus the disclosure in place so Escape closes it immediately without
+  // scrolling the transcript away from the Turn the user clicked.
   useEffect(() => {
-    if (pending !== undefined) panel.current?.focus()
+    if (pending !== undefined) panel.current?.focus({ preventScroll: true })
   }, [pending])
 
-  // Adopt exactly once per recovery payload, and only when the composer was
-  // empty at confirmation time and is still empty. A draft typed meanwhile is
-  // the user's; it gets the explicit choice instead of being overwritten.
-  useEffect(() => {
-    if (recovery === undefined) {
-      adoptedFor.current = undefined
-      return
-    }
-    if (!recovery.auto || composerBusy || adoptedFor.current === recovery) return
-    adoptedFor.current = recovery
-    adopt(inputActions, true)
-  }, [recovery, composerBusy, adopt, inputActions])
-
-  if (pending === undefined && feedback === undefined && recovery === undefined && !busy) return null
-
-  const fail = (failure: OperationFailure): string => {
-    if (failure.code === 'not-open') return t('error.notOpen')
-    if (failure.code === 'command') return t('error.command')
-    if (failure.code === 'attachment') return t('error.attachment')
-    if (failure.code === 'attachment-busy') return t('error.attachmentBusy')
-    if (failure.code === 'superseded') return t('error.superseded')
-    if (failure.code === 'running') return t('error.running')
-    if (failure.code === 'changed') return t('error.changed')
-    if (failure.code === 'draft') return t('error.draft')
-    return failure.message === undefined || failure.message === '' ? t('error.rejected') : failure.message
-  }
+  if (pending === undefined && feedback === undefined && !busy) return null
 
   const later = pending?.laterTurns
   const confirmation = pending === undefined
@@ -1110,14 +1144,13 @@ function RedoOperationPanel({
       ? t('confirm.retractReplace')
       : undefined,
   ].filter((part): part is string => part !== undefined)
-  const showQuote = pending !== undefined && later !== 0
   const hasFileActions = fileChoice !== 'none'
-  const compactRow = pending !== undefined && !hasFileActions && !showQuote
+  const compactRow = pending !== undefined && !hasFileActions
 
   return (
     <div
       ref={panel}
-      className="dsh-redo-panel"
+      className="dsh-redo-panel dsh-redo-panel-here"
       role="group"
       aria-label={title}
       aria-busy={busy || undefined}
@@ -1155,9 +1188,6 @@ function RedoOperationPanel({
                   </span>
                 )}
             </div>
-            {showQuote
-              ? <p className="dsh-redo-panel-quote" title={pending.text}>{excerptOf(pending, t)}</p>
-              : null}
             <div className="dsh-redo-panel-actions">
               {hasFileActions
                 ? (
@@ -1204,6 +1234,64 @@ function RedoOperationPanel({
             </div>
           </div>
         )}
+      {feedback === undefined ? null : <RedoFeedbackView feedback={feedback} t={t} dismiss={dismiss} />}
+    </div>
+  )
+}
+
+/**
+ * The composer-side recovery and fallback surface in `conversation.input.dock`.
+ *
+ * Confirmations open in place inside the clicked Turn's `turnTail` so users do
+ * not move across the screen; once a retraction removes that Turn from the
+ * transcript, this dock stays mounted above the composer to auto-adopt or offer
+ * the recovered text/images and to show any post-commit or unanchored feedback.
+ *
+ * @param props - the Session's operation feed plus the adoption verbs.
+ * @returns the recovery payload or unanchored status/error line, or nothing.
+ */
+function RedoOperationPanel({
+  t, inputActions, useInput, operations, adopt, discard, dismiss,
+}: RedoPanelProps) {
+  const state = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  const composerBusy = useInput((input: { readonly draft: string; readonly attachmentIds: readonly unknown[] }) =>
+    input.draft.trim() !== '' || input.attachmentIds.length > 0)
+  const adoptedFor = useRef<RecoveryContent | undefined>(undefined)
+  const { pending, busy, activeMessageId, feedback, recovery } = state
+
+  // Adopt exactly once per recovery payload, and only when the composer was
+  // empty at confirmation time and is still empty. A draft typed meanwhile is
+  // the user's; it gets the explicit choice instead of being overwritten.
+  useEffect(() => {
+    if (recovery === undefined) {
+      adoptedFor.current = undefined
+      return
+    }
+    if (!recovery.auto || composerBusy || adoptedFor.current === recovery) return
+    adoptedFor.current = recovery
+    adopt(inputActions, true)
+  }, [recovery, composerBusy, adopt, inputActions])
+
+  const dockBusy = busy && pending === undefined && activeMessageId === undefined
+  const dockFeedback = feedback !== undefined && feedback.messageId === undefined ? feedback : undefined
+  if (recovery === undefined && dockFeedback === undefined && !dockBusy) return null
+
+  return (
+    <div
+      className="dsh-redo-panel"
+      role="group"
+      aria-label={t('confirm.retractTitle')}
+      aria-busy={dockBusy || undefined}
+      tabIndex={-1}
+      data-dsh-redo-panel=""
+    >
+      {dockBusy
+        ? (
+          <p className="dsh-redo-panel-text" data-dsh-redo-busy="">
+            {t('panel.busy')}
+          </p>
+        )
+        : null}
       {recovery === undefined
         ? null
         : (
@@ -1219,38 +1307,7 @@ function RedoOperationPanel({
             </div>
           </div>
         )}
-      {feedback === undefined
-        ? null
-        : feedback.tone === 'error'
-          ? (
-            <div className="dsh-redo-panel-error" role="alert">
-              <span className="dsh-redo-panel-status-text">{fail(feedback.failure)}</span>
-              {/* An explicit close, not a timer: a line that disappears on its
-                  own takes away the only explanation the user has. */}
-              <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
-                {t('feedback.dismiss')}
-              </button>
-            </div>
-          )
-          : (
-            <div className="dsh-redo-panel-result" role="status">
-              <div className="dsh-redo-panel-status-text">
-                <p className="dsh-redo-panel-text">
-                  {t('restore.result', {
-                    restored: feedback.counts.restored,
-                    removed: feedback.counts.removed,
-                    skipped: feedback.counts.skipped,
-                  })}
-                </p>
-                {feedback.detail === undefined
-                  ? null
-                  : <p className="dsh-redo-panel-detail">{feedback.detail}</p>}
-              </div>
-              <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
-                {t('feedback.dismiss')}
-              </button>
-            </div>
-          )}
+      {dockFeedback === undefined ? null : <RedoFeedbackView feedback={dockFeedback} t={t} dismiss={dismiss} />}
     </div>
   )
 }
@@ -1265,6 +1322,7 @@ function RedoOperationPanel({
 const CSS = `
 [data-dsh-redo-hidden] { display: none !important; }
 .dsh-redo-tail { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsh-redo-tail-entry { display: flex; flex-direction: column; min-width: 0; }
 .dsh-redo-tail-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dsh-redo-tail-quote {
   flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1304,6 +1362,7 @@ const CSS = `
   background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary);
   font-size: 12px; line-height: 18px; outline: none;
 }
+.dsh-redo-panel-here { width: 100%; max-width: 100%; margin: 6px 0 0; }
 .dsh-redo-panel:focus-visible { box-shadow: 0 0 0 2px var(--dsw-alias-state-focus-primary, var(--dsw-alias-interactive-bg-hover)); }
 .dsh-redo-panel-stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .dsh-redo-panel-inline {
@@ -2380,9 +2439,15 @@ export function apply(ctx: Context): void {
     }),
   }, RedoVisibility))
 
-  // The confirmation's real home: the full-width block seat above the composer
-  // card. The Turn tail is a compact row, so the multi-line copy and the three
-  // file choices live here instead.
+  const cancelOperation = (sessionId: string): void => {
+    evidenceQueries.get(sessionId)?.abort()
+    operationsOf(sessionId).cancel()
+  }
+
+  // The composer-side recovery and fallback seat above the composer card.
+  // Confirmations open in place inside the clicked Turn's `turnTail`; this seat
+  // stays alive after a retraction hides that Turn so recovered text/images and
+  // post-commit errors always have a live surface.
   ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
     name: 'conversation.input.dock',
     id: 'redo-panel',
@@ -2390,13 +2455,7 @@ export function apply(ctx: Context): void {
     inject: (sessionId: string): RedoPanelInjected => ({
       operations: operationFeed(sessionId),
       run: (mode) => runOperation(sessionId, mode),
-      cancel: () => {
-        evidenceQueries.get(sessionId)?.abort()
-        operationsOf(sessionId).cancel()
-        // The disclosure is gone once cancelled; the composer is where the user
-        // continues, so the keyboard goes back there rather than nowhere.
-        focusComposer(sessionId)
-      },
+      cancel: () => { cancelOperation(sessionId) },
       adopt: (inputActions, automatic) => {
         const recovery = operationsOf(sessionId).getSnapshot().recovery
         if (recovery !== undefined) adopt(sessionId, recovery, inputActions, automatic)
@@ -2416,6 +2475,9 @@ export function apply(ctx: Context): void {
       isRunning: runningSource(sessionId).isRunning,
       operations: operationFeed(sessionId),
       openAction: (action, instant) => { openAction(sessionId, action, instant) },
+      run: (mode) => runOperation(sessionId, mode),
+      cancel: () => { cancelOperation(sessionId) },
+      dismiss: () => { operationsOf(sessionId).clearFeedback() },
       laterTurns: (target) => {
         // An unbound Session cannot say what follows the message. `undefined`
         // makes the UI ask first, which is the safe answer for a permanent

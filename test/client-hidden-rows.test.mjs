@@ -202,6 +202,9 @@ function rowProps(overrides) {
       snapshot: () => IDLE_OPERATIONS,
     },
     openAction: () => {},
+    run: async () => {},
+    cancel: () => {},
+    dismiss: () => {},
     laterTurns: () => 0,
     subscribeRunning: () => () => {},
     isRunning: () => false,
@@ -543,6 +546,9 @@ async function actionHarness(target, overrides = {}) {
   let cancelled = 0
   let discarded = 0
   let dismissed = 0
+  const run = async (mode) => { runs.push(mode) }
+  const cancel = () => { cancelled += 1; store.set({ pending: undefined }) }
+  const dismiss = () => { dismissed += 1; store.set({ feedback: undefined }) }
   const row = {
     ...rowProps(overrides),
     operations: { subscribe: store.subscribe, snapshot: store.snapshot },
@@ -552,6 +558,9 @@ async function actionHarness(target, overrides = {}) {
       // retry starts without one.
       if (!instant) store.set({ pending: action })
     },
+    run,
+    cancel,
+    dismiss,
   }
   // The dock lives beside the flow, inside the conversation wrapper, exactly
   // where the shipped input dock renders.
@@ -563,11 +572,11 @@ async function actionHarness(target, overrides = {}) {
     inputActions: overrides.inputActions ?? row.inputActions,
     useInput: overrides.useInput ?? row.useInput,
     operations: { subscribe: store.subscribe, snapshot: store.snapshot },
-    run: async (mode) => { runs.push(mode) },
-    cancel: () => { cancelled += 1; store.set({ pending: undefined }) },
+    run,
+    cancel,
     adopt: (actions) => { adopted.push(actions); store.set({ recovery: undefined }) },
     discard: () => { discarded += 1; store.set({ recovery: undefined }) },
-    dismiss: () => { dismissed += 1; store.set({ feedback: undefined }) },
+    dismiss,
     ...(overrides.panel ?? {}),
   }
   const rowRoot = createRoot(target.anchor)
@@ -762,7 +771,7 @@ test('the tail reads the Turn it was given, not a fixed location', options, asyn
   await harness.unmount()
 })
 
-test('撤回 asks first, in a block-level panel above the composer', options, async () => {
+test('撤回 opens its confirmation in place beneath the clicked Turn tail, not at the bottom dock', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target, { laterTurns: () => 0 })
 
@@ -773,23 +782,46 @@ test('撤回 asks first, in a block-level panel above the composer', options, as
   assert.equal(harness.opened[0].action.target, 251)
   assert.equal(panelText(target), 'confirm.retractLatest')
   assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
-  assert.equal(target.document.querySelector('.dsh-redo-panel-quote'), null, 'the latest turn needs no repeated quote')
-  const panel = target.document.querySelector('.dsh-redo-panel')
-  assert.equal(panel.parentElement.hasAttribute('data-input-dock'), true, 'the panel is a dock block, not a Turn-tail child')
-  assert.equal(target.anchor.querySelector('.dsh-redo-panel'), null)
+  assert.equal(target.document.querySelectorAll('.dsh-redo-panel').length, 1, 'rendered once, never duplicated in the dock')
+  assert.notEqual(target.anchor.querySelector('.dsh-redo-panel'), null, 'confirmation stays right below the clicked buttons')
+  assert.equal(harness.dock.querySelector('.dsh-redo-panel'), null, 'the bottom input dock stays quiet while confirming')
 
   await harness.unmount()
 })
 
-test('a retraction of a middle message names how many turns it takes with it and previews the message', options, async () => {
+test('a retraction of a middle message names how many turns it takes with it', options, async () => {
   const target = flow([2, 3, 11])
   const harness = await actionHarness(target, { laterTurns: () => 2 })
 
   await press(target, actionButton(target, 'action.retract'))
 
   assert.equal(panelText(target), 'confirm.retractText(count=2)')
-  assert.equal(target.document.querySelector('.dsh-redo-panel-quote')?.textContent, 'a message the human sent')
   assert.deepEqual(panelNotes(target), [])
+
+  await harness.unmount()
+})
+
+test('anchored outcomes stay in place while post-commit outcomes surface in the input dock', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  // A restore-only result or pre-commit failure keeps the Turn on screen, so
+  // its message stays right below the clicked row.
+  await harness.update({
+    pending: undefined,
+    feedback: { tone: 'status', counts: { restored: 1, removed: 0, skipped: 0 }, messageId: 'msg-1' },
+  })
+  assert.notEqual(target.anchor.querySelector('.dsh-redo-panel-result'), null)
+  assert.equal(harness.dock.querySelector('.dsh-redo-panel-result'), null)
+
+  // A post-commit failure (no messageId) has no surviving Turn, so the input
+  // dock renders it instead.
+  await harness.update({
+    pending: undefined,
+    feedback: { tone: 'error', failure: { ok: false, code: 'rejected', message: 'not admitted', committed: true } },
+  })
+  assert.equal(target.anchor.querySelector('.dsh-redo-panel-error'), null)
+  assert.notEqual(harness.dock.querySelector('.dsh-redo-panel-error'), null)
 
   await harness.unmount()
 })

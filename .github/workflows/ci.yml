@@ -85,8 +85,10 @@ jobs:
       - run: node scripts/pin-dsh-deps.mjs --target ${{ matrix.target }}
       # Drop the root lockfile before resolving a pinned target: keeping the
       # root target's lockfile makes npm retain its transitive cordis/dsh tree
-      # and ERESOLVE against the pinned graph.
-      - run: rm -f package-lock.json && npm install --no-audit --no-fund
+      # and ERESOLVE against the pinned graph. Restore `package.json` right
+      # after install so `node_modules` holds the target graph while contract
+      # tests still see the shipped root manifest.
+      - run: rm -f package-lock.json && npm install --no-audit --no-fund && git checkout -- package.json
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

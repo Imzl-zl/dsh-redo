@@ -99,10 +99,11 @@ type ImageMediaType = ImageAttachmentRef['mediaType']
 /**
  * Bytes read back from the attachment store.
  *
- * Named because `File` only accepts an `ArrayBuffer`-backed view: the store
- * returns a plain buffer, and saying so once keeps every caller from asserting.
+ * `draftFile` copies this view into a fresh `ArrayBuffer` before constructing a
+ * `File`, so any `Uint8Array` (whether `ArrayBuffer`-backed or the wider
+ * `ArrayBufferLike` signature published by 0.2.2-rc.5) crosses the same boundary.
  */
-type StoredBytes = Uint8Array<ArrayBuffer>
+type StoredBytes = Uint8Array
 
 /** Full props of one completed Turn's tail seat. */
 type RedoTailProps = PropsRuntime<'conversation.chat.turnTail'>

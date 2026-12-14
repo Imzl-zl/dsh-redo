@@ -944,9 +944,12 @@ export function apply(ctx: Context, config?: Config): void {
       if (agent !== undefined) {
         const sessionId = agent.session.id
         const turn = openTurnBySession.get(sessionId)
+        // `ToolExecution.host` arrived in 0.3.0-rc.1; on 0.2.2-rc.5 the field is
+        // absent at both type and runtime, which is the same default-local case.
+        const host = (exec as { readonly host?: unknown }).host
         const record: ExecutionRecord = {
           agent,
-          local: exec.host === undefined,
+          local: host === undefined,
           turn,
           name: typeof exec.name === 'string' && exec.name !== '' ? exec.name : 'tool',
           visible: false,

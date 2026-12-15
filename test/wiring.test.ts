@@ -67,21 +67,39 @@ function fakeSession(id = 'session-wiring') {
   return { id, snapshotEvents: () => [] as readonly unknown[] }
 }
 
-test('the intent listeners are registered ahead of the shipped policy', () => {
+test('the intent and tool-execute listeners are registered ahead of shipped policies', () => {
   const ctx = fakeCtx(tmpdir(), { processPath: (target) => String(target) })
   apply(ctx as unknown as Context)
-  for (const event of ['fs/write-intent', 'fs/edit-intent', 'fs/delete-intent']) {
+  for (const event of ['fs/write-intent', 'fs/edit-intent', 'fs/delete-intent', 'tools/execute']) {
     const list = ctx.listeners.get(event)
     assert.ok(list !== undefined && list.length > 0, `${event} has no listener`)
     // Without `prepend`, `fs-observation-policy` takes the single decision slot
-    // first and this listener never runs at all.
+    // first and this listener never runs at all; for `tools/execute`, prepend
+    // ensures execution binding runs ahead of around-dispatch wrappers.
     assert.equal(list[0]?.options?.prepend, true, `${event} must be prepended`)
   }
+  assert.equal(
+    ctx.listeners.get('tools/pre-execute')?.length ?? 0,
+    0,
+    'execution tracking belongs on tools/execute, not tools/pre-execute',
+  )
 })
+
+/** Dispatch one `tools/execute` waterfall step, the way the tool pipeline does after approval. */
+async function fireToolExecute(
+  ctx: ReturnType<typeof fakeCtx>,
+  execution: unknown,
+): Promise<void> {
+  for (const handler of ctx.listeners.get('tools/execute') ?? []) {
+    await (handler.handler as unknown as (
+      payload: unknown, next: () => Promise<void>,
+    ) => Promise<unknown>)(execution, async () => {})
+  }
+}
 
 /**
  * Open one Turn for `agent` and bind one tool execution to it, the way the loop
- * and the tool pipeline do before a file tool runs.
+ * and the tool pipeline do once the call is allowed and dispatched.
  * @param ctx - the plugin's fake context.
  * @param agent - agent the Turn belongs to.
  * @param turn - Turn number to open.
@@ -94,7 +112,7 @@ async function openTurnWithExecution(
   turn: number,
   host?: { readonly id: string },
   name = 'write',
-): Promise<{ readonly agent: unknown, readonly host?: { readonly id: string } }> {
+): Promise<{ readonly agent: unknown, readonly name: string, readonly host?: { readonly id: string } }> {
   // The loop appends `turn/start` before the step is admitted; the recorder
   // reads that boundary to know which Turn a write belongs to.
   await fireSessionEvent(ctx, agent.session, { type: 'turn/start', data: { turn } })
@@ -104,11 +122,7 @@ async function openTurnWithExecution(
     ) => Promise<unknown>)({ agent, messages: [], turn, step: 1 }, async () => {})
   }
   const execution = { agent, name, ...host === undefined ? {} : { host } }
-  for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
-    await (handler.handler as unknown as (
-      payload: unknown, next: () => Promise<void>,
-    ) => Promise<unknown>)(execution, async () => {})
-  }
+  await fireToolExecute(ctx, execution)
   return execution
 }
 
@@ -190,11 +204,7 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
     }
     // Bind the execution to its agent, as the real pipeline does.
     const execution = { agent }
-    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
-      await (handler.handler as unknown as (
-        payload: unknown, next: () => Promise<void>,
-      ) => Promise<unknown>)(execution, async () => {})
-    }
+    await fireToolExecute(ctx, execution)
     for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
       await handler({ targetKey: 'k' }, execution, async () => undefined)
     }
@@ -320,11 +330,7 @@ test('a write that arrives after its Turn closed downgrades that record to unkno
     // and its write lands when no Turn is open. No capture can describe it, so
     // the record must stop claiming the Turn changed nothing.
     const execution = { agent }
-    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
-      await (handler.handler as unknown as (
-        payload: unknown, next: () => Promise<void>,
-      ) => Promise<unknown>)(execution, async () => {})
-    }
+    await fireToolExecute(ctx, execution)
     for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
       await handler({ targetKey: 'k', displayPath: file }, execution, async () => undefined)
     }
@@ -508,11 +514,7 @@ test('a Turn that also ran a tool with no fs activity is unknown, and names that
     // ...and a shell command runs in the same Turn, touching nothing this plugin
     // can see. Its writes would be invisible, so the Turn's record cannot claim
     // the workspace was left alone.
-    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
-      await (handler.handler as unknown as (
-        payload: unknown, next: () => Promise<void>,
-      ) => Promise<unknown>)({ agent, name: 'pwsh' }, async () => {})
-    }
+    await fireToolExecute(ctx, { agent, name: 'pwsh' })
     await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 3 } })
 
     await waitFor(async () => (await readTurnSnapshot(config, 'session-opaque', 3)) !== undefined)
@@ -613,6 +615,128 @@ test('a late write during the index write still downgrades the record', async t 
     release()
     mock.mock.restore()
     syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// U1: execution-phase tracking (tools/execute) and explicit readOnlyTools
+// ---------------------------------------------------------------------------
+
+test('a tool denied or cancelled before dispatch does not pollute opaqueTools', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-pre-denied-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-pre-denied')
+    const agent = { session }
+
+    await fireSessionEvent(ctx, session, { type: 'turn/start', data: { turn: 1 } })
+    for (const handler of ctx.listeners.get('agent/pre-step') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<void>,
+      ) => Promise<unknown>)({ agent, messages: [], turn: 1, step: 1 }, async () => {})
+    }
+    // `bash` hits `tools/pre-execute` and is denied/cancelled before dispatch,
+    // so `tools/execute` never fires.
+    for (const handler of ctx.listeners.get('tools/pre-execute') ?? []) {
+      await (handler.handler as unknown as (
+        payload: unknown, next: () => Promise<unknown>,
+      ) => Promise<unknown>)({ agent, name: 'bash' }, async () => ({ kind: 'deny', reason: 'user refused' }))
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-pre-denied', 1)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-pre-denied', 1)
+    assert.deepEqual(stored?.coverage?.opaqueTools, [], 'a tool that never dispatched cannot have mutated disk')
+    assert.equal((await readSnapshotRange(config, 'session-pre-denied', 1, 1)).integrity.kind, 'complete')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('built-in read-only search and failed read tools stay complete alone and beside edit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-readonly-'))
+  try {
+    const file = join(root, 'edited.txt')
+    await writeFile(file, 'before edit')
+    const ctx = fakeCtx(root, { processPath: () => file })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-readonly')
+    const agent = { session }
+
+    // Turn 1: pure search + failed read/read_image that emit no `fs/observed`.
+    await openTurnWithExecution(ctx, agent, 1, undefined, 'glob')
+    await fireToolExecute(ctx, { agent, name: 'grep' })
+    await fireToolExecute(ctx, { agent, name: 'read' })
+    await fireToolExecute(ctx, { agent, name: 'read_image' })
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+
+    // Turn 2: grep + edit (mixed search & write).
+    await openTurnWithExecution(ctx, agent, 2, undefined, 'grep')
+    const editor = { agent, name: 'edit' }
+    await fireToolExecute(ctx, editor)
+    for (const { handler } of ctx.listeners.get('fs/edit-intent') ?? []) {
+      await handler({ targetKey: 'k', displayPath: file }, editor, async () => undefined)
+    }
+    await writeFile(file, 'after edit')
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 2 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-readonly', 2)) !== undefined)
+    const turn1 = await readTurnSnapshot(config, 'session-readonly', 1)
+    const turn2 = await readTurnSnapshot(config, 'session-readonly', 2)
+    assert.deepEqual(turn1?.coverage?.opaqueTools, [])
+    assert.deepEqual(turn2?.coverage?.opaqueTools, [])
+    assert.equal(turn2?.entries.length, 1)
+    const range = await readSnapshotRange(config, 'session-readonly', 1, 2)
+    assert.equal(range.integrity.kind, 'complete')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('bash, str_replace_editor without fs activity, and unknown tools stay fail-closed opaque', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-failclosed-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-failclosed')
+    const agent = { session }
+
+    await openTurnWithExecution(ctx, agent, 1, undefined, 'bash')
+    await fireToolExecute(ctx, { agent, name: 'str_replace_editor' })
+    await fireToolExecute(ctx, { agent, name: 'custom_mcp_tool' })
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-failclosed', 1)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-failclosed', 1)
+    assert.deepEqual(stored?.coverage?.opaqueTools, ['bash', 'str_replace_editor', 'custom_mcp_tool'])
+    assert.equal((await readSnapshotRange(config, 'session-failclosed', 1, 1)).integrity.kind, 'unknown')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('config.readOnlyTools: [] disables name-based exemption so glob is opaque again', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-no-exempt-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context, { readOnlyTools: [] })
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-no-exempt')
+    const agent = { session }
+
+    await openTurnWithExecution(ctx, agent, 1, undefined, 'glob')
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-no-exempt', 1)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-no-exempt', 1)
+    assert.deepEqual(stored?.coverage?.opaqueTools, ['glob'])
+    assert.equal((await readSnapshotRange(config, 'session-no-exempt', 1, 1)).integrity.kind, 'unknown')
+  } finally {
     await rm(root, { recursive: true, force: true })
   }
 })

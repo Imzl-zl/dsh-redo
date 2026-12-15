@@ -4,7 +4,15 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 ## 当前收口任务
 
-后续唯一实施入口是[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**；[新会话提示词](<docs/plans/2026-12-13-single-plugin-dual-host-prompt.md>)已落盘。目标是**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支。两版统一使用公共 `conversation.chat.turnTail` 动作与 `conversation.input.dock` 块级确认/恢复；明确替代旧计划的新版专有 user-actions 位置要求，官方气泡/时间/复制/user.before/第三方按钮仍保留。
+**2026-12-15 交互位置、文件快照状态闭环、模块化架构优化（[优化方案](<docs/plans/2026-12-14-ux-and-architecture-optimization.md>) U0–U6）与 `0.3.0-rc.2` 支持已落地并通过全量与隔离真机验证**：
+
+- **U1 Host 配置与执行阶段追踪（`src/config.ts`、`src/tool-tracker.ts`）**：工具观测从 `tools/pre-execute` 迁至两版共有的 `tools/execute`（`{ prepend: true }`），被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再漏绑 `owners` 漏捕获写入；新增显式可配置的 `config.readOnlyTools`（默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可完全关闭按名豁免，`resolveConfig` 严格校验非空字符串、去重、上限 128），`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。
+- **U2 客户端唯一确认决策表与错误本地化（`src/client/confirm-policy.ts`、`src/protocol.ts`、`src/client/locales.ts`、`src/client/index-evidence.ts`）**：纯函数 `resolveConfirmPolicy(pending, evidence)` 统一驱动 7 态确认面板（`none` / `checking` / `available` / `clean` / `partial` / `unrestorable` / `unknown`）；`fileChanges === 'none'` 跳过 C2 查询（0 次 `readBytes`）；`checking` 不闪现红色文件按钮；`no-snapshot (plain / tools-without-capture)` 与 0 候选的 `swept`/`corrupt`（已修复 0 候选损坏索引保留 `integrity.kind === 'corrupt'`）隐藏必然失败的文件按钮；`partial` 仅提供「仅撤回对话」+ 宽松「仅还原已捕获文件」。`parseHostRefusal` 保留 Host 英文日志并由客户端 `localizeFailure` 按 `zh`/`en` 渲染简洁提示，未知文本原样透传。
+- **U3 能力驱动双槽位选位与统一确认面（`src/client/seat-arbitration.ts`、`src/client/chat-targets.ts`、`src/client/components.tsx`、`src/client/styles.ts`）**：通过宿主官方 `ctx.slots.inject('conversation.chat.user-actions', ...)` 的声明生命周期驱动 `SeatPresence`——宿主声明该槽（`0.3.0-rc.1`）时 `RedoUserActions` 在用户气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`（含失败/无回复轮、`aria-disabled` + `data-unavailable` + `data-action-ongoing` 悬停保持），同时 `RedoTurnTail` 返回 `null` 保证零重复；未声明该槽（`0.2.2-rc.5` 或自定义 `user` 渲染器）时 `RedoTurnTail` 自动兜底。零版本探测、零 `try/catch` 试探、零新增 `any`/双重 `unknown`。`WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 实现 O(1) 查找与流式期 0 次重渲染。删除重复的 `RedoInlinePanel`，确认（附单行目标消息摘要、Escape 取消不滚屏）、运行中占位、恢复与全部反馈统一归口到粘底可见的 `conversation.input.dock`（`RedoOperationPanel`）。
+- **U4 职责拆清（S15）**：Host 拆出 `src/config.ts`、`src/tool-tracker.ts`、`src/rewind.ts`（`src/index.ts` 1836 → 612 行，删除死状态 `agentsOf`）；Client 拆出 `src/client/confirm-policy.ts`、`src/client/chat-targets.ts`、`src/client/seat-arbitration.ts`、`src/client/visibility.ts`、`src/client/feeds.ts`、`src/client/components.tsx`、`src/client/styles.ts`（`src/client/index.tsx` 2494 → 528 行）。
+- **当前验证证据**：`0.3.0-rc.2` 根目标与隔离 `%TEMP%\dsh-redo-verify-rc5`（`0.2.2-rc.5` + Cordis `4.1.0` + React `18.3.1`）均通过全套命令（`typecheck`、`npm test` 345 项 / 344 通过 / 1 Windows symlink 跳过、`build`、`check-contract`、`check-build`）及 3 组关键变异核验；隔离 `0.3.0-rc.2` Web GUI（独立 `DSH_HOME`、随机端口、本地网关 `apifuli/gpt-6.1-sol`）实测通过加载、`user-actions` 原生图标行零重复、`read` 失败只读轮显示 `未改动文件` 且隐藏文件按钮、编辑轮 C2 显示 `可还原 1 个文件` + 严格「撤回并还原文件」删除新建文件 + 原文回填 + 刷新后保持隐藏 + `check-sessions` 53 事件 / 0 refused；性能基准 `bench-performance.mjs` 10,000 区间查询中位数 0.54 ms。`engines.dsh` 现为 `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`（根目标 `0.3.0-rc.2`）。
+
+前序基础实施入口为[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**（目标：**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支；官方气泡/时间/复制/user.before/第三方按钮全部保留）。其 UI 选位与无 `fs` 工具观测取舍已被本轮决策笔记（[implemented/2026-12-14-capability-slot-and-confirm-policy.md](<.agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md>)）修订。
 
 **2026-12-14 双宿主收口轮已完成**：客户端从 `conversation.chat.user-actions` / `conversation.composer.dock` 迁到两版共有的 `conversation.chat.turnTail` / `conversation.input.dock`。Step 2 的同一 tarball（`sha256 b0956b37…f055b5a`）在 `0.2.2-rc.5`（当时需 `allow-version`）与 `0.3.0-rc.1` 的隔离 profile 中完成了加载、turnTail 渲染、input.dock 确认 + C2 证据、撤回+恢复（原文回填、末尾光标、刷新后仍隐藏）与重新生成（Host 单命令、新轮一次模型请求并 completed）。随后补上“`readAttachment` 字节显式复制到自有 ArrayBuffer”并收口契约；**最终 tarball `sha256 3752a965080bc2620e2d70e37976e92b93ee5e79c226e428ea418b7409bbc8fe`** 在全新 rc.5 profile **不加 `allow-version` 豁免**直接安装成功，rc.1 装同一文件，两边 `verify-tarball check` 同 SHA、页面加载与 C2 启动行正常。最终产物与完整交互产物**不是同一份 `lib/client.js`**：只差 `draftFile` 的显式字节复制（两版同一边界，不是版本分支）；最终产物只做了安装/加载检查，未重复跑完整交互。详细证据见[验证记录](<docs/plans/verify-2026-12-14-dual-host.md>)。
 
@@ -25,11 +33,11 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 > 空会话元数据误告警已修：`warnUnassembled` 只在窗口包含真正对话事件（`user/message` / `assistant/message` / `command/run` / `turn/start`）而 Chat 节点仍为空时才告警，新建会话实测 0 error / 0 warn。
 
-> UI 已按原生极简风收口：单条用户消息的 `turnTail` 只渲染 `↻ 重新生成` / `↶ 撤回`，不复读原文（多条消息才带编号摘要）；确认条与未撤回的报错/「仅还原文件」结果**直接原地展开在被点击轮次的 `turnTail` 正下方**（与正文区/编辑卡片同宽齐平，取消不强拉焦点到底部），避免长对话上下跨屏移动；撤回后已消失轮次的原文恢复（`recovery`）与无归属/提交后报错由 `conversation.input.dock` 承接（用 `--dsh-composer-card-max-width` 与输入框左右齐平居中）。
+> UI 选位与统一确认面已按 U1–U3 收口：`0.3.0-rc.1`（声明了 `conversation.chat.user-actions`）在用户气泡下方图标行紧贴时间与复制按钮渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`，`RedoTurnTail` 订阅 `SeatPresence` 返回 `null` 保证零重复；`0.2.2-rc.5`（未声明该槽）由 `RedoTurnTail` 自动兜底。已删除重复的 `RedoInlinePanel`，确认（含单行目标消息摘要与 7 态决策表，Escape 取消不滚屏）、运行中占位、原文恢复与全部错误/还原反馈统一归口到粘底可见的 `conversation.input.dock`（`RedoOperationPanel`）。
 
 > 交付口径补充：S11 的“按本次 turn 收口”落实为 `turn/end` 或 dispose（`agent/request` 钩子本身没有 signal 通道，所以那里只能靠 token/target/身份复核，已如实披露，不宣称取消可穿透到 apply）。
 
-> 已接受的语义收紧（别再当 bug 修回去）：`coverage` 出现之前写下的 index 只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读（旧字段只说明"跑过工具"，不说明该工具能否隐藏写入）；任何没有 `fs` 活动的执行都按不透明处理（上游若给工具加"可写文件"能力声明，才能安全收窄这一档）；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
+> 语义安全口径（U1 更新）：`coverage` 出现之前写下的旧 index 仍只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读；工具观测改挂两版共有的 `tools/execute`（`{ prepend: true }`）并引入显式可配置的 `config.readOnlyTools`（默认仅含已源码核实无写盘路径的 `read` / `read_image` / `glob` / `grep`，用户可设 `[]` 完全关闭按名豁免；默认前提是 profile 未用会写盘的自定义工具覆盖这 4 个内置名）；其余一切无 `fs` 活动的工具（`bash` / `pwsh` / `run_code` / `str_replace_editor` / MCP / 未知工具）继续 fail-closed；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
 
 ## 固定事实（无需每次重新交代）
 
@@ -52,7 +60,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `npm run build`。`desktop` 那份是 npm tarball 拷贝，属于发布形态，不要当开发入口。
 - **兼容性契约是 `engines.dsh`**，不是 devDeps：DSH 在安装和 profile 启动时按这个范围决定装不装、加不加载
   （`packages/boot/app-boot/src/plugin-compatibility.ts`；声明了 `engines.dsh` 时 peer 依赖被忽略）。devDeps
-  只是**类型检查目标**。当前 manifest 声明 `0.2.2-rc.5 || 0.3.0-rc.1`，两者都是目标表中的 `verified` 行，
+  只是**类型检查目标**。当前 manifest 声明 `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`，三者都是目标表中的 `verified` 行，
   同一最终 tarball 已在各自隔离 profile 中安装并加载验证（完整交互由 Step 2 产物完成）。一份目标表服务 contract/pin/CI，两环境分别用其
   DSH/Cordis/React 图，不能来回覆盖根锁文件；不把扩大 manifest 等同于兼容完成。
   **契约是经过验证的有限精确集合，不是范围**：`>=0.2.2-rc.1 <0.3.0` 在 DSH 的 prerelease 求值下
@@ -65,7 +73,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `0.2.0-rc.1` 上 `renderFactorySlot` 和 `UserContentData` 还不存在（类型直接过不了），扩展点下界是
   `0.2.1-rc.2`。`scripts/pin-dsh-deps.mjs --target <dsh>` 现在按目标表**同时钉 cordis、React 与 @types**（表里写死的配对），
   只钉宿主类型会检查一个没人跑的 React 18 + 0.3 组合。
-- **共同公开接口优先，不写版本垫片**：本阶段必须让同一产物支持两目标。旧版没有专有user-actions时选择两版都有的turnTail/InputDock，不因新版API方便就砍掉上一版。源码不加宿主版本判断、try/catch探测或双展示路径；真正无法共用时带具体失败证据与用户重定契约，不偷偷拆包/退回latest-only。历史范围变更见[CHANGELOG](CHANGELOG.md)，后续支持门槛见[主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)。
+- **能力驱动选位，零版本探测**：同一产物支持两目标，源码不加宿主版本判断或 `try/catch` 试探垫片。利用两版相同的 `ctx.slots.inject` 声明生命周期，宿主声明 `conversation.chat.user-actions`（`0.3.0-rc.1`）时由 `RedoUserActions` 落在用户气泡下方图标行且 `RedoTurnTail` 返回 `null`，未声明时（`0.2.2-rc.5` 或自定义渲染器）由 `RedoTurnTail` 自动兜底；确认/恢复/反馈统一落在两版共有的粘底 `conversation.input.dock`。历史范围变更见[CHANGELOG](CHANGELOG.md)，最新设计取舍见[决策笔记](<.agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md>)。
 - **插件对宿主零运行时依赖**：`src` 里对 `@deepseek-ai/*` 全是 `import type`，构建产物 `lib/*.js` 里出现
   0 次。这保证不需要把宿主包打进插件，但不代表宿主 API 跨版本兼容；修改公共 API 参数或行为时，必须重新验证并收窄 `engines.dsh`。
 - 结论与接入点调研见 [docs/research/2026-10-24-edit-resend-seams.md](docs/research/2026-10-24-edit-resend-seams.md)；
@@ -316,6 +324,11 @@ workflow `release.yml`）。重命名/移动它必须在 npmjs.com 的包设置�
     keepTurns: 100      # 每个 Session 保留多少轮快照（默认 100）
     keepDays: 30        # 一个 Session 多久没写就整体回收（默认 30 天）
     maxFileBytes: 2097152  # 单个文件副本的字节上限（默认 2 MiB，上限 64 MiB）
+    readOnlyTools:      # 显式豁免的只读文件/搜索工具名（默认 4 项；设 [] 可完全关闭按名豁免）
+      - read
+      - read_image
+      - glob
+      - grep
 ```
 
 ## 已验证

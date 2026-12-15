@@ -161,7 +161,41 @@ function chatSnapshot(nodes, turn = 11) {
         .filter(([, entry]) => entry.turn === turn)
         .map(([key]) => key),
     },
-    nodes: { get: key => byKey.get(key)?.node },
+    nodes: {
+      get: key => byKey.get(key)?.node,
+      values: () => [...byKey.values()].map(entry => entry.node),
+    },
+  }
+}
+
+/** Minimal SeatPresence double matching src/client/seat-arbitration.ts. */
+function seatPresenceStore(initial = false) {
+  const active = new Set()
+  const listeners = new Set()
+  const notify = () => { for (const listener of [...listeners]) listener() }
+  if (initial) active.add({})
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    isActive: () => active.size > 0,
+    activate() {
+      const token = {}
+      const was = active.size > 0
+      active.add(token)
+      if (!was) notify()
+      return () => {
+        if (!active.delete(token)) return
+        if (active.size === 0) notify()
+      }
+    },
+    set(next) {
+      const was = active.size > 0
+      active.clear()
+      if (next) active.add({})
+      if (was !== (active.size > 0)) notify()
+    },
   }
 }
 
@@ -201,6 +235,7 @@ function rowProps(overrides) {
       subscribe: () => () => {},
       snapshot: () => IDLE_OPERATIONS,
     },
+    seatPresence: seatPresenceStore(false),
     openAction: () => {},
     run: async () => {},
     cancel: () => {},
@@ -771,22 +806,40 @@ test('the tail reads the Turn it was given, not a fixed location', options, asyn
   await harness.unmount()
 })
 
-test('撤回 opens its confirmation in place beneath the clicked Turn tail, not at the bottom dock', options, async () => {
+test('撤回 opens its confirmation in the unified input.dock with a one-line target quote', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target, { laterTurns: () => 0 })
 
-  await press(target, actionButton(target, 'action.retract'))
+  const focusCalls = []
+  const originalFocus = target.dom.window.HTMLElement.prototype.focus
+  target.dom.window.HTMLElement.prototype.focus = function (opts) {
+    focusCalls.push(opts)
+    return originalFocus.call(this, opts)
+  }
+  try {
+    await press(target, actionButton(target, 'action.retract'))
 
-  assert.equal(harness.opened.length, 1)
-  assert.equal(harness.opened[0].instant, false, 'a permanent retraction always asks')
-  assert.equal(harness.opened[0].action.target, 251)
-  assert.equal(panelText(target), 'confirm.retractLatest')
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
-  assert.equal(target.document.querySelectorAll('.dsh-redo-panel').length, 1, 'rendered once, never duplicated in the dock')
-  assert.notEqual(target.anchor.querySelector('.dsh-redo-panel'), null, 'confirmation stays right below the clicked buttons')
-  assert.equal(harness.dock.querySelector('.dsh-redo-panel'), null, 'the bottom input dock stays quiet while confirming')
-
-  await harness.unmount()
+    assert.equal(harness.opened.length, 1)
+    assert.equal(harness.opened[0].instant, false, 'a permanent retraction always asks')
+    assert.equal(harness.opened[0].action.target, 251)
+    assert.equal(panelText(target), 'confirm.retractLatest')
+    assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+    assert.equal(target.document.querySelectorAll('.dsh-redo-panel').length, 1, 'rendered once in the dock')
+    assert.equal(target.anchor.querySelector('.dsh-redo-panel') === null, true, 'no duplicate inline panel inside turnTail')
+    assert.equal(harness.dock.querySelector('.dsh-redo-panel') !== null, true, 'confirmation lives in the sticky input dock')
+    assert.equal(
+      harness.dock.querySelector('.dsh-redo-panel-quote')?.textContent,
+      'a message the human sent',
+      'confirmation names the target message with a one-line excerpt',
+    )
+    assert.ok(
+      focusCalls.some(opts => opts?.preventScroll === true),
+      'opening confirmation focuses without scrolling the transcript',
+    )
+  } finally {
+    target.dom.window.HTMLElement.prototype.focus = originalFocus
+    await harness.unmount()
+  }
 })
 
 test('a retraction of a middle message names how many turns it takes with it', options, async () => {
@@ -801,55 +854,79 @@ test('a retraction of a middle message names how many turns it takes with it', o
   await harness.unmount()
 })
 
-test('anchored outcomes stay in place while post-commit outcomes surface in the input dock', options, async () => {
+test('all outcomes — restore counts, pre-commit refusals and post-commit errors — surface in the unified input dock with localized refusals', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target)
 
-  // A restore-only result or pre-commit failure keeps the Turn on screen, so
-  // its message stays right below the clicked row.
   await harness.update({
     pending: undefined,
     feedback: { tone: 'status', counts: { restored: 1, removed: 0, skipped: 0 }, messageId: 'msg-1' },
   })
-  assert.notEqual(target.anchor.querySelector('.dsh-redo-panel-result'), null)
-  assert.equal(harness.dock.querySelector('.dsh-redo-panel-result'), null)
+  assert.equal(target.anchor.querySelector('.dsh-redo-panel-result') === null, true)
+  assert.equal(harness.dock.querySelector('.dsh-redo-panel-result') !== null, true)
 
-  // A post-commit failure (no messageId) has no surviving Turn, so the input
-  // dock renders it instead.
+  // Known Host refusal text is localized through `t` rather than dumped in English.
+  await harness.update({
+    pending: undefined,
+    feedback: {
+      tone: 'error',
+      failure: {
+        ok: false,
+        code: 'rejected',
+        message: 'redo: cannot prove a complete file snapshot range for turn 1 (turn 1 ran bash, whose file changes this store cannot see; those changes (terminal commands included) cannot be restored); the conversation was left unchanged and no file was written',
+      },
+      messageId: 'msg-1',
+    },
+  })
+  assert.equal(target.anchor.querySelector('.dsh-redo-panel-error') === null, true)
+  assert.equal(
+    harness.dock.querySelector('.dsh-redo-panel-error .dsh-redo-panel-status-text')?.textContent,
+    'error.refusal.opaqueTool(tools=bash)',
+  )
+
+  // Unrecognized Host text passes through verbatim.
   await harness.update({
     pending: undefined,
     feedback: { tone: 'error', failure: { ok: false, code: 'rejected', message: 'not admitted', committed: true } },
   })
-  assert.equal(target.anchor.querySelector('.dsh-redo-panel-error'), null)
-  assert.notEqual(harness.dock.querySelector('.dsh-redo-panel-error'), null)
+  assert.equal(
+    harness.dock.querySelector('.dsh-redo-panel-error .dsh-redo-panel-status-text')?.textContent,
+    'not admitted',
+  )
 
   await harness.unmount()
 })
 
-test('the file variant puts all choices in one row with one plain file status', options, async () => {
+test('checking state does not flash red file buttons before C2 evidence arrives', options, async () => {
   const target = flow([2, 11])
   const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
 
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsChecking'])
+
+  // Once C2 answers `available`, all three choices appear cleanly.
+  await harness.update({ evidence: { state: 'available', candidates: 2, integrity: { kind: 'complete' } } })
   assert.deepEqual(confirmLabels(target), [
     'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
   ])
-  assert.deepEqual(panelNotes(target), ['restore.files'])
+  assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=2)'])
 
   await harness.unmount()
 })
 
-test('an unknown file verdict still offers the restore instead of assuming no files', options, async () => {
+test('unknown C2 evidence keeps restore buttons for submit-time Host verification', options, async () => {
   const target = flow([2, 11])
   const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'unknown' })
 
   await press(target, actionButton(target, 'action.retract'))
+  await harness.update({ evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'ACL denied' } } })
 
   assert.deepEqual(confirmLabels(target), [
     'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
   ])
-  assert.deepEqual(panelNotes(target), ['restore.maybe'])
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsUnknown'])
 
   await harness.unmount()
 })
@@ -889,6 +966,7 @@ test('each confirmation button asks the operation layer for its own mode', optio
   const harness = await actionHarness(target, { fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
+  await harness.update({ evidence: { state: 'available', candidates: 1, integrity: { kind: 'complete' } } })
   await pressAndSettle(target, confirmButton(target, 'confirm.retractOnly'))
   await pressAndSettle(target, confirmButton(target, 'confirm.retractAndRestore'))
   await pressAndSettle(target, confirmButton(target, 'restore.onlyFiles'))
@@ -902,6 +980,7 @@ test('重新生成 confirms with its own modes when later turns would leave', op
   const harness = await actionHarness(target, { laterTurns: () => 3, fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retry'))
+  await harness.update({ evidence: { state: 'available', candidates: 2, integrity: { kind: 'complete' } } })
   assert.equal(panelText(target), 'confirm.retryText(count=3)')
   assert.deepEqual(confirmLabels(target), [
     'confirm.retryAndRestore', 'confirm.retryOnly', 'restore.onlyFiles', 'confirm.cancel',
@@ -919,7 +998,7 @@ test('a busy operation disables every confirmation control and stays visible', o
   const harness = await actionHarness(target, { fileChanges: () => 'changed' })
 
   await press(target, actionButton(target, 'action.retract'))
-  await harness.update({ busy: true })
+  await harness.update({ busy: true, evidence: { state: 'available', candidates: 1, integrity: { kind: 'complete' } } })
 
   const panel = target.document.querySelector('.dsh-redo-panel')
   assert.equal(panel.getAttribute('aria-busy'), 'true')
@@ -1252,35 +1331,255 @@ test('every coordinator of one conversation wrapper shares a single discovery ob
   }
 })
 
-test('the panel shows one snapshot status line and stays quiet on plain text', options, async () => {
+test('the confirmation panel follows the 7-mode decision table without dead-end file buttons', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target)
   const pending = {
     kind: 'retract', messageId: 'msg-1', target: 5, text: 'a message', images: [],
     laterTurns: 0, fileChanges: 'changed', composerEmpty: true, draftRev: 0, attachmentIds: [],
   }
+
+  // checking (evidence undefined)
+  await harness.update({ pending, evidence: undefined })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsChecking'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+
+  // available
   await harness.update({ pending, evidence: { state: 'available', candidates: 3, integrity: { kind: 'complete' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=3)'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel'])
 
-  await harness.update({ evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } } })
+  // clean: no-snapshot(plain)
+  await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'complete' }, reason: 'plain' } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsClean'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+
+  // unrestorable: no-snapshot(tools-without-capture)
+  await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'unknown', detail: 'ran bash' }, reason: 'tools-without-capture' } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsNone'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+
+  // partial: no strict combined button, only conversation-only + loose captured-files restore
+  await harness.update({ pending, evidence: { state: 'partial', candidates: 2, integrity: { kind: 'swept', detail: 'reclaimed' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartial(count=2)'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retractOnly', 'restore.onlyCaptured', 'confirm.cancel'])
+
+  // unrestorable: swept (0 candidates)
+  await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'swept', detail: 'reclaimed' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsSwept'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+
+  // unrestorable: corrupt (0 candidates)
+  await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'corrupt', detail: 'bad json' } } })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsCorrupt'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+
+  // generic unknown: keeps all 3 choices for submit-time Host verification
+  await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsUnknown'])
+  assert.deepEqual(confirmLabels(target), ['confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel'])
 
-  await harness.update({ evidence: { state: 'partial', candidates: 2, integrity: { kind: 'swept', detail: 'reclaimed' } } })
-  assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartial'])
-
-  // A plain-text span with no tool activity never shows an alarming "unknown"
-  // snapshot line even when C2 could not read the index.
+  // fileChanges === 'none' stays completely quiet regardless of evidence
   await harness.update({
     pending: { ...pending, fileChanges: 'none' },
     evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } },
   })
   assert.deepEqual(panelNotes(target), [])
-
-  await harness.update({
-    pending: { ...pending, fileChanges: 'none' },
-    evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'complete' }, reason: 'plain' },
-  })
-  assert.deepEqual(panelNotes(target), [])
+  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
 
   await harness.unmount()
+})
+
+// ---------------------------------------------------------------------------
+// U3: capability-driven user-actions seat, turnTail fallback & zero rerenders
+// ---------------------------------------------------------------------------
+
+test('RedoUserActions renders native icon buttons beside official copy/third-party while RedoTurnTail yields null', options, async () => {
+  const target = flow([11])
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const presence = seatPresenceStore(true)
+  const store = operationStore()
+  const opened = []
+  const base = rowProps({
+    seatPresence: presence,
+    operations: { subscribe: store.subscribe, snapshot: store.snapshot },
+    openAction: (action, instant) => {
+      opened.push({ action, instant })
+      if (!instant) store.set({ pending: action })
+    },
+  })
+
+  // Official user icon row carrying clock, copy, third-party action, and our user-actions outlet.
+  const iconRow = target.document.createElement('div')
+  iconRow.setAttribute('data-clock', 'start')
+  const copy = target.document.createElement('button')
+  copy.setAttribute('data-official-copy', '')
+  const thirdParty = target.document.createElement('button')
+  thirdParty.setAttribute('data-third-party', '')
+  const userActionsOutlet = target.document.createElement('span')
+  iconRow.append(copy, thirdParty, userActionsOutlet)
+  target.anchor.append(iconRow)
+
+  const tailContainer = target.document.createElement('div')
+  target.anchor.append(tailContainer)
+
+  const userActionsRoot = createRoot(userActionsOutlet)
+  const tailRoot = createRoot(tailContainer)
+  await act(async () => {
+    userActionsRoot.render(react.createElement(target.entry.RedoUserActions, { ...base, messageId: 'msg-1' }))
+    tailRoot.render(react.createElement(target.entry.RedoTurnTail, base))
+  })
+
+  // Zero duplication: user-actions renders two icon buttons, turnTail returns null.
+  assert.notEqual(iconRow.querySelector('[data-official-copy]'), null)
+  assert.notEqual(iconRow.querySelector('[data-third-party]'), null)
+  assert.deepEqual(
+    [...userActionsOutlet.querySelectorAll('.dsh-redo-icon-action')].map(node => node.getAttribute('aria-label')),
+    ['action.retry', 'action.retract'],
+  )
+  assert.equal(tailContainer.querySelector('.dsh-redo-tail') === null, true, 'turnTail must return null while user-actions is active')
+
+  // Clicking retract opens confirmation and marks data-action-ongoing on the user-actions buttons.
+  await press(target, userActionsOutlet.querySelector('.dsh-redo-icon-action[aria-label="action.retract"]'))
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0].action.target, 251)
+  for (const btn of userActionsOutlet.querySelectorAll('.dsh-redo-icon-action')) {
+    assert.equal(btn.getAttribute('data-action-ongoing'), 'true', 'active confirmation keeps hover-hidden icon row visible')
+  }
+
+  // Dynamic teardown of user-actions declaration hands control straight back to RedoTurnTail.
+  await act(async () => {
+    userActionsRoot.unmount()
+    presence.set(false)
+  })
+  assert.equal(tailContainer.querySelector('.dsh-redo-tail') !== null, true, 'turnTail takes over automatically when user-actions collapses')
+  assert.equal(tailContainer.querySelectorAll('.dsh-redo-action').length, 2)
+
+  // Re-declaring user-actions cleanly suppresses turnTail again with zero duplicate buttons.
+  const userActionsRoot2 = createRoot(userActionsOutlet)
+  await act(async () => {
+    presence.set(true)
+    userActionsRoot2.render(react.createElement(target.entry.RedoUserActions, { ...base, messageId: 'msg-1' }))
+  })
+  assert.equal(tailContainer.querySelector('.dsh-redo-tail') === null, true)
+  assert.equal(target.document.querySelectorAll('.dsh-redo-action').length, 2)
+
+  await act(async () => {
+    userActionsRoot2.unmount()
+    tailRoot.unmount()
+  })
+})
+
+test('RedoUserActions uses aria-disabled + data-unavailable and guards clicks when unavailable', options, async () => {
+  const target = flow([11])
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const opened = []
+  const base = rowProps({
+    isRunning: () => true,
+    openAction: (action) => { opened.push(action) },
+  })
+  const root = createRoot(target.anchor)
+  await act(async () => {
+    root.render(react.createElement(target.entry.RedoUserActions, { ...base, messageId: 'msg-1' }))
+  })
+  const buttons = [...target.anchor.querySelectorAll('.dsh-redo-icon-action')]
+  assert.equal(buttons.length, 2)
+  for (const btn of buttons) {
+    assert.equal(btn.getAttribute('aria-disabled'), 'true')
+    assert.equal(btn.hasAttribute('data-unavailable'), true)
+    assert.equal(btn.disabled, false, 'keeps hover title reachable on unavailable icon buttons')
+    assert.equal(btn.getAttribute('title'), 'action.running')
+    await press(target, btn)
+  }
+  assert.equal(opened.length, 0, 'guarded onClick refuses unavailable clicks')
+  await act(async () => { root.unmount() })
+})
+
+test('unrelated assistant streaming publications cause 0 rerenders of RedoUserActions and index each snapshot once', options, async () => {
+  const target = flow([11])
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const userNode = {
+    kind: 'user',
+    visibility: 'visible',
+    data: { messageId: 'msg-1', seq: 251, content: [{ type: 'text', text: 'steady prompt' }] },
+  }
+  let assistantText = 'chunk-0'
+  let valueCalls = 0
+  const makeSnapshot = () => {
+    const nodes = [
+      userNode,
+      { kind: 'assistant', visibility: 'visible', data: { seq: 252, content: [{ type: 'text', text: assistantText }] } },
+    ]
+    return {
+      locations: { getTurn: () => ['u-1', 'a-1'] },
+      nodes: {
+        get: (key) => (key === 'u-1' ? nodes[0] : nodes[1]),
+        values: () => {
+          valueCalls += 1
+          return nodes
+        },
+      },
+    }
+  }
+  let current = makeSnapshot()
+  const chatListeners = new Set()
+  // Real selector hook semantics: memoize previous selection and bail out when `equals(prev, next)` is true.
+  const useChat = (selector, equals) => {
+    const cache = react.useRef({ initialized: false, value: undefined })
+    const getSnapshot = () => {
+      const next = selector(current)
+      if (cache.current.initialized && equals !== undefined && equals(cache.current.value, next)) {
+        return cache.current.value
+      }
+      cache.current = { initialized: true, value: next }
+      return next
+    }
+    return react.useSyncExternalStore(
+      (listener) => {
+        chatListeners.add(listener)
+        return () => { chatListeners.delete(listener) }
+      },
+      getSnapshot,
+    )
+  }
+  const stableInput = { draft: '', attachmentIds: [], draftRev: 0, phase: 'plain' }
+  const useInput = (selector, equals) => {
+    const cache = react.useRef({ initialized: false, value: undefined })
+    const next = selector(stableInput)
+    if (!cache.current.initialized || equals === undefined || !equals(cache.current.value, next)) {
+      cache.current = { initialized: true, value: next }
+    }
+    return cache.current.value
+  }
+  const base = rowProps({ useChat, useInput })
+  let renders = 0
+  function TrackedUserActions(props) {
+    renders += 1
+    return react.createElement(target.entry.RedoUserActions, props)
+  }
+  const root = createRoot(target.anchor)
+  await act(async () => {
+    root.render(react.createElement(react.Fragment, null,
+      react.createElement(TrackedUserActions, { ...base, messageId: 'msg-1' }),
+      react.createElement(target.entry.RedoUserActions, { ...base, messageId: 'msg-1' }),
+    ))
+  })
+  const rendersAfterMount = renders
+  const valuesAfterMount = valueCalls
+  // Both mounted seats shared one WeakMap index build for the initial snapshot.
+  assert.equal(valuesAfterMount, 1, 'WeakMap caches target index per ChatSnapshot across seats')
+
+  // Simulate 20 streaming chunks updating the assistant node while user node stays identical.
+  for (let chunk = 1; chunk <= 20; chunk += 1) {
+    assistantText = `chunk-${String(chunk)}`
+    current = makeSnapshot()
+    await act(async () => {
+      for (const listener of [...chatListeners]) listener()
+    })
+  }
+  assert.equal(renders - rendersAfterMount, 0, 'unrelated assistant streaming must cause 0 user-action rerenders')
+  // Exactly 1 index build per new ChatSnapshot even with 2 mounted user-action instances.
+  assert.equal(valueCalls - valuesAfterMount, 20, 'each snapshot is indexed at most once across all seats')
+
+  await act(async () => { root.unmount() })
 })

@@ -1,0 +1,591 @@
+/**
+ * Browser UI components for dsh-redo:
+ * - {@link RedoUserActions}: primary native icon buttons in `conversation.chat.user-actions` (0.3.0-rc.1);
+ * - {@link RedoTurnTail}: automatic fallback action rows in `conversation.chat.turnTail` (0.2.2-rc.5 or custom user renderers);
+ * - {@link RedoOperationPanel}: unified sticky confirmation, busy, recovery, and feedback surface in `conversation.input.dock`;
+ * - {@link RedoFeedbackView}: dismissible status/error line with localized Host refusals.
+ *
+ * @module dsh-redo/client/components
+ */
+
+import { useEffect, useRef, useSyncExternalStore } from 'react'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+
+import type { RestoreCounts } from '../protocol.ts'
+import {
+  excerptText, redoLayout, sameTarget, sameTargets, targetByMessageId, turnTargets,
+  type RedoLayout, type RedoTarget,
+} from './chat-targets.ts'
+import { localizeFailure, resolveConfirmPolicy, type RedoTranslate } from './confirm-policy.ts'
+import type { FileChangeEvidence } from './intervals.ts'
+import type {
+  OperationFailure, OperationFeedback, OperationSnapshot, PendingAction, RecoveryContent,
+} from './operations.ts'
+import type { SeatPresence, UserActionsSeatProps } from './seat-arbitration.ts'
+
+/** The destructive modes the confirmation offers. */
+export type OperationMode = 'retract' | 'retract-restore' | 'retry' | 'retry-restore' | 'restore'
+
+/** A file restore either reports its counts or says why nothing happened. */
+export type RestoreOutcome = ({ readonly ok: true } & RestoreCounts & { readonly detail?: string }) | OperationFailure
+
+/**
+ * The immutable operation store published to one seat.
+ *
+ * Passed as a pair of functions rather than as the store object so a slot
+ * injection stays plain data and the component owns the subscription.
+ */
+export interface OperationFeed {
+  /** Subscribe to snapshot changes. */
+  readonly subscribe: (listener: () => void) => () => void
+  /** @returns the current snapshot. */
+  readonly snapshot: () => OperationSnapshot
+}
+
+/**
+ * Shared business face injected into action seats (`RedoUserActions` and `RedoTurnTail`).
+ */
+export interface RedoActionInjected extends Record<string, unknown> {
+  /** Count live Turns after `target`, or undefined when the window cannot say. */
+  laterTurns: (target: number) => number | undefined
+  /** Coarse file-change evidence read synchronously off the event window. */
+  fileChanges: (target: number) => FileChangeEvidence
+  /** Subscribe to whether this Session is currently generating. */
+  subscribeRunning: (listener: () => void) => () => void
+  /** @returns whether this Session is currently generating. */
+  isRunning: () => boolean
+  /** The Session's one unfinished action, shared with the dock panel. */
+  operations: OperationFeed
+  /** Open one confirmation in `conversation.input.dock`, or run an instant retry. */
+  openAction: (action: PendingAction, instant: boolean) => void
+}
+
+/** Business face injected into the `conversation.chat.turnTail` fallback seat. */
+export interface RedoTailInjected extends RedoActionInjected {
+  /** Presence of the preferred `user-actions` seat; when active, turnTail yields `null`. */
+  seatPresence: SeatPresence
+}
+
+/** Full props of one `conversation.chat.user-actions` entry. */
+export type RedoUserActionsProps = UserActionsSeatProps<RedoActionInjected>
+
+/** Full props of one completed Turn's fallback tail seat. */
+export type RedoTailProps = PropsRuntime<'conversation.chat.turnTail'>
+  & InjectFace<RedoTailInjected>
+  & PropsLocale<'redo'>
+
+/** One composer draft id, derived from the published input actions. */
+export type DraftId = Parameters<RedoTailProps['inputActions']['addAttachments']>[0][number]
+
+/** The published input actions, as the adoption path consumes them. */
+export type InputActionsFace = RedoTailProps['inputActions']
+
+/**
+ * Business face injected into the unified `conversation.input.dock` panel.
+ *
+ * Because `.composerSeat` stays sticky at the bottom of the viewport regardless
+ * of transcript length, confirmation, running placeholder, recovered content,
+ * and every status/error feedback line live here together.
+ */
+export interface RedoPanelInjected {
+  /** The Session's one unfinished action. */
+  operations: OperationFeed
+  /** Carry out the open confirmation in the named mode. */
+  run: (mode: OperationMode) => Promise<void>
+  /** Close the open confirmation without acting. */
+  cancel: () => void
+  /** Put recovered text and images back into the composer. */
+  adopt: (inputActions: InputActionsFace, automatic: boolean) => void
+  /** Drop the recovered content the user explicitly abandoned. */
+  discard: () => void
+  /** Take the last outcome line away without starting another action. */
+  dismiss: () => void
+}
+
+/** Full props of the unified input-dock operation panel. */
+export type RedoPanelProps = PropsRuntime<'conversation.input.dock'>
+  & InjectFace<RedoPanelInjected>
+  & PropsLocale<'redo'>
+
+/** Slice of composer state captured when opening a confirmation. */
+interface ComposerSlice {
+  readonly empty: boolean
+  readonly draftRev: number
+  readonly attachmentIds: readonly DraftId[]
+  readonly plain: boolean
+}
+
+/** Input state fields consumed by {@link selectComposer}. */
+interface ComposerInputState {
+  readonly draft: string
+  readonly draftRev: number
+  readonly attachmentIds: readonly DraftId[]
+  readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
+}
+
+/** Project only the adoption-CAS fields from composer state. */
+function selectComposer(state: ComposerInputState): ComposerSlice {
+  return {
+    empty: state.draft.trim() === '' && state.attachmentIds.length === 0,
+    draftRev: state.draftRev,
+    attachmentIds: state.attachmentIds,
+    plain: state.phase === 'plain',
+  }
+}
+
+/** Equality comparator for {@link ComposerSlice} so unchanged drafts avoid rerenders. */
+function sameComposer(left: ComposerSlice, right: ComposerSlice): boolean {
+  return left.empty === right.empty
+    && left.draftRev === right.draftRev
+    && left.plain === right.plain
+    && left.attachmentIds === right.attachmentIds
+}
+
+/** Capture durable message + composer facts into one {@link PendingAction}. */
+function buildPendingAction(
+  target: RedoTarget,
+  layout: RedoLayout,
+  kind: 'retry' | 'retract',
+  laterTurns: (seq: number) => number | undefined,
+  fileChanges: (seq: number) => FileChangeEvidence,
+  composer: ComposerSlice,
+): PendingAction {
+  return {
+    kind,
+    messageId: target.messageId,
+    target: target.seq,
+    text: layout.text,
+    images: layout.images,
+    laterTurns: laterTurns(target.seq),
+    fileChanges: fileChanges(target.seq),
+    composerEmpty: composer.empty,
+    draftRev: composer.plain ? composer.draftRev : undefined,
+    attachmentIds: composer.attachmentIds,
+  }
+}
+
+/** Regenerate arrow icon (16×16 viewBox). */
+function RetryIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M13 8a5 5 0 1 1-1.6-3.7M13 2.6V6h-3.4"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** Retract arrow icon (16×16 viewBox). */
+function RetractIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M6.4 3.5 3.1 6.8l3.3 3.3M3.1 6.8h6.3a3.3 3.3 0 0 1 3.3 3.3v1.6"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/**
+ * Primary user-message actions rendered inside `conversation.chat.user-actions`
+ * right after the official clock and copy icon on hosts that declare the slot
+ * (`0.3.0-rc.1`).
+ *
+ * Uses O(1) WeakMap target lookup (`targetByMessageId`) + `sameTarget` so
+ * unrelated assistant streaming chunks trigger 0 rerenders of user rows.
+ * Follows native `MessageIconActions` accessibility: `aria-disabled` +
+ * `data-unavailable` + guarded `onClick` so hover tooltips stay reachable, and
+ * `data-action-ongoing="true"` while confirming or running so hover-hidden
+ * historical user rows stay visible.
+ */
+export function RedoUserActions({
+  messageId, t, laterTurns, fileChanges, subscribeRunning, isRunning,
+  operations, openAction, useInput, useChat,
+}: RedoUserActionsProps) {
+  const composer = useInput(selectComposer, sameComposer)
+  const running = useSyncExternalStore(subscribeRunning, isRunning)
+  const operation = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  const target = useChat(snapshot => targetByMessageId(snapshot, messageId), sameTarget)
+
+  if (target === undefined) return null
+
+  const layout = redoLayout(target.content)
+  const editable = !layout.blockedByFile && !layout.blockedByOther
+  const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
+  const blocked = running || operation.busy || operation.pending !== undefined || operation.recovery !== undefined
+  const canAct = actionable && !blocked
+  const expanded = operation.pending?.messageId === target.messageId
+  const rowBusy = operation.busy && (operation.activeMessageId === target.messageId || operation.activeMessageId === undefined)
+  const ongoing = expanded || rowBusy
+
+  const retryTitle = running
+    ? t('action.running')
+    : blocked ? t('action.busy') : canAct ? t('action.retryHint') : t('action.unsupported')
+  const retractTitle = running
+    ? t('action.running')
+    : blocked ? t('action.busy') : canAct ? t('action.retractHint') : t('action.unsupported')
+
+  const open = (kind: 'retry' | 'retract', instant: boolean): void => {
+    if (!canAct) return
+    openAction(buildPendingAction(target, layout, kind, laterTurns, fileChanges, composer), instant)
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="dsh-redo-action dsh-redo-icon-action"
+        aria-label={t('action.retry')}
+        aria-expanded={expanded || undefined}
+        aria-disabled={canAct ? undefined : true}
+        data-unavailable={canAct ? undefined : true}
+        data-busy={rowBusy ? true : undefined}
+        data-action-ongoing={ongoing ? 'true' : undefined}
+        title={retryTitle}
+        onClick={(event) => {
+          event.stopPropagation()
+          open('retry', laterTurns(target.seq) === 0 && fileChanges(target.seq) === 'none')
+        }}
+      >
+        <RetryIcon />
+      </button>
+      <button
+        type="button"
+        className="dsh-redo-action dsh-redo-icon-action"
+        aria-label={t('action.retract')}
+        aria-expanded={expanded || undefined}
+        aria-disabled={canAct ? undefined : true}
+        data-unavailable={canAct ? undefined : true}
+        data-busy={rowBusy ? true : undefined}
+        data-action-ongoing={ongoing ? 'true' : undefined}
+        title={retractTitle}
+        onClick={(event) => {
+          event.stopPropagation()
+          open('retract', false)
+        }}
+      >
+        <RetractIcon />
+      </button>
+    </>
+  )
+}
+
+/**
+ * Automatic fallback Turn-tail actions for hosts or themes that do not declare
+ * `conversation.chat.user-actions` (`0.2.2-rc.5` or custom `user` renderers).
+ *
+ * Subscribes to {@link SeatPresence}: whenever `conversation.chat.user-actions`
+ * is active, returns `null` so zero duplicate buttons ever appear.
+ */
+export function RedoTurnTail({
+  turn, t, laterTurns, fileChanges, subscribeRunning, isRunning,
+  operations, seatPresence, openAction, useInput, useChat,
+}: RedoTailProps) {
+  const userActionsActive = useSyncExternalStore(seatPresence.subscribe, seatPresence.isActive)
+  const composer = useInput(selectComposer, sameComposer)
+  const running = useSyncExternalStore(subscribeRunning, isRunning)
+  const operation = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  const targets = useChat(snapshot => turnTargets(snapshot, turn.turn), sameTargets)
+
+  if (userActionsActive) return null
+
+  const blocked = running || operation.busy || operation.pending !== undefined || operation.recovery !== undefined
+  const rows = targets.map((target) => {
+    const layout = redoLayout(target.content)
+    const editable = !layout.blockedByFile && !layout.blockedByOther
+    const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
+    return {
+      target,
+      layout,
+      canAct: actionable && !blocked,
+      expanded: operation.pending?.messageId === target.messageId,
+    }
+  })
+  if (rows.length === 0) return null
+
+  const open = (row: (typeof rows)[number], kind: 'retry' | 'retract', instant: boolean): void => {
+    if (!row.canAct) return
+    openAction(buildPendingAction(row.target, row.layout, kind, laterTurns, fileChanges, composer), instant)
+  }
+
+  return (
+    <div className="dsh-redo-tail" data-dsh-redo-tail={turn.turn}>
+      {rows.map((row, index) => {
+        const id = row.target.messageId
+        const retryTitle = running
+          ? t('action.running')
+          : blocked ? t('action.busy') : row.canAct ? t('action.retryHint') : t('action.unsupported')
+        const retractTitle = running
+          ? t('action.running')
+          : blocked ? t('action.busy') : row.canAct ? t('action.retractHint') : t('action.unsupported')
+        const ongoing = row.expanded || operation.busy
+        return (
+          <div key={id} className="dsh-redo-tail-entry" data-dsh-redo-target={id}>
+            <div className="dsh-redo-tail-row">
+              {rows.length > 1
+                ? (
+                  <span className="dsh-redo-tail-quote" title={row.layout.text}>
+                    <span className="dsh-redo-tail-index">{index + 1}</span>
+                    {excerptText(row.layout.text, row.layout, t)}
+                  </span>
+                )
+                : null}
+              <span className="dsh-redo-tail-actions">
+                <button
+                  type="button"
+                  className="dsh-redo-action"
+                  aria-label={t('action.retry')}
+                  aria-expanded={row.expanded || undefined}
+                  title={retryTitle}
+                  disabled={!row.canAct}
+                  aria-disabled={row.canAct ? undefined : true}
+                  data-unavailable={row.canAct ? undefined : true}
+                  data-busy={operation.busy ? true : undefined}
+                  data-action-ongoing={ongoing ? 'true' : undefined}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none')
+                  }}
+                >
+                  <RetryIcon />
+                  <span>{t('action.retry')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="dsh-redo-action"
+                  aria-label={t('action.retract')}
+                  aria-expanded={row.expanded || undefined}
+                  title={retractTitle}
+                  disabled={!row.canAct}
+                  aria-disabled={row.canAct ? undefined : true}
+                  data-unavailable={row.canAct ? undefined : true}
+                  data-busy={operation.busy ? true : undefined}
+                  data-action-ongoing={ongoing ? 'true' : undefined}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    open(row, 'retract', false)
+                  }}
+                >
+                  <RetractIcon />
+                  <span>{t('action.retract')}</span>
+                </button>
+              </span>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** One dismissible status or error line rendered in {@link RedoOperationPanel}. */
+export function RedoFeedbackView({
+  feedback, t, dismiss,
+}: {
+  readonly feedback: OperationFeedback
+  readonly t: RedoTranslate
+  readonly dismiss: () => void
+}) {
+  if (feedback.tone === 'error') {
+    return (
+      <div className="dsh-redo-panel-error" role="alert">
+        <span className="dsh-redo-panel-status-text">{localizeFailure(feedback.failure, t)}</span>
+        {/* Explicit close, never a timer: auto-dismissing hides the only explanation. */}
+        <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+          {t('feedback.dismiss')}
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="dsh-redo-panel-result" role="status">
+      <div className="dsh-redo-panel-status-text">
+        <p className="dsh-redo-panel-text">
+          {t('restore.result', {
+            restored: feedback.counts.restored,
+            removed: feedback.counts.removed,
+            skipped: feedback.counts.skipped,
+          })}
+        </p>
+        {feedback.detail === undefined
+          ? null
+          : <p className="dsh-redo-panel-detail">{feedback.detail}</p>}
+      </div>
+      <button type="button" className="dsh-redo-link" aria-label={t('feedback.dismiss')} onClick={dismiss}>
+        {t('feedback.dismiss')}
+      </button>
+    </div>
+  )
+}
+
+/**
+ * Unified sticky operation surface in `conversation.input.dock`.
+ *
+ * Owns confirmation (with one-line target quote and the 7-mode confirmation
+ * policy), running placeholder, post-retraction recovery adoption, and every
+ * status/error feedback line.
+ */
+export function RedoOperationPanel({
+  t, inputActions, useInput, operations, run, cancel, adopt, discard, dismiss,
+}: RedoPanelProps) {
+  const state = useSyncExternalStore(operations.subscribe, operations.snapshot)
+  const composerBusy = useInput((input: { readonly draft: string; readonly attachmentIds: readonly unknown[] }) =>
+    input.draft.trim() !== '' || input.attachmentIds.length > 0)
+  const panel = useRef<HTMLDivElement>(null)
+  const adoptedFor = useRef<RecoveryContent | undefined>(undefined)
+  const { pending, busy, evidence, feedback, recovery } = state
+
+  // Focus the sticky confirmation without scrolling the transcript away from
+  // the user message that was clicked, so Escape cancels immediately.
+  useEffect(() => {
+    if (pending !== undefined) panel.current?.focus({ preventScroll: true })
+  }, [pending])
+
+  // Auto-adopt once per recovery payload only when the composer was empty at
+  // confirmation time and is still untouched.
+  useEffect(() => {
+    if (recovery === undefined) {
+      adoptedFor.current = undefined
+      return
+    }
+    if (!recovery.auto || composerBusy || adoptedFor.current === recovery) return
+    adoptedFor.current = recovery
+    adopt(inputActions, true)
+  }, [recovery, composerBusy, adopt, inputActions])
+
+  if (pending === undefined && recovery === undefined && feedback === undefined && !busy) return null
+
+  const later = pending?.laterTurns
+  const confirmation = pending === undefined
+    ? undefined
+    : pending.kind === 'retry'
+      ? later === undefined
+        ? t('confirm.retryUnknown')
+        : later === 0 ? t('confirm.retryLatest') : t('confirm.retryText', { count: later })
+      : later === undefined
+        ? t('confirm.retractUnknown')
+        : later === 0 ? t('confirm.retractLatest') : t('confirm.retractText', { count: later })
+  const policy = pending === undefined ? undefined : resolveConfirmPolicy(pending, evidence)
+  const title = pending?.kind === 'retry' ? t('confirm.retryTitle') : t('confirm.retractTitle')
+  const fileNote = policy?.note === undefined ? undefined : t(policy.note.key, policy.note.params)
+  const metaParts = [
+    fileNote,
+    pending !== undefined && pending.kind === 'retract' && !pending.composerEmpty
+      ? t('confirm.retractReplace')
+      : undefined,
+  ].filter((part): part is string => part !== undefined)
+  const hasFileActions = policy !== undefined && (policy.allowStrictRestore || policy.allowLooseRestore)
+  const quote = pending === undefined ? undefined : excerptText(pending.text, { images: pending.images }, t)
+
+  return (
+    <div
+      ref={panel}
+      className="dsh-redo-panel"
+      role="group"
+      aria-label={title}
+      aria-busy={busy || undefined}
+      tabIndex={-1}
+      data-dsh-redo-panel=""
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || pending === undefined) return
+        event.stopPropagation()
+        cancel()
+      }}
+    >
+      {pending === undefined && busy
+        ? (
+          <p className="dsh-redo-panel-text" data-dsh-redo-busy="">
+            {t('panel.busy')}
+          </p>
+        )
+        : null}
+      {pending === undefined || policy === undefined
+        ? null
+        : (
+          <div className="dsh-redo-panel-stack">
+            <div className="dsh-redo-panel-head">
+              <span className="dsh-redo-panel-text">{confirmation}</span>
+              {metaParts.length === 0
+                ? null
+                : (
+                  <span className="dsh-redo-panel-meta">
+                    {metaParts.map((part, index) => (
+                      <span key={part} className="dsh-redo-panel-note">
+                        {index === 0 ? '· ' : ' · '}
+                        {part}
+                      </span>
+                    ))}
+                  </span>
+                )}
+            </div>
+            {quote === undefined
+              ? null
+              : <p className="dsh-redo-panel-quote" title={pending.text}>{quote}</p>}
+            <div className="dsh-redo-panel-actions">
+              {policy.allowStrictRestore
+                ? (
+                  <button
+                    type="button"
+                    className="dsh-redo-button dsh-redo-danger"
+                    disabled={busy}
+                    onClick={() => { void run(pending.kind === 'retry' ? 'retry-restore' : 'retract-restore') }}
+                  >
+                    {pending.kind === 'retry' ? t('confirm.retryAndRestore') : t('confirm.retractAndRestore')}
+                  </button>
+                )
+                : null}
+              <button
+                type="button"
+                className={`dsh-redo-button ${!hasFileActions && pending.kind === 'retract' ? 'dsh-redo-danger' : 'dsh-redo-primary'}`}
+                disabled={busy}
+                onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
+              >
+                {hasFileActions
+                  ? (pending.kind === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly'))
+                  : (pending.kind === 'retry' ? t('confirm.retry') : t('confirm.retract'))}
+              </button>
+              {policy.allowLooseRestore
+                ? (
+                  <button
+                    type="button"
+                    className="dsh-redo-button dsh-redo-subtle"
+                    disabled={busy}
+                    onClick={() => { void run('restore') }}
+                  >
+                    {policy.mode === 'partial' ? t('restore.onlyCaptured') : t('restore.onlyFiles')}
+                  </button>
+                )
+                : null}
+              <button type="button" className="dsh-redo-button dsh-redo-cancel" onClick={cancel}>
+                {t('confirm.cancel')}
+              </button>
+            </div>
+          </div>
+        )}
+      {recovery === undefined
+        ? null
+        : (
+          <div className="dsh-redo-recovery">
+            <span className="dsh-redo-panel-text">{t('recovery.text')}</span>
+            <div className="dsh-redo-panel-actions">
+              <button type="button" className="dsh-redo-button dsh-redo-primary" onClick={() => adopt(inputActions, false)}>
+                {t('recovery.adopt')}
+              </button>
+              <button type="button" className="dsh-redo-button" onClick={discard}>
+                {t('recovery.discard')}
+              </button>
+            </div>
+          </div>
+        )}
+      {feedback === undefined ? null : <RedoFeedbackView feedback={feedback} t={t} dismiss={dismiss} />}
+    </div>
+  )
+}

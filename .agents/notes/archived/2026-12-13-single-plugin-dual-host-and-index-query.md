@@ -1,6 +1,8 @@
 # Agent Note: 一个插件产物支持两个宿主，查询同一索引而不复制恢复
 
-Status: proposed
+Status: archived
+
+> **已归档（取代指向）**：本篇中“放弃 `user-actions`、两版统一使用 `turnTail` 作为唯一动作入口”的 UI 选位决策已由 [implemented/2026-12-14-capability-slot-and-confirm-policy.md](<../implemented/2026-12-14-capability-slot-and-confirm-policy.md>) 取代（改为基于 `slots.inject('conversation.chat.user-actions')` 声明生命周期的能力驱动选位 + `turnTail` 自动兜底）。原单包双宿主契约、C2 同源索引与全部文件安全不变量继续有效；正文历史结论保留不改写。
 
 > 本篇记录用户追加的“单一插件版本、单一安装包同时兼容最新与上一在用宿主”及插件自行实现 C2 的取舍。具体目标、问题台账、接入点、验证与授权见[后续实施计划](<../../../docs/plans/2026-12-13-single-plugin-dual-host.md>)；本次只改文档，不代表源码或双版本已通过。原[适配提案](<2026-12-13-dsh-0-3-adaptation.md>)仍为 proposed，涉及版本窗口、专有动作槽和 C2路径的决定由本篇替代；不归档为已经实施的历史。
 

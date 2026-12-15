@@ -397,10 +397,16 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
         detail: range.integrity.detail,
       }
     }
-    if (range.integrity.kind === 'corrupt' || reads.some(read => read.state !== 'ok')) {
-      return unknown(range.integrity.kind === 'corrupt'
-        ? range.integrity.detail
-        : `part of the span has no index and the store cannot prove what it changed`)
+    if (range.integrity.kind === 'corrupt') {
+      return {
+        state: 'unknown',
+        candidates: 0,
+        integrity: range.integrity,
+        detail: range.integrity.detail,
+      }
+    }
+    if (reads.some(read => read.state !== 'ok')) {
+      return unknown('part of the span has no index and the store cannot prove what it changed')
     }
     const reason = noSnapshotReason(range.snapshots)
     return {

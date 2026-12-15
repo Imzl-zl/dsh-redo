@@ -35,7 +35,7 @@ const bundle = await build({
   packages: 'external',
 })
 const module = { exports: {} }
-runInNewContext(bundle.outputFiles[0].text, {
+const sandbox = {
   module,
   exports: module.exports,
   require(name) {
@@ -46,7 +46,8 @@ runInNewContext(bundle.outputFiles[0].text, {
   // The evidence query owns an AbortController, as a browser page has one.
   AbortController: globalThis.AbortController,
   crypto: { randomUUID },
-})
+}
+runInNewContext(bundle.outputFiles[0].text, sandbox)
 const { apply } = module.exports
 
 /** One Session event window, in the shape the controller publishes. */
@@ -93,7 +94,7 @@ function setup({
     mediaType: 'image/png', bytes: data.length, width: 2, height: 1,
     name: 'picture.png', originalDimensions: { width: 4, height: 2 },
   }
-  const calls = { order: [], reads: [], commands: [], drafts: [], prompts: [], focus: [] }
+  const calls = { order: [], reads: [], commands: [], drafts: [], prompts: [], focus: [], workspaceReads: [] }
   // The composer's own state, as SessionInput.state publishes it: adoption reads
   // it at the moment of writing, so the harness's fake draft and this object must
   // be the same fact.
@@ -145,8 +146,26 @@ function setup({
   // the generation signal the commit checks compare.
   let binding = { session, eventSource: source }
   const faces = new Map()
+  let workspaceFilesSub
   apply({
-    effect() {},
+    effect(fn, label) {
+      if (typeof label === 'string' && label.includes('workspace files')) fn?.()
+    },
+    inject(services, callback) {
+      if (Array.isArray(services) && services.includes('remote.workspaceFiles')) {
+        workspaceFilesSub = callback({
+          remote: {
+            workspaceFiles: {
+              async readBytes(...args) {
+                calls.workspaceReads.push(args)
+                return { ok: false, error: { code: 'workspace-file/not-found', message: 'missing' } }
+              },
+            },
+          },
+        })
+      }
+      return { dispose() { workspaceFilesSub?.() } }
+    },
     locale: { register() {} },
     slots: {
       inject(_name, factory) { factory() },
@@ -587,4 +606,83 @@ test('adoption skips focus silently when the session has no scope', options, asy
 
   assert.doesNotThrow(() => { harness.panel.adopt(inputActions(harness.calls), false) })
   assert.equal(harness.calls.focus.length, 0)
+})
+
+test('opening confirmation with fileChanges === none skips C2 readBytes completely', options, async () => {
+  const previousBoot = sandbox.__DSH_REDO_BOOT__
+  sandbox.__DSH_REDO_BOOT__ = { schema: 1, snapshotRoot: '/snapshots', pathSeparator: '/' }
+  try {
+    const harness = setup()
+    harness.publish(windowWithTurn())
+
+    harness.row.openAction(action({ fileChanges: 'none' }), false)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(harness.calls.workspaceReads.length, 0, 'plain turns with no tool activity must skip C2 RPC')
+
+    harness.panel.cancel()
+    harness.row.openAction(action({ fileChanges: 'unknown' }), false)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.ok(harness.calls.workspaceReads.length > 0, 'spans with tool activity still run C2 query')
+  } finally {
+    if (previousBoot === undefined) delete sandbox.__DSH_REDO_BOOT__
+    else sandbox.__DSH_REDO_BOOT__ = previousBoot
+  }
+})
+
+test('apply drives SeatPresence purely from slots.inject lifecycle of conversation.chat.user-actions', options, () => {
+  const declarations = new Map()
+  const registered = new Map()
+  const slots = {
+    inject(name, factory) {
+      const list = declarations.get(name) ?? []
+      list.push(factory)
+      declarations.set(name, list)
+      // Simulate 0.2.2-rc.5 at boot: only turnTail and input.dock are declared.
+      if (name !== 'conversation.chat.user-actions') factory()
+      return () => {}
+    },
+    register(definition) {
+      const key = `${definition.name}:${definition.id}`
+      registered.set(key, definition.inject('session-slot-test'))
+      return () => { registered.delete(key) }
+    },
+  }
+  const source = makeSource([])
+  const session = { getSnapshot: () => ({ running: false }), subscribe: () => () => {} }
+  apply({
+    effect() {},
+    locale: { register() {} },
+    slots,
+    sessions: {
+      binding: () => ({ session, eventSource: source }),
+      retainInfo: () => ({ getSnapshot: () => ({ referenceCount: 1 }), subscribe: () => () => {} }),
+      scope: () => undefined,
+    },
+    conversation: { createDrafts: () => [] },
+    remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
+  })
+
+  const tailFace = registered.get('conversation.chat.turnTail:redo-actions')
+  assert.ok(tailFace, 'turnTail fallback registers on both hosts')
+  assert.ok(tailFace.seatPresence, 'turnTail receives SeatPresence')
+  assert.equal(tailFace.seatPresence.isActive(), false, '0.2.2-rc.5 without user-actions keeps presence false')
+  assert.equal(registered.has('conversation.chat.user-actions:redo-user-actions'), false)
+
+  // Now simulate 0.3.0-rc.1 declaring `conversation.chat.user-actions`.
+  const userActionFactories = declarations.get('conversation.chat.user-actions') ?? []
+  assert.equal(userActionFactories.length, 1)
+  const notifications = []
+  const unsub = tailFace.seatPresence.subscribe(() => { notifications.push(tailFace.seatPresence.isActive()) })
+  const disposeDeclaration = userActionFactories[0]()
+
+  assert.equal(tailFace.seatPresence.isActive(), true)
+  assert.ok(registered.has('conversation.chat.user-actions:redo-user-actions'))
+  assert.deepEqual(notifications, [true])
+
+  // Simulate declaration collapse (e.g. renderer unmount / replacement): clean handoff back to turnTail.
+  disposeDeclaration()
+  assert.equal(tailFace.seatPresence.isActive(), false)
+  assert.equal(registered.has('conversation.chat.user-actions:redo-user-actions'), false)
+  assert.deepEqual(notifications, [true, false])
+  unsub()
 })

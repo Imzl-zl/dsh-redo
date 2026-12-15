@@ -2,22 +2,25 @@
 
 面向要改这个插件的人。用户文档见 [README](../README.md)。
 
-> **当前状态（2026-12-14）：S02–S13 已在工作树实施；S01 的同一 tarball 双环境加载与交互验证已完成；S14 的真实双宿主 GUI 激活已完成；S15/S16 仍有未覆盖项。** 后续以[单一插件双宿主计划](<plans/2026-12-13-single-plugin-dual-host.md>) S01–S16 / N0–N7 为唯一入口。一个插件版本、同一 tarball 支持 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`，不拆包、不设 legacy 发行线、不做运行时版本探测；`engines.dsh` 已收口为经过验证的精确 union `0.2.2-rc.5 || 0.3.0-rc.1`。像素/Lexical、Node 24、POSIX 与 CI 仍未验证。
+> **当前状态（2026-12-15）：S01–S15、交互/快照状态闭环优化（U0–U6）与 `0.3.0-rc.2` 支持已落地并通过全量及隔离真机验证（`0.3.0-rc.2` 根目标与隔离 `0.2.2-rc.5` 依赖图均通过 345 项测试 / 344 通过 / 1 Windows symlink 跳过，隔离 `0.3.0-rc.2` Web GUI 实机通过且 `check-sessions` 0 refused）。** 一个插件版本、同一 tarball 支持 DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`，不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
 
-## 本轮已实施（S02–S13）
+## 模块职责与已实施项（S01–S15 / U1–U4）
 
-| 项 | 落地的东西 | 一处一处的事实 |
-| --- | --- | --- |
-| S08 | `src/index-format.ts` | Host 与 Client 唯一的 index/boundary 解码器与完整性 reducer：digest 必须 64 位小写、size 有界、path 必须绝对、重复路径与半截 coverage 一律 corrupt |
-| S09 | 每轮 index 的 `coverage` | 完整性只按观测判定；同轮有文件工具写入 + 一个没有任何 `fs` 活动的执行 ⇒ unknown 并点名工具；迟到工具不记到下一轮 |
-| S10 | `record.ts` 的写队列 | `turn/end` 时同步登记；`markTurnUnobserved` 在队列内部重读；sealing 之后的 capture 记 `lateWrites` |
-| S07 | `restore.ts` 的身份 | 计划里存在的文件走“同句柄 fstat 复核 + 同句柄读现内容判冲突 + truncate 写”，`absent` 用排他创建；按身份而非字节比较 |
-| S11 | 命令收口 | 按**本次** turn 的 `turn/end` 或 dispose 结算，之后只留一个有界 macrotask；`applyRestorePlan` 取消时停下并返回已完成的计数 |
-| S06 | `/redo <seq> retry\|retry-files` | Host 从日志读回原消息、`followup` 真实内容、`agent/request` 写替换**不 cancel**，一次模型请求；Client 不再组 prompt、不传 base64、不手铸 requestId |
-| S12 | `src/writer-lock.ts` | store 根的 `writer.lock` 独占创建决定唯一写者；无法证明独占即按 reader 处理（不 capture/不发布/不 sweep/拒绝文件恢复） |
-| S13 | 客户端 marks | `MARKED_FLOWS` 记每 flow 的 claim token，释放只摘自己注册的 reader；发现 observer 每 conversation wrapper 一只、与 revision 无关；不扫 `document` |
-| S02 | `src/boot.ts` + `src/client/index-source.ts` + `index-evidence.ts` | owner-only 启动行、按宿主分隔符拼地址、`scopeOf` 每查询一次、有界分页读取、四态证据 + 面板一行 |
-| S01 | `scripts/dsh-targets.mjs` | 唯一的宿主目标表：`engines.dsh` 必须恰好等于 verified 集合，pin/CI 都从表里取 |
+| 模块 | 职责（单一事实源） |
+| --- | --- |
+| `src/config.ts` | `Config` / `ResolvedConfig` / `DEFAULT_READ_ONLY_TOOLS` / `resolveConfig`（手写 standard-schema 严格校验 `keepTurns`、`keepDays`、`maxFileBytes`、`readOnlyTools`） |
+| `src/tool-tracker.ts` | `TurnExecutionTracker`：监听两版共有的 `tools/execute`（`{ prepend: true }`）、`fs/*-intent`（`{ prepend: true }`）、`fs/observed`；按 `readOnlyTools` 与观测事实在 `turn/end` 组装 `TurnCoverage` |
+| `src/rewind.ts` | `/redo` 命令解析、surface 校验与 replacement 追加、retry 原消息重建、Operation 生命周期与 `settleOnOwnTurn` / `staleReason` / `strictRefusal` |
+| `src/index.ts` | Host 薄组合根（写者锁、`webserver/index-inject`、接线 `TurnExecutionTracker`、命令与 loop 钩子、保留策略 sweep） |
+| `src/protocol.ts` | 双端共享字面量（`RETRACT_HOOK`、`RETRY_NOT_ADMITTED`）、还原计数摘要与 `parseHostRefusal` 结构化拒绝解析 |
+| `src/index-format.ts` / `record.ts` / `restore.ts` / `snapshot.ts` / `writer-lock.ts` / `boot.ts` | 纯格式解码与范围完整性 reducer、串行发布/降级/回收队列、末级 `dev+ino` 句柄还原、单写者锁、owner-only C2 启动注入 |
+| `src/client/confirm-policy.ts` | 纯模块：`resolveConfirmPolicy(pending, evidence)` 7 态确认决策真值表 + `localizeFailure(failure, t)` 中英文拒绝本地化 |
+| `src/client/chat-targets.ts` | 纯模块：`targetByMessageId`（`WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` O(1) 缓存）、`turnTargets`、`redoLayout`、`excerptText`、`draftFile` |
+| `src/client/seat-arbitration.ts` | `SeatPresence` 与 `wireUserActionsSeat`（窄本地接口，零 `any`/双重 `unknown`），按 `slots.inject('conversation.chat.user-actions')` 声明生命周期仲裁两槽互斥 |
+| `src/client/visibility.ts` | `RedoVisibility`：每 conversation wrapper 单发现 observer + 每 flow 引用计数行级 observer，不扫 `document` |
+| `src/client/feeds.ts` | 每会话 `BindingWatch`（按 `retainInfo` 代次重挂）、`runningSource`、`rangeFeed`、`shadowedCommandKeys`、`hiddenTurns`、`windowEvents` |
+| `src/client/components.tsx` / `styles.ts` | `RedoUserActions`（28×28 原生图标按钮、`data-action-ongoing` 悬停保持）、`RedoTurnTail`（自动兜底）、统一粘底 `RedoOperationPanel`（含单行目标摘要与显式关闭反馈） |
+| `src/client/index.tsx` | Client 薄组合根（字典、样式、嵌套可选 `remote.workspaceFiles` fiber、操作状态机与草稿 CAS、三处 `slots.inject` 接线） |
 
 完整动作、取舍与失败出口由[主计划](<plans/2026-12-13-single-plugin-dual-host.md>)维护；下面记录当前工作树实现。
 
@@ -167,11 +170,7 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
 - **每个关闭的 Turn 都落一份索引**：真改了文件就记路径，没改就是一条空记录并标明这一轮有没有跑过工具。
   因此"纯文本轮"能被证明为「已知未改」，不会因为"没有索引"被永久堵死；旧索引没有这个字段，按
   **unknown** 读——缺失永远不等于"没改"；
-- **"没跑过工具"只对本插件真正观测过的轮成立**：轮次有没有跑工具由 `tools/pre-execute` 按会话的
-  `turn/start`/`turn/end` 边界记账，不依赖本插件的 `agent/pre-step`；没观测到起点的轮（被更早的
-  prepend 监听器直接 enter、或插件中途才加载）写成 `unknown`，不会把没看见的写入认证成"没改"；
-  轮关闭之后才到达的写入会把该轮记录降级为 `unknown`，而不是被静默忽略；撤回轮自己通过恢复写过的文件也不在
-  捕获集里，所以这类轮同样记 `unknown`，不会让更宽的后续撤回认证一个它无法撤销的状态；
+- **“没跑过工具”与工具执行阶段观测（`src/tool-tracker.ts`）**：执行绑定挂在两版共有的 `tools/execute`（`{ prepend: true }`）而非 `tools/pre-execute`，被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再跳过 `owners` 绑定导致漏捕获。通过 `config.readOnlyTools`（默认仅含已源码核实无磁盘写入路径的 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可完全关闭按名豁免）放行只读搜索与提前报错的 `read`/`read_image`，使只读/搜索轮与 `grep`+`edit` 混合轮保持 `complete`；`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。没观测到起点的轮、轮关闭后的迟到写入、插件自身恢复写入的轮仍全部记为不可证明完整；
 - **回收先写边界，再删索引**：`sweep` 在删除任何索引之前，先把会话级 `boundary.json`（tmp + rename）
   单调推进到"从这里开始才可能完整"；重启后据此区分 `swept`（被回收）与 `unknown`；
 - `readSnapshotRange` 返回 `integrity`：`complete` / `swept` / `unknown` / `corrupt`，索引解析按格式校验，
@@ -199,44 +198,36 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
 - 会话目录按**该会话自己的幸存数**判断是否删除；`stat` 失败按「刚写过」处理，宁可下次再收也不误删。
 - 会话被回收后，目录里可能只剩 `boundary.json`，直到边界本身超过 `keepDays` 才整目录删除。
 
-### 配置
+### 配置（`src/config.ts`）
 
 `Config` 用**手写 standard-schema**（`{'~standard': {validate}}`），不引 schemastery：cordis 的 `resolveConfig`
-只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。越界、非整数、非数字一律**抛错**而不是静默取默认值
-（`keepTurns` 1..10000、`keepDays` 1..3650、`maxFileBytes` 1..64MiB）。
+只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。越界、非整数、非数字或非法工具名一律**抛错**而不是静默取默认值
+（`keepTurns` 1..10000、`keepDays` 1..3650、`maxFileBytes` 1..64MiB、`readOnlyTools` 非空字符串数组、去重、上限 128，默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可关闭按名豁免）。
 
 `fs` 是**必需** inject（`['agents', 'commands', 'fs']`）：cordis 的 inject 只接受服务名，没有可选依赖语法。
 写成 `['fs', { required: false }]` 会被当成两个依赖，fiber 永远停在 `pending`——所有单测绿、宿主里插件没加载。
 
-## 浏览器半（`src/client/index.tsx`）
+## 浏览器半（`src/client/`）
 
-浏览器半边只占两个**两版宿主都有**的公共座位，官方气泡、时间、复制、`user.before` 与任何第三方 user action 全部保留：
+浏览器半边按**能力驱动声明生命周期**选位，官方气泡、时间、复制、`user.before` 与任何第三方 user action 全部保留：
 
-- `conversation.chat.turnTail`：每个已完成轮次（包括失败、被中断、没有回答的轮次）都会渲染的轮末 list 座位。
-  插件按 `owner.turn.turn` 从 Chat location index 取得本轮所有**直接用户消息**，每条消息各渲染一行
-  摘要 + `重新生成` / `撤回`。Chat 已经把 `steering`、注入的 `context`、`turn-trigger` 和 goal 轮区分开；
-  没有 durable id 的 synthetic 节点与已被更早撤回遮蔽的节点不参与。**绝不使用 tail 的 `owner.seq` 当撤回
-  target**——它是 tail 的 closing seq：有已结算回答时是那条 assistant 消息的 seq，否则是 tail 节点自己的 seq，
-  从来不是本条用户消息的 seq；0 条消息渲染 `null`，多条则逐条列出，不默认猜最后一条。
-- `conversation.input.dock`：输入框卡片上方的全宽块级 list 座位（与官方 `QueueDock` 同级），装两件东西——
-  整轮隐藏协调器（`redo-visibility`）与**确认/恢复面板**（`redo-panel`）。
+- **`conversation.chat.user-actions`（主入口，`RedoUserActions`）**：通过 `wireUserActionsSeat` 监听宿主官方 `slots.inject('conversation.chat.user-actions', ...)`。在声明了该槽的宿主（`0.3.0-rc.1`）上，激活 `SeatPresence` 并在每条持久用户消息气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮（`↻ 重新生成` / `↶ 撤回`，含报错/无回复轮）。使用 `WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 做 O(1) 目标查找与 `sameTarget`/`sameComposer` 比较，流式输出期用户气泡 0 次重渲染；不可用态走原生 `aria-disabled` + `data-unavailable` + `onClick` 守卫以保留悬停提示；确认展开或运行中打 `data-action-ongoing="true"` 配合 CSS 规则保持历史悬停隐藏行可见。
+- **`conversation.chat.turnTail`（自动兜底，`RedoTurnTail`）**：订阅 `SeatPresence`——当 `user-actions` 激活时返回 `null`（零重复按钮）；在未声明 `user-actions` 的宿主（`0.2.2-rc.5` 或自定义 `user` 渲染器）或声明动态坍塌时自动接管，按 `owner.turn.turn` 从 Chat location index 取本轮直接用户消息（排除 steering/context/turn-trigger/goal/synthetic/hidden，绝不用 `owner.seq` 当 target）。
+- **`conversation.input.dock`（统一粘底面板 `RedoOperationPanel` + 隐藏协调器 `RedoVisibility`）**：因为 `.composerSeat` 粘底在视口底部，确认（附单行目标消息摘要，打开时 `focus({ preventScroll: true })`，Escape 取消不滚屏）、运行中占位、原文恢复与全部错误/还原反馈全部归口于此，不再维护第二套内联面板。
 
-**为什么确认不放轮末行**：轮末行要保持紧凑，且官方历史行仍受 hover/focus 闸门影响；把多行正文、三个文件
-选项和错误行塞进去会撑坏布局、也会随悬停消失（R9）。`conversation.input.dock` 在真实输入框上方
-（本机实测与 contenteditable 间距 22px），是块级容器、不随轮次行卸载，撤回后的内容也正好要回到输入框，
-因此确认、恢复与反馈都放在这里。`data-action-ongoing` 保留在动作按钮上，让运行中的动作在宿主行内仍可见。
+### 确认决策表与拒绝本地化（`src/client/confirm-policy.ts` / `src/protocol.ts`）
 
-### 撤回与重新生成
+撤回与带损失的重新生成均由唯一纯函数 `resolveConfirmPolicy(pending, evidence)` 驱动（7 态真值表）：
 
-撤回是**即时、永久**的，所以按钮永远先打开确认（即使后面没有别的轮次）。确认按证据给分组动作：
+- `none`（窗口证明无工具运行）：跳过 C2 查询（0 次 `readBytes`），紧凑单行「撤回 / 取消」；
+- `checking`（C2 查询进行中）：显示「正在检查文件快照…」，不闪现红色文件按钮，对话按钮与取消立即可用；
+- `available`（完整范围且 `candidates > 0`）：显示可还原文件数，提供严格联动、仅对话、仅还原文件与取消；
+- `clean`（`no-snapshot / plain`）：提示「未改动文件」，隐藏全部文件按钮；
+- `unrestorable`（`no-snapshot / tools-without-capture` 或 0 候选的 `swept`/`corrupt`）：明确说明原因，隐藏必然报错的文件按钮；
+- `partial`（有已捕获候选但范围不完整）：隐藏必然被拒的严格联动按钮，保留「仅撤回对话」+ 宽松「仅还原已捕获文件」；
+- `unknown`（C2 不可用/ACL/预算/缺索引）：提示提交时校验，保留全部操作按钮交由 Host 唯一严格预检裁决。
 
-- 无文件证据：`取消 / 仅撤回对话`（重新生成则是 `取消 / 重新生成`）；
-- 有改动或**无法确认**：主组 `取消 / 仅撤回对话 / 撤回并恢复文件`，
-  另起一行次级入口 `仅恢复文件`（只还原文件、不动对话）；
-  终端/符号链接/exec-host 的限制只说明一次。
-
-「无法确认」保留恢复入口：官方 `workspace/changes` 的 git 探针在新版 3 秒超时后什么都不写，
-没有卡片不能证明没改文件（详见 `src/client/intervals.ts` 的三态）。
+Host `CommandResult.text` 保持可读英文日志；`src/protocol.ts` 的 `parseHostRefusal` 识别本插件发出的拒绝文本并由 `localizeFailure` 按 `zh`/`en` 渲染简洁提示，未知文本原样透传。
 
 确认由**会话级操作状态**（`src/client/operations.ts`）承载，而不是行内组件：
 

@@ -295,14 +295,25 @@ test('one fresh index proves freshness without statting every index in the sessi
 })
 
 test('the resolved config applies the documented defaults', () => {
-  assert.deepEqual(resolveConfig(undefined), { keepTurns: 100, keepDays: 30, maxFileBytes: 2 * 1024 * 1024 })
-  assert.deepEqual(resolveConfig({}), { keepTurns: 100, keepDays: 30, maxFileBytes: 2 * 1024 * 1024 })
+  const defaults = {
+    keepTurns: 100,
+    keepDays: 30,
+    maxFileBytes: 2 * 1024 * 1024,
+    readOnlyTools: ['read', 'read_image', 'glob', 'grep'],
+  }
+  assert.deepEqual(resolveConfig(undefined), defaults)
+  assert.deepEqual(resolveConfig({}), defaults)
 })
 
 test('every configured bound is honoured', () => {
   assert.deepEqual(
-    resolveConfig({ keepTurns: 7, keepDays: 3, maxFileBytes: 4096 }),
-    { keepTurns: 7, keepDays: 3, maxFileBytes: 4096 },
+    resolveConfig({ keepTurns: 7, keepDays: 3, maxFileBytes: 4096, readOnlyTools: [] }),
+    { keepTurns: 7, keepDays: 3, maxFileBytes: 4096, readOnlyTools: [] },
+  )
+  assert.deepEqual(
+    resolveConfig({ readOnlyTools: ['glob', 'read', 'glob'] }).readOnlyTools,
+    ['glob', 'read'],
+    'readOnlyTools is deduplicated in first-seen order',
   )
 })
 
@@ -311,6 +322,11 @@ test('an out-of-range or malformed value is a configuration error, not a silent 
     { keepTurns: 0 }, { keepTurns: -1 }, { keepTurns: 1.5 }, { keepTurns: '10' },
     { keepDays: 0 }, { keepDays: 99999 },
     { maxFileBytes: 0 }, { maxFileBytes: 10 * 1024 * 1024 * 1024 },
+    { readOnlyTools: 'glob' },
+    { readOnlyTools: [''] },
+    { readOnlyTools: ['   '] },
+    { readOnlyTools: [42] },
+    { readOnlyTools: Array.from({ length: 129 }, (_, index) => `tool_${String(index)}`) },
   ]) {
     assert.throws(() => resolveConfig(bad), TypeError, `expected ${JSON.stringify(bad)} to be rejected`)
   }
@@ -320,7 +336,12 @@ test('cordis validates through the standard-schema face', () => {
   // This is exactly what `resolveConfig` in cordis's fiber calls.
   const validated = Config['~standard'].validate({ keepTurns: 3 })
   assert.equal('then' in validated, false, 'validation must be synchronous')
-  assert.deepEqual(validated.value, { keepTurns: 3, keepDays: 30, maxFileBytes: 2 * 1024 * 1024 })
+  assert.deepEqual(validated.value, {
+    keepTurns: 3,
+    keepDays: 30,
+    maxFileBytes: 2 * 1024 * 1024,
+    readOnlyTools: ['read', 'read_image', 'glob', 'grep'],
+  })
 })
 
 // ---------------------------------------------------------------------------

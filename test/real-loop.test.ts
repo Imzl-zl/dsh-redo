@@ -34,10 +34,11 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   createUserMessage, LlmAdapter,
-  type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk,
+  type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk, type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import {
   mountAgentLoopTestDependencies, mountAgentLoopTestHarness,
@@ -478,4 +479,164 @@ test('a retry rewinds and sends the original content with exactly one model call
   // must not be cancelled the way a retraction's turn is.
   const ends = eventsOf(appended, 'turn/end')
   assert.equal((ends[0]?.data as { reason: { kind: string } }).reason.kind, 'completed')
+})
+
+// ---------------------------------------------------------------------------
+// U1: real tool pipeline — tools/execute (prepend) + readOnlyTools
+// ---------------------------------------------------------------------------
+
+/** Adapter that requests one scripted batch of tool calls on its first turn, then replies with text. */
+class ToolStepAdapter extends LlmAdapter {
+  readonly calls: GenerateOptions[] = []
+  private readonly batch: readonly { readonly id: string; readonly name: string; readonly args: Record<string, unknown> }[]
+
+  constructor(batch: readonly { readonly id: string; readonly name: string; readonly args: Record<string, unknown> }[]) {
+    super()
+    this.batch = batch
+  }
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({ provider, id: model, name: model })
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.calls.push(options)
+    if (this.calls.length === 1) {
+      for (const [index, call] of this.batch.entries()) {
+        const id = brandString<ToolCallId>(call.id)
+        const raw = JSON.stringify(call.args)
+        yield { type: 'block-start', index, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index, id, name: call.name, argumentsDelta: raw }
+        yield { type: 'block-end', index, block: { type: 'tool-call', id, name: call.name, arguments: raw } }
+      }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+    const text = 'done'
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'usage', usage: { inputTokens: 1, outputTokens: text.length } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+/** Register minimal real tools (grep without fs events, edit through ctx.fs, bash without fs events). */
+function registerPipelineTools(ctx: Context): void {
+  const stringOutput = {
+    schema: { type: 'string' as const },
+    render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: String(value) }],
+  }
+  ctx.tools.register(defineTool({
+    name: 'grep',
+    description: 'Read-only search (no fs/observed)',
+    parameters: { pattern: { type: 'string', required: true, description: 'pattern' } },
+    output: stringOutput,
+    async execute() { return 'matched' },
+  }))
+  ctx.tools.register(defineTool({
+    name: 'bash',
+    description: 'Opaque shell command',
+    parameters: { command: { type: 'string', required: true, description: 'command' } },
+    output: stringOutput,
+    async execute() { return 'ran shell' },
+  }))
+  ctx.tools.register(defineTool({
+    name: 'edit',
+    description: 'Local file edit via ctx.fs intent waterfall',
+    parameters: {
+      path: { type: 'string', required: true, description: 'file path' },
+      content: { type: 'string', required: true, description: 'new content' },
+    },
+    output: stringOutput,
+    async execute(args: { path: string; content: string }, exec) {
+      const target = await ctx.fs.resolve(args.path)
+      const intent = await ctx.waterfall('fs/write-intent', target, exec, () => undefined)
+      await ctx.fs.writeText(target, args.content, intent, exec.signal)
+      return 'edited'
+    },
+  }))
+}
+
+test('real tool pipeline: pre-execute short-circuit allow still captures edit, and grep + denied bash stay strictly restorable', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-tools-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+
+    const adapter = new ToolStepAdapter([
+      { id: 'call-grep', name: 'grep', args: { pattern: 'original' } },
+      { id: 'call-bash', name: 'bash', args: { command: 'echo blocked' } },
+      { id: 'call-edit', name: 'edit', args: { path: file, content: 'edited bytes' } },
+    ])
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    ctx.llm.registerAdapter(['mock'], adapter)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+    registerPipelineTools(ctx)
+
+    // Registered BEFORE redo: mimics an approval policy that denies `bash` and
+    // short-circuits `edit` to `{ kind: 'allow' }` without calling `next()`.
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      if (exec.name === 'bash') return { kind: 'deny', reason: 'user denied bash' }
+      if (exec.name === 'edit') return { kind: 'allow' }
+      return next()
+    })
+    apply(ctx as never)
+
+    const harness = await mountAgentLoopTestHarness(ctx)
+    const agent = await harness.create(brandString<SessionId>('session-real-tools'), {
+      provider: 'mock',
+      model: 'mock',
+    }, { cwd: home })
+
+    await sendHumanTurn(agent, 'search and edit work.txt')
+    assert.equal(await readFile(file, 'utf8'), 'edited bytes', 'the edit tool really wrote the file')
+
+    const target = firstUserSeq(agent)
+    const result = await runCommand(ctx, agent, `/redo ${String(target)} files`)
+    assert.equal(result.kind, 'success', result.text)
+    assert.equal(await readFile(file, 'utf8'), 'original bytes', 'strict restore puts the pre-edit bytes back')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('real tool pipeline: an executed bash call beside edit makes strict file restore refuse', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-bash-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+
+    const adapter = new ToolStepAdapter([
+      { id: 'call-edit', name: 'edit', args: { path: file, content: 'edited bytes' } },
+      { id: 'call-bash', name: 'bash', args: { command: 'echo allowed' } },
+    ])
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+    ctx.llm.registerAdapter(['mock'], adapter)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+    registerPipelineTools(ctx)
+    apply(ctx as never)
+
+    const harness = await mountAgentLoopTestHarness(ctx)
+    const agent = await harness.create(brandString<SessionId>('session-real-bash'), {
+      provider: 'mock',
+      model: 'mock',
+    }, { cwd: home })
+
+    await sendHumanTurn(agent, 'edit then run bash')
+    assert.equal(await readFile(file, 'utf8'), 'edited bytes')
+
+    const target = firstUserSeq(agent)
+    const result = await runCommand(ctx, agent, `/redo ${String(target)} files`)
+    assert.equal(result.kind, 'error', 'an executed opaque shell tool must block strict restore')
+    assert.match(result.text ?? '', /bash/u)
+    assert.equal(await readFile(file, 'utf8'), 'edited bytes', 'strict refusal writes no file')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })

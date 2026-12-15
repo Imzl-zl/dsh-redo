@@ -9,6 +9,40 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2` (one plugin version, one tarball, capability-driven slot selection with zero host-version checks).
+
+### Added
+
+- **DSH `0.3.0-rc.2` support.**
+  Added `0.3.0-rc.2` (Cordis `4.2.0` + React `19.3.1`) as the root verified target alongside `0.3.0-rc.1` and `0.2.2-rc.5` (`engines.dsh = "0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2"`). Verified full `typecheck` / `test` (345 cases) / `build` on both `0.3.0-rc.2` and isolated `0.2.2-rc.5` dependency graphs, plus isolated `0.3.0-rc.2` Web GUI end-to-end testing (including `check-sessions` 0 refused).
+
+- **Capability-driven `conversation.chat.user-actions` entry with automatic `turnTail` fallback (`seat-arbitration.ts`, `components.tsx`).**
+  Subscribes to `conversation.chat.user-actions` through the host's official `slots.inject` declaration lifecycle (identical on both `0.3.0-rc.1` and `0.2.2-rc.5`):
+  - On `0.3.0-rc.1` (slot declared), `RedoUserActions` renders native 28×28 icon buttons (`↻ Regenerate`, `↶ Retract`) directly beside the user bubble's clock and copy icon (including failed/unanswered turns), keeps hover-hidden rows visible via `data-action-ongoing`, and uses a per-`ChatSnapshot` `WeakMap` index for O(1) lookup with 0 rerenders during assistant streaming; `RedoTurnTail` subscribes to `SeatPresence` and returns `null` so zero duplicate buttons appear.
+  - On `0.2.2-rc.5` (slot absent) or custom `user` renderers without that slot, `RedoTurnTail` renders the fallback action rows automatically with zero semver checks or `try/catch` probes.
+- **Single 7-mode confirmation decision table (`src/client/confirm-policy.ts`).**
+  `resolveConfirmPolicy(pending, evidence)` drives all confirmation buttons and notes (`none` / `checking` / `available` / `clean` / `partial` / `unrestorable` / `unknown`): `fileChanges === 'none'` skips C2 `readBytes` entirely; `checking` avoids flashing red file-restore buttons before C2 responds; `no-snapshot` (`plain` or `tools-without-capture`) and zero-candidate `swept`/`corrupt` spans hide guaranteed-to-fail file buttons; `partial` hides the strict combined button and keeps conversation-only + loose `Restore captured files only`.
+- **Structured Host refusal parsing and bilingual localization (`parseHostRefusal` in `src/protocol.ts`, `localizeFailure` in `src/client/confirm-policy.ts`).**
+  Host keeps readable English logs/CLI text while the browser renders concise `zh`/`en` messages for recognized refusals and passes unknown text through verbatim.
+- **Explicit configurable `config.readOnlyTools` (`src/config.ts`).**
+  Defaults to the four source-verified read-only file/search tools `['read', 'read_image', 'glob', 'grep']` so read/search Turns and mixed `grep`+`edit` Turns stay provably complete; set `readOnlyTools: []` in the profile config to disable name-based exemption completely. `bash`, `pwsh`, `run_code`, `str_replace_editor`, MCP, and unknown tools remain fail-closed.
+
+### Changed
+
+- **Unified sticky confirmation surface in `conversation.input.dock`.**
+  Removed the duplicate `RedoInlinePanel` inside `turnTail`; confirmations (with one-line target quote and `preventScroll` focus / `Escape` cancel), running placeholder, post-retraction recovery, and all pre-/post-commit feedback now live in `RedoOperationPanel` above the composer card.
+- **Tool execution tracking moved from `tools/pre-execute` to `tools/execute` (`{ prepend: true }`, `src/tool-tracker.ts`).**
+  Calls denied by approval/guards or cancelled before dispatch no longer pollute `coverage.opaqueTools`, and earlier `tools/pre-execute` listeners that short-circuit to `{ kind: 'allow' }` no longer bypass execution binding or miss file-write captures.
+- **Modular decomposition of Host and Client entrypoints (S15).**
+  Split `src/index.ts` (1836 → 612 lines) into `src/config.ts`, `src/tool-tracker.ts`, `src/rewind.ts`, and a thin root; split `src/client/index.tsx` (2494 → 528 lines) into `confirm-policy.ts`, `chat-targets.ts`, `seat-arbitration.ts`, `visibility.ts`, `feeds.ts`, `components.tsx`, `styles.ts`, and a thin root.
+
+### Fixed
+
+- **Zero-candidate corrupt indexes preserve `integrity.kind === 'corrupt'` in `queryIndexEvidence`.**
+  Previously flattened into `{ kind: 'unknown' }`, which prevented the confirmation policy from hiding dead-end restore buttons on unreadable spans.
+
 ## [0.7.1] - 2026-12-14
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1`.
@@ -802,7 +836,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.1...v0.6.2

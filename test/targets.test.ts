@@ -23,8 +23,8 @@ test('the manifest declares exactly the verified targets', () => {
   assert.equal(manifest.engines.dsh, expectedEngines())
   assert.equal(
     manifest.engines.dsh,
-    '0.2.2-rc.5 || 0.3.0-rc.1',
-    'one tarball has been proved on both targets, so both are declarable',
+    '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2',
+    'one tarball has been proved on all declared targets, so they are declarable',
   )
 })
 
@@ -40,7 +40,7 @@ test('every target names its own cordis and React graph', () => {
 })
 
 test('an undeclared exact version and a range are both refused', () => {
-  for (const version of ['0.2.2-rc.4', '0.3.0-rc.2', '0.2.3-alpha.1']) {
+  for (const version of ['0.2.2-rc.4', '0.3.0-rc.99', '0.2.3-alpha.1']) {
     const forged = { ...manifest, engines: { dsh: version } }
     assert.ok(
       contractFailures(forged).some(failure => failure.includes('verified targets')),
@@ -53,12 +53,12 @@ test('an undeclared exact version and a range are both refused', () => {
   }
 })
 
-test('an exact union is the only way to declare two targets', () => {
-  const union = parseContract('0.2.2-rc.5 || 0.3.0-rc.1')
+test('an exact union is the only way to declare multiple targets', () => {
+  const union = parseContract('0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2')
   assert.equal(union.ok, true)
-  assert.deepEqual(union.ok && union.versions, ['0.2.2-rc.5', '0.3.0-rc.1'])
-  // Both members are verified, so this exact union is the legitimate contract.
-  const declared = { ...manifest, engines: { dsh: '0.2.2-rc.5 || 0.3.0-rc.1' } }
+  assert.deepEqual(union.ok && union.versions, ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2'])
+  // All members are verified, so this exact union is the legitimate contract.
+  const declared = { ...manifest, engines: { dsh: '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2' } }
   assert.deepEqual(contractFailures(declared), [])
 })
 

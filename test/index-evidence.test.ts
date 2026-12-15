@@ -147,6 +147,16 @@ test('a corrupt index beside candidates is partial and keeps the counts', async 
   assert.equal(evidence.integrity.kind, 'corrupt')
 })
 
+test('a corrupt index with zero candidates preserves integrity.kind === corrupt', async () => {
+  const files = new Map<string, string>([
+    [indexRelativePath('session-1', 1), '{not json'],
+  ])
+  const evidence = await query(files, { fromTurn: 1, throughTurn: 1 })
+  assert.equal(evidence.state, 'unknown')
+  assert.equal(evidence.candidates, 0)
+  assert.equal(evidence.integrity.kind, 'corrupt')
+})
+
 test('a missing index is a query that saw too little: unknown, never "no snapshot"', async () => {
   const files = store('session-1', [record('session-1', 2, undefined)])
   const evidence = await query(files, { fromTurn: 1, throughTurn: 2 })

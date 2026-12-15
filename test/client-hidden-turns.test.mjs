@@ -485,14 +485,13 @@ test('the running flag keeps notifying after the Session was re-materialized', o
   assert.equal(harness.actions.isRunning(), true)
   stop()
 })
-test('the plugin registers only the two seats both supported hosts publish', options, () => {
+test('the plugin wires user-actions when declared and keeps turnTail + input.dock on both hosts', options, () => {
+  // With `conversation.chat.user-actions` declared (0.3.0-rc.1), all three seats wire up
+  // while `conversation.composer.dock` remains retired.
   const harness = mount(liveSession())
-  // The sole-version `user-actions` and `composer.dock` seats are deliberately
-  // gone: a single artifact cannot depend on a seat one supported host lacks, and
-  // keeping both would be the dual UI this migration removed.
   assert.deepEqual(
     [...new Set(harness.slotNames)].sort(),
-    ['conversation.chat.turnTail', 'conversation.input.dock'],
+    ['conversation.chat.turnTail', 'conversation.chat.user-actions', 'conversation.input.dock'],
   )
   assert.equal(
     Object.hasOwn(harness.actions, 'message'),

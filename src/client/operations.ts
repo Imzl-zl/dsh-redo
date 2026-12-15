@@ -261,9 +261,9 @@ export class SessionOperations {
   /**
    * Record a failure and close the confirmation.
    *
-   * Failures before a permanent commit stay anchored to the message the user
-   * clicked (that Turn is still on screen); failures after commit, or during
-   * composer adoption, have no live Turn left and surface in the input dock.
+   * All failures surface in the unified sticky `conversation.input.dock` panel
+   * (`RedoOperationPanel`) so the explanation remains visible whether or not
+   * the clicked Turn is still on screen.
    *
    * @param failure - the failed branch to show.
    */

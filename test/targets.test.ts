@@ -32,6 +32,7 @@ test('every target names its own cordis and React graph', () => {
   for (const [version, target] of Object.entries(TARGETS)) {
     assert.match(version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
     assert.equal(typeof target.cordis, 'string', `${version} must name a cordis`)
+    assert.equal(typeof target.cordisPlugins, 'string', `${version} must name paired cordis companion plugins`)
     assert.ok(target.react === '18' || target.react === '19', `${version} must name a React major`)
     assert.match(target.reactVersion, new RegExp(`^${String(target.react)}\\.`, 'u'))
     assert.ok(target.status === 'verified' || target.status === 'candidate', `${version} has an unknown status`)
@@ -69,6 +70,12 @@ test('a dev-dependency pin that drifts from the root target is reported', () => 
   const wrongCordis = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis': '4.1.0' } }
   assert.ok(contractFailures(wrongCordis).some(failure => failure.includes('cordis')))
 
+  const wrongCordisPlugin = {
+    ...manifest,
+    devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis-plugin-include': '1.2.1' },
+  }
+  assert.ok(contractFailures(wrongCordisPlugin).some(failure => failure.includes('cordis-plugin-include')))
+
   const wrongReact = { ...manifest, devDependencies: { ...manifest.devDependencies, react: '19.2.0' } }
   assert.ok(contractFailures(wrongReact).some(failure => failure.includes('react')))
 })
@@ -86,6 +93,9 @@ test('the candidate pin drops the package that series never published', () => {
   assert.equal(devDependencies['@deepseek-ai/dsh-session-store'], undefined, 'rc.5 has no such release')
   assert.ok(changes.some(line => line.includes('dsh-session-store') && line.includes('never published')))
   assert.equal(devDependencies['@deepseek-ai/cordis'], '4.1.0')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-group'], '1.1.0')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-include'], '1.1.0')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-loader'], '1.1.0')
   assert.equal(devDependencies.react, '18.3.1')
   assert.equal(devDependencies['react-dom'], '18.3.1')
   assert.equal(devDependencies['@types/react'], '^18.0.0')

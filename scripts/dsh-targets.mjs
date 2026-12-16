@@ -24,6 +24,13 @@
  * @module dsh-redo/scripts/dsh-targets
  */
 
+/** Companion cordis plugins whose patch versions move in lockstep with `@deepseek-ai/cordis`. */
+export const CORDIS_PLUGINS = [
+  '@deepseek-ai/cordis-plugin-group',
+  '@deepseek-ai/cordis-plugin-include',
+  '@deepseek-ai/cordis-plugin-loader',
+]
+
 /**
  * One host target and the dependency graph that release fixes.
  *
@@ -34,6 +41,8 @@ export const TARGETS = {
   '0.3.0-rc.2': {
     /** The cordis that release vendors. */
     cordis: '4.2.0',
+    /** Companion cordis-plugin-* version paired with `cordis` (prevents newer patches raising the cordis peer floor). */
+    cordisPlugins: '1.2.0',
     /** React major the client renders into. */
     react: '19',
     /** Exact React / React DOM the graph installs. */
@@ -44,6 +53,8 @@ export const TARGETS = {
   '0.3.0-rc.1': {
     /** The cordis that release vendors. */
     cordis: '4.2.0',
+    /** Companion cordis-plugin-* version paired with `cordis`. */
+    cordisPlugins: '1.2.0',
     /** React major the client renders into. */
     react: '19',
     /** Exact React / React DOM the graph installs. */
@@ -53,6 +64,7 @@ export const TARGETS = {
   },
   '0.2.2-rc.5': {
     cordis: '4.1.0',
+    cordisPlugins: '1.1.0',
     react: '18',
     reactVersion: '18.3.1',
     /**
@@ -199,6 +211,11 @@ export function contractFailures(manifest) {
       + ` but ${ROOT_TARGET} vendors ${root.cordis}`,
     )
   }
+  for (const name of CORDIS_PLUGINS) {
+    if (devDependencies[name] !== root.cordisPlugins) {
+      failures.push(`${name} is ${String(devDependencies[name])} but ${ROOT_TARGET} pairs cordis ${root.cordis} with ${root.cordisPlugins}`)
+    }
+  }
   for (const name of ['react', 'react-dom']) {
     if (majorOf(devDependencies[name]) !== root.react) {
       failures.push(`${name} is ${String(devDependencies[name])} but ${ROOT_TARGET} ships React ${root.react}`)
@@ -248,6 +265,7 @@ export function pinManifest(manifest, version) {
     changes.push(`${name} removed (${version} never published it)`)
   }
   set('@deepseek-ai/cordis', target.cordis)
+  for (const name of CORDIS_PLUGINS) set(name, target.cordisPlugins)
   for (const name of ['react', 'react-dom']) set(name, target.reactVersion)
   for (const name of ['@types/react', '@types/react-dom']) {
     const current = devDependencies[name]

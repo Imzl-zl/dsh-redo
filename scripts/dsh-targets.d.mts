@@ -7,9 +7,13 @@
  * checks them.
  */
 
+/** Companion cordis plugins whose patch versions move in lockstep with `@deepseek-ai/cordis`. */
+export declare const CORDIS_PLUGINS: readonly string[]
+
 /** One host target's dependency graph and verification status. */
 export interface HostTarget {
   readonly cordis: string
+  readonly cordisPlugins: string
   readonly react: '18' | '19'
   readonly reactVersion: string
   readonly status: 'verified' | 'candidate'

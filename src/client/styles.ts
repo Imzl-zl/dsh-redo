@@ -5,8 +5,9 @@
  * - native 28x28 icon buttons inside `conversation.chat.user-actions` (plus
  *   hover-row reveal retention via `[data-action-ongoing]`);
  * - compact fallback action rows inside `conversation.chat.turnTail`;
- * - the unified sticky confirmation / busy / recovery / feedback panel in
- *   `conversation.input.dock`.
+ * - the anchored confirmation popover next to the clicked trigger button;
+ * - the sticky busy / recovery / feedback (and unanchored fallback confirmation)
+ *   panel in `conversation.input.dock`.
  *
  * @module dsh-redo/client/styles
  */
@@ -61,6 +62,38 @@ export const CSS = `
 }
 .dsh-redo-action[data-unavailable] { cursor: not-allowed; opacity: .4; }
 .dsh-redo-action[data-busy] { opacity: .55; cursor: progress; }
+@keyframes dsh-redo-popover-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.dsh-redo-popover {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 120;
+  box-sizing: border-box;
+  min-width: 224px;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg, var(--dsw-radius-md));
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  box-shadow: var(--dsw-elevation-prominent, var(--dsw-shadow-lv3, 0 8px 24px rgba(0, 0, 0, 0.28)));
+  font-size: 12px;
+  line-height: 18px;
+  outline: none;
+  animation: dsh-redo-popover-in 90ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsh-redo-popover { animation: none; }
+}
+.dsh-redo-popover:focus-visible {
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-focus-primary, var(--dsw-alias-interactive-bg-hover)),
+    var(--dsw-elevation-prominent, var(--dsw-shadow-lv3, 0 8px 24px rgba(0, 0, 0, 0.28)));
+}
+.dsh-redo-popover .dsh-redo-panel-stack { gap: 8px; }
+.dsh-redo-popover .dsh-redo-panel-head { flex-direction: column; gap: 2px; }
 .dsh-redo-panel {
   display: block; box-sizing: border-box;
   width: calc(100% - var(--dsh-composer-side-clearance, 0px) * 2);
@@ -88,9 +121,11 @@ export const CSS = `
   color: var(--dsw-alias-label-tertiary); min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.dsh-redo-panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dsh-redo-panel-actions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px;
+}
 .dsh-redo-panel-inline .dsh-redo-panel-actions { flex: none; }
-.dsh-redo-panel-stack .dsh-redo-cancel { margin-left: auto; }
+.dsh-redo-action-secondary { margin-right: auto; }
 .dsh-redo-recovery {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 8px 12px; min-width: 0;

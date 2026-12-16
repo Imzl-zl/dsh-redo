@@ -9,6 +9,20 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-16
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2` (one plugin version, one tarball).
+
+### Changed
+
+- **Anchored confirmation popover right beside the clicked trigger button (`src/client/popover-position.ts`, `src/client/components.tsx`, `src/client/styles.ts`).**
+  Clicking `↶ Retract` or `↻ Regenerate` now portals a compact confirmation popover directly beneath the clicked button instead of forcing diagonal pointer travel from the top-right user bubble down to the bottom-left input dock:
+  - Triggers on the right half of the viewport (`conversation.chat.user-actions`) right-align to the button; left-side `conversation.chat.turnTail` triggers left-align. Automatically flips upward near the bottom edge, clamps inside viewport margins on narrow screens, and repositions via `ResizeObserver` when asynchronous C2 snapshot evidence expands the card.
+  - Supports outside-click dismissal, re-clicking the active trigger button to toggle closed, and `Escape` dismissal returning focus to the trigger button without scrolling.
+  - Falls back smoothly to `conversation.input.dock` (with a one-line target quote) if no trigger anchor is connected or the anchor detaches while open.
+- **Right-aligned confirmation button order & clean surface split.**
+  Action buttons are now ordered `[Cancel] [Confirm]` right-aligned directly under the pointer (with loose `Restore files only` separated to the left when available). `conversation.input.dock` now stays clean during confirmation and focuses solely on running status, post-retraction composer recovery, and dismissible result/error feedback.
+
 ## [0.8.0] - 2026-12-15
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2` (one plugin version, one tarball, capability-driven slot selection with zero host-version checks).
@@ -836,7 +850,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.6.2...v0.7.0

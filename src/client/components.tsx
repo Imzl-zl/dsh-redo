@@ -2,13 +2,15 @@
  * Browser UI components for dsh-redo:
  * - {@link RedoUserActions}: primary native icon buttons in `conversation.chat.user-actions` (0.3.0-rc.1);
  * - {@link RedoTurnTail}: automatic fallback action rows in `conversation.chat.turnTail` (0.2.2-rc.5 or custom user renderers);
- * - {@link RedoOperationPanel}: unified sticky confirmation, busy, recovery, and feedback surface in `conversation.input.dock`;
+ * - {@link RedoOperationPanel}: anchored confirmation popover (falling back to `conversation.input.dock`
+ *   when no trigger anchor is connected) plus sticky busy, recovery, and feedback surface;
  * - {@link RedoFeedbackView}: dismissible status/error line with localized Host refusals.
  *
  * @module dsh-redo/client/components
  */
 
-import { useEffect, useRef, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 
 import type { RestoreCounts } from '../protocol.ts'
@@ -16,11 +18,12 @@ import {
   excerptText, redoLayout, sameTarget, sameTargets, targetByMessageId, turnTargets,
   type RedoLayout, type RedoTarget,
 } from './chat-targets.ts'
-import { localizeFailure, resolveConfirmPolicy, type RedoTranslate } from './confirm-policy.ts'
+import { localizeFailure, resolveConfirmPolicy, type ConfirmPolicy, type RedoTranslate } from './confirm-policy.ts'
 import type { FileChangeEvidence } from './intervals.ts'
 import type {
   OperationFailure, OperationFeedback, OperationSnapshot, PendingAction, RecoveryContent,
 } from './operations.ts'
+import { computePopoverPlacement } from './popover-position.ts'
 import type { SeatPresence, UserActionsSeatProps } from './seat-arbitration.ts'
 
 /** The destructive modes the confirmation offers. */
@@ -56,8 +59,10 @@ export interface RedoActionInjected extends Record<string, unknown> {
   isRunning: () => boolean
   /** The Session's one unfinished action, shared with the dock panel. */
   operations: OperationFeed
-  /** Open one confirmation in `conversation.input.dock`, or run an instant retry. */
+  /** Open one anchored confirmation popover, or run an instant retry. */
   openAction: (action: PendingAction, instant: boolean) => void
+  /** Close the currently open confirmation (used when clicking the active trigger button again). */
+  cancel?: () => void
 }
 
 /** Business face injected into the `conversation.chat.turnTail` fallback seat. */
@@ -149,6 +154,7 @@ function buildPendingAction(
   laterTurns: (seq: number) => number | undefined,
   fileChanges: (seq: number) => FileChangeEvidence,
   composer: ComposerSlice,
+  anchor?: HTMLElement,
 ): PendingAction {
   return {
     kind,
@@ -161,6 +167,7 @@ function buildPendingAction(
     composerEmpty: composer.empty,
     draftRev: composer.plain ? composer.draftRev : undefined,
     attachmentIds: composer.attachmentIds,
+    ...anchor === undefined ? {} : { anchor },
   }
 }
 
@@ -208,7 +215,7 @@ function RetractIcon() {
  */
 export function RedoUserActions({
   messageId, t, laterTurns, fileChanges, subscribeRunning, isRunning,
-  operations, openAction, useInput, useChat,
+  operations, openAction, cancel, useInput, useChat,
 }: RedoUserActionsProps) {
   const composer = useInput(selectComposer, sameComposer)
   const running = useSyncExternalStore(subscribeRunning, isRunning)
@@ -220,22 +227,26 @@ export function RedoUserActions({
   const layout = redoLayout(target.content)
   const editable = !layout.blockedByFile && !layout.blockedByOther
   const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
-  const blocked = running || operation.busy || operation.pending !== undefined || operation.recovery !== undefined
-  const canAct = actionable && !blocked
+  const hardBlocked = running || operation.busy || operation.recovery !== undefined
   const expanded = operation.pending?.messageId === target.messageId
+  const retryExpanded = expanded && operation.pending?.kind === 'retry'
+  const retractExpanded = expanded && operation.pending?.kind === 'retract'
+  const canRetry = actionable && !hardBlocked && (operation.pending === undefined || retryExpanded)
+  const canRetract = actionable && !hardBlocked && (operation.pending === undefined || retractExpanded)
   const rowBusy = operation.busy && (operation.activeMessageId === target.messageId || operation.activeMessageId === undefined)
   const ongoing = expanded || rowBusy
 
   const retryTitle = running
     ? t('action.running')
-    : blocked ? t('action.busy') : canAct ? t('action.retryHint') : t('action.unsupported')
+    : (hardBlocked || (operation.pending !== undefined && !retryExpanded)) ? t('action.busy') : canRetry ? t('action.retryHint') : t('action.unsupported')
   const retractTitle = running
     ? t('action.running')
-    : blocked ? t('action.busy') : canAct ? t('action.retractHint') : t('action.unsupported')
+    : (hardBlocked || (operation.pending !== undefined && !retractExpanded)) ? t('action.busy') : canRetract ? t('action.retractHint') : t('action.unsupported')
 
-  const open = (kind: 'retry' | 'retract', instant: boolean): void => {
-    if (!canAct) return
-    openAction(buildPendingAction(target, layout, kind, laterTurns, fileChanges, composer), instant)
+  const open = (kind: 'retry' | 'retract', instant: boolean, anchor: HTMLElement): void => {
+    if ((kind === 'retry' && retryExpanded) || (kind === 'retract' && retractExpanded)) { cancel?.(); return }
+    if (!(kind === 'retry' ? canRetry : canRetract)) return
+    openAction(buildPendingAction(target, layout, kind, laterTurns, fileChanges, composer, anchor), instant)
   }
 
   return (
@@ -244,15 +255,15 @@ export function RedoUserActions({
         type="button"
         className="dsh-redo-action dsh-redo-icon-action"
         aria-label={t('action.retry')}
-        aria-expanded={expanded || undefined}
-        aria-disabled={canAct ? undefined : true}
-        data-unavailable={canAct ? undefined : true}
+        aria-expanded={retryExpanded || undefined}
+        aria-disabled={canRetry ? undefined : true}
+        data-unavailable={canRetry ? undefined : true}
         data-busy={rowBusy ? true : undefined}
         data-action-ongoing={ongoing ? 'true' : undefined}
         title={retryTitle}
         onClick={(event) => {
           event.stopPropagation()
-          open('retry', laterTurns(target.seq) === 0 && fileChanges(target.seq) === 'none')
+          open('retry', laterTurns(target.seq) === 0 && fileChanges(target.seq) === 'none', event.currentTarget)
         }}
       >
         <RetryIcon />
@@ -261,15 +272,15 @@ export function RedoUserActions({
         type="button"
         className="dsh-redo-action dsh-redo-icon-action"
         aria-label={t('action.retract')}
-        aria-expanded={expanded || undefined}
-        aria-disabled={canAct ? undefined : true}
-        data-unavailable={canAct ? undefined : true}
+        aria-expanded={retractExpanded || undefined}
+        aria-disabled={canRetract ? undefined : true}
+        data-unavailable={canRetract ? undefined : true}
         data-busy={rowBusy ? true : undefined}
         data-action-ongoing={ongoing ? 'true' : undefined}
         title={retractTitle}
         onClick={(event) => {
           event.stopPropagation()
-          open('retract', false)
+          open('retract', false, event.currentTarget)
         }}
       >
         <RetractIcon />
@@ -287,7 +298,7 @@ export function RedoUserActions({
  */
 export function RedoTurnTail({
   turn, t, laterTurns, fileChanges, subscribeRunning, isRunning,
-  operations, seatPresence, openAction, useInput, useChat,
+  operations, seatPresence, openAction, cancel, useInput, useChat,
 }: RedoTailProps) {
   const userActionsActive = useSyncExternalStore(seatPresence.subscribe, seatPresence.isActive)
   const composer = useInput(selectComposer, sameComposer)
@@ -297,23 +308,30 @@ export function RedoTurnTail({
 
   if (userActionsActive) return null
 
-  const blocked = running || operation.busy || operation.pending !== undefined || operation.recovery !== undefined
+  const hardBlocked = running || operation.busy || operation.recovery !== undefined
   const rows = targets.map((target) => {
     const layout = redoLayout(target.content)
     const editable = !layout.blockedByFile && !layout.blockedByOther
     const actionable = editable && (layout.text.trim() !== '' || layout.images.length > 0)
+    const expanded = operation.pending?.messageId === target.messageId
+    const retryExpanded = expanded && operation.pending?.kind === 'retry'
+    const retractExpanded = expanded && operation.pending?.kind === 'retract'
     return {
       target,
       layout,
-      canAct: actionable && !blocked,
-      expanded: operation.pending?.messageId === target.messageId,
+      canRetry: actionable && !hardBlocked && (operation.pending === undefined || retryExpanded),
+      canRetract: actionable && !hardBlocked && (operation.pending === undefined || retractExpanded),
+      expanded,
+      retryExpanded,
+      retractExpanded,
     }
   })
   if (rows.length === 0) return null
 
-  const open = (row: (typeof rows)[number], kind: 'retry' | 'retract', instant: boolean): void => {
-    if (!row.canAct) return
-    openAction(buildPendingAction(row.target, row.layout, kind, laterTurns, fileChanges, composer), instant)
+  const open = (row: (typeof rows)[number], kind: 'retry' | 'retract', instant: boolean, anchor: HTMLElement): void => {
+    if ((kind === 'retry' && row.retryExpanded) || (kind === 'retract' && row.retractExpanded)) { cancel?.(); return }
+    if (!(kind === 'retry' ? row.canRetry : row.canRetract)) return
+    openAction(buildPendingAction(row.target, row.layout, kind, laterTurns, fileChanges, composer, anchor), instant)
   }
 
   return (
@@ -322,10 +340,10 @@ export function RedoTurnTail({
         const id = row.target.messageId
         const retryTitle = running
           ? t('action.running')
-          : blocked ? t('action.busy') : row.canAct ? t('action.retryHint') : t('action.unsupported')
+          : (hardBlocked || (operation.pending !== undefined && !row.retryExpanded)) ? t('action.busy') : row.canRetry ? t('action.retryHint') : t('action.unsupported')
         const retractTitle = running
           ? t('action.running')
-          : blocked ? t('action.busy') : row.canAct ? t('action.retractHint') : t('action.unsupported')
+          : (hardBlocked || (operation.pending !== undefined && !row.retractExpanded)) ? t('action.busy') : row.canRetract ? t('action.retractHint') : t('action.unsupported')
         const ongoing = row.expanded || operation.busy
         return (
           <div key={id} className="dsh-redo-tail-entry" data-dsh-redo-target={id}>
@@ -343,16 +361,16 @@ export function RedoTurnTail({
                   type="button"
                   className="dsh-redo-action"
                   aria-label={t('action.retry')}
-                  aria-expanded={row.expanded || undefined}
+                  aria-expanded={row.retryExpanded || undefined}
                   title={retryTitle}
-                  disabled={!row.canAct}
-                  aria-disabled={row.canAct ? undefined : true}
-                  data-unavailable={row.canAct ? undefined : true}
+                  disabled={!row.canRetry}
+                  aria-disabled={row.canRetry ? undefined : true}
+                  data-unavailable={row.canRetry ? undefined : true}
                   data-busy={operation.busy ? true : undefined}
                   data-action-ongoing={ongoing ? 'true' : undefined}
                   onClick={(event) => {
                     event.stopPropagation()
-                    open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none')
+                    open(row, 'retry', laterTurns(row.target.seq) === 0 && fileChanges(row.target.seq) === 'none', event.currentTarget)
                   }}
                 >
                   <RetryIcon />
@@ -362,16 +380,16 @@ export function RedoTurnTail({
                   type="button"
                   className="dsh-redo-action"
                   aria-label={t('action.retract')}
-                  aria-expanded={row.expanded || undefined}
+                  aria-expanded={row.retractExpanded || undefined}
                   title={retractTitle}
-                  disabled={!row.canAct}
-                  aria-disabled={row.canAct ? undefined : true}
-                  data-unavailable={row.canAct ? undefined : true}
+                  disabled={!row.canRetract}
+                  aria-disabled={row.canRetract ? undefined : true}
+                  data-unavailable={row.canRetract ? undefined : true}
                   data-busy={operation.busy ? true : undefined}
                   data-action-ongoing={ongoing ? 'true' : undefined}
                   onClick={(event) => {
                     event.stopPropagation()
-                    open(row, 'retract', false)
+                    open(row, 'retract', false, event.currentTarget)
                   }}
                 >
                   <RetractIcon />
@@ -426,12 +444,211 @@ export function RedoFeedbackView({
   )
 }
 
+/** Shared confirmation body rendered either in the anchored popover or the dock fallback. */
+function RedoConfirmBody({
+  pending, policy, confirmation, metaParts, quote, busy, t, run, cancel, inlineMeta,
+}: {
+  readonly pending: PendingAction
+  readonly policy: ConfirmPolicy
+  readonly confirmation: string
+  readonly metaParts: readonly string[]
+  readonly quote: string | undefined
+  readonly busy: boolean
+  readonly t: RedoTranslate
+  readonly run: (mode: OperationMode) => Promise<void>
+  readonly cancel: () => void
+  readonly inlineMeta: boolean
+}) {
+  const hasFileActions = policy.allowStrictRestore || policy.allowLooseRestore
+  return (
+    <div className="dsh-redo-panel-stack">
+      <div className="dsh-redo-panel-head">
+        <span className="dsh-redo-panel-text">{confirmation}</span>
+        {metaParts.length === 0
+          ? null
+          : (
+            <span className="dsh-redo-panel-meta">
+              {metaParts.map((part, index) => (
+                <span key={part} className="dsh-redo-panel-note">
+                  {inlineMeta ? (index === 0 ? '· ' : ' · ') : (index === 0 ? '' : ' · ')}
+                  {part}
+                </span>
+              ))}
+            </span>
+          )}
+      </div>
+      {quote === undefined
+        ? null
+        : <p className="dsh-redo-panel-quote" title={pending.text}>{quote}</p>}
+      <div className="dsh-redo-panel-actions">
+        {policy.allowLooseRestore
+          ? (
+            <button
+              type="button"
+              className="dsh-redo-button dsh-redo-subtle dsh-redo-action-secondary"
+              disabled={busy}
+              onClick={() => { void run('restore') }}
+            >
+              {policy.mode === 'partial' ? t('restore.onlyCaptured') : t('restore.onlyFiles')}
+            </button>
+          )
+          : null}
+        <button type="button" className="dsh-redo-button dsh-redo-cancel" onClick={cancel}>
+          {t('confirm.cancel')}
+        </button>
+        {policy.allowStrictRestore
+          ? (
+            <>
+              <button
+                type="button"
+                className="dsh-redo-button dsh-redo-primary"
+                disabled={busy}
+                onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
+              >
+                {pending.kind === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly')}
+              </button>
+              <button
+                type="button"
+                className="dsh-redo-button dsh-redo-danger"
+                disabled={busy}
+                onClick={() => { void run(pending.kind === 'retry' ? 'retry-restore' : 'retract-restore') }}
+              >
+                {pending.kind === 'retry' ? t('confirm.retryAndRestore') : t('confirm.retractAndRestore')}
+              </button>
+            </>
+          )
+          : (
+            <button
+              type="button"
+              className={`dsh-redo-button ${!hasFileActions && pending.kind === 'retract' ? 'dsh-redo-danger' : 'dsh-redo-primary'}`}
+              disabled={busy}
+              onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
+            >
+              {hasFileActions
+                ? (pending.kind === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly'))
+                : (pending.kind === 'retry' ? t('confirm.retry') : t('confirm.retract'))}
+            </button>
+          )}
+      </div>
+    </div>
+  )
+}
+
+/** Floating confirmation popover portaled to `document.body` beside the clicked trigger button. */
+function RedoConfirmPopover({
+  anchor, title, pending, policy, confirmation, metaParts, busy, t, run, cancel, onAnchorLost,
+}: {
+  readonly anchor: HTMLElement
+  readonly title: string
+  readonly pending: PendingAction
+  readonly policy: ConfirmPolicy
+  readonly confirmation: string
+  readonly metaParts: readonly string[]
+  readonly busy: boolean
+  readonly t: RedoTranslate
+  readonly run: (mode: OperationMode) => Promise<void>
+  readonly cancel: () => void
+  readonly onAnchorLost: () => void
+}) {
+  const popoverRef = useRef<HTMLDivElement>(null)
+
+  const reposition = useCallback(() => {
+    const el = popoverRef.current
+    if (el === null) return
+    if (!anchor.isConnected) { onAnchorLost(); return }
+    const placement = computePopoverPlacement(
+      anchor.getBoundingClientRect(),
+      { width: el.offsetWidth, height: el.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight },
+    )
+    el.style.top = `${String(placement.top)}px`
+    el.style.left = `${String(placement.left)}px`
+    el.dataset.side = placement.side
+    el.dataset.align = placement.align
+  }, [anchor, onAnchorLost])
+
+  useLayoutEffect(() => {
+    reposition()
+  }, [reposition, pending, policy.mode, metaParts.length])
+
+  useEffect(() => {
+    const el = popoverRef.current
+    el?.focus({ preventScroll: true })
+    const onScrollOrResize = (): void => { reposition() }
+    window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true })
+    window.addEventListener('resize', onScrollOrResize, { passive: true })
+    let resizeObserver: ResizeObserver | undefined
+    if (el !== null && typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(() => { reposition() })
+      resizeObserver.observe(el)
+    }
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+      resizeObserver?.disconnect()
+    }
+  }, [reposition, pending])
+
+  useEffect(() => {
+    const onPointerDown = (event: Event): void => {
+      if (busy) return
+      const target = event.target as Node | null
+      if (target === null) return
+      if (popoverRef.current?.contains(target)) return
+      if (anchor.contains(target)) return
+      cancel()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      cancel()
+      if (anchor.isConnected) anchor.focus({ preventScroll: true })
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [anchor, busy, cancel])
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      className="dsh-redo-popover"
+      role="dialog"
+      aria-modal="false"
+      aria-label={title}
+      aria-busy={busy || undefined}
+      tabIndex={-1}
+      data-dsh-redo-popover=""
+      data-dsh-redo-confirm=""
+    >
+      <RedoConfirmBody
+        pending={pending}
+        policy={policy}
+        confirmation={confirmation}
+        metaParts={metaParts}
+        quote={undefined}
+        busy={busy}
+        t={t}
+        run={run}
+        cancel={cancel}
+        inlineMeta={false}
+      />
+    </div>,
+    document.body,
+  )
+}
+
 /**
- * Unified sticky operation surface in `conversation.input.dock`.
+ * Operation surface in `conversation.input.dock`.
  *
- * Owns confirmation (with one-line target quote and the 7-mode confirmation
- * policy), running placeholder, post-retraction recovery adoption, and every
- * status/error feedback line.
+ * Renders confirmation in an anchored popover right beside the clicked trigger
+ * button (falling back to the sticky input dock with a one-line target quote if
+ * no trigger anchor is connected), while keeping the running placeholder,
+ * post-retraction composer recovery, and status/error feedback anchored to the
+ * composer dock.
  */
 export function RedoOperationPanel({
   t, inputActions, useInput, operations, run, cancel, adopt, discard, dismiss,
@@ -442,12 +659,22 @@ export function RedoOperationPanel({
   const panel = useRef<HTMLDivElement>(null)
   const adoptedFor = useRef<RecoveryContent | undefined>(undefined)
   const { pending, busy, evidence, feedback, recovery } = state
+  const [lostAnchorFor, setLostAnchorFor] = useState<PendingAction | undefined>(undefined)
 
-  // Focus the sticky confirmation without scrolling the transcript away from
-  // the user message that was clicked, so Escape cancels immediately.
-  useEffect(() => {
-    if (pending !== undefined) panel.current?.focus({ preventScroll: true })
+  const anchor = pending?.anchor
+  const usePopover = pending !== undefined
+    && anchor !== undefined
+    && anchor.isConnected
+    && lostAnchorFor !== pending
+  const handleAnchorLost = useCallback(() => {
+    if (pending !== undefined) setLostAnchorFor(pending)
   }, [pending])
+
+  // Focus the dock fallback confirmation without scrolling the transcript away
+  // from the user message, so Escape cancels immediately.
+  useEffect(() => {
+    if (pending !== undefined && !usePopover) panel.current?.focus({ preventScroll: true })
+  }, [pending, usePopover])
 
   // Auto-adopt once per recovery payload only when the composer was empty at
   // confirmation time and is still untouched.
@@ -482,110 +709,89 @@ export function RedoOperationPanel({
       ? t('confirm.retractReplace')
       : undefined,
   ].filter((part): part is string => part !== undefined)
-  const hasFileActions = policy !== undefined && (policy.allowStrictRestore || policy.allowLooseRestore)
   const quote = pending === undefined ? undefined : excerptText(pending.text, { images: pending.images }, t)
 
+  const renderDockConfirm = pending !== undefined && policy !== undefined && !usePopover
+  const showDock = renderDockConfirm || (pending === undefined && busy) || recovery !== undefined || feedback !== undefined
+
   return (
-    <div
-      ref={panel}
-      className="dsh-redo-panel"
-      role="group"
-      aria-label={title}
-      aria-busy={busy || undefined}
-      tabIndex={-1}
-      data-dsh-redo-panel=""
-      onKeyDown={(event) => {
-        if (event.key !== 'Escape' || pending === undefined) return
-        event.stopPropagation()
-        cancel()
-      }}
-    >
-      {pending === undefined && busy
+    <>
+      {usePopover && policy !== undefined && confirmation !== undefined
         ? (
-          <p className="dsh-redo-panel-text" data-dsh-redo-busy="">
-            {t('panel.busy')}
-          </p>
+          <RedoConfirmPopover
+            anchor={anchor}
+            title={title}
+            pending={pending}
+            policy={policy}
+            confirmation={confirmation}
+            metaParts={metaParts}
+            busy={busy}
+            t={t}
+            run={run}
+            cancel={cancel}
+            onAnchorLost={handleAnchorLost}
+          />
         )
         : null}
-      {pending === undefined || policy === undefined
-        ? null
-        : (
-          <div className="dsh-redo-panel-stack">
-            <div className="dsh-redo-panel-head">
-              <span className="dsh-redo-panel-text">{confirmation}</span>
-              {metaParts.length === 0
-                ? null
-                : (
-                  <span className="dsh-redo-panel-meta">
-                    {metaParts.map((part, index) => (
-                      <span key={part} className="dsh-redo-panel-note">
-                        {index === 0 ? '· ' : ' · '}
-                        {part}
-                      </span>
-                    ))}
-                  </span>
-                )}
-            </div>
-            {quote === undefined
+      {showDock
+        ? (
+          <div
+            ref={panel}
+            className="dsh-redo-panel"
+            role="group"
+            aria-label={title}
+            aria-busy={busy || undefined}
+            tabIndex={-1}
+            data-dsh-redo-panel=""
+            data-dsh-redo-confirm={renderDockConfirm ? '' : undefined}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !renderDockConfirm) return
+              event.stopPropagation()
+              cancel()
+            }}
+          >
+            {pending === undefined && busy
+              ? (
+                <p className="dsh-redo-panel-text" data-dsh-redo-busy="">
+                  {t('panel.busy')}
+                </p>
+              )
+              : null}
+            {renderDockConfirm && confirmation !== undefined
+              ? (
+                <RedoConfirmBody
+                  pending={pending}
+                  policy={policy}
+                  confirmation={confirmation}
+                  metaParts={metaParts}
+                  quote={quote}
+                  busy={busy}
+                  t={t}
+                  run={run}
+                  cancel={cancel}
+                  inlineMeta
+                />
+              )
+              : null}
+            {recovery === undefined
               ? null
-              : <p className="dsh-redo-panel-quote" title={pending.text}>{quote}</p>}
-            <div className="dsh-redo-panel-actions">
-              {policy.allowStrictRestore
-                ? (
-                  <button
-                    type="button"
-                    className="dsh-redo-button dsh-redo-danger"
-                    disabled={busy}
-                    onClick={() => { void run(pending.kind === 'retry' ? 'retry-restore' : 'retract-restore') }}
-                  >
-                    {pending.kind === 'retry' ? t('confirm.retryAndRestore') : t('confirm.retractAndRestore')}
-                  </button>
-                )
-                : null}
-              <button
-                type="button"
-                className={`dsh-redo-button ${!hasFileActions && pending.kind === 'retract' ? 'dsh-redo-danger' : 'dsh-redo-primary'}`}
-                disabled={busy}
-                onClick={() => { void run(pending.kind === 'retry' ? 'retry' : 'retract') }}
-              >
-                {hasFileActions
-                  ? (pending.kind === 'retry' ? t('confirm.retryOnly') : t('confirm.retractOnly'))
-                  : (pending.kind === 'retry' ? t('confirm.retry') : t('confirm.retract'))}
-              </button>
-              {policy.allowLooseRestore
-                ? (
-                  <button
-                    type="button"
-                    className="dsh-redo-button dsh-redo-subtle"
-                    disabled={busy}
-                    onClick={() => { void run('restore') }}
-                  >
-                    {policy.mode === 'partial' ? t('restore.onlyCaptured') : t('restore.onlyFiles')}
-                  </button>
-                )
-                : null}
-              <button type="button" className="dsh-redo-button dsh-redo-cancel" onClick={cancel}>
-                {t('confirm.cancel')}
-              </button>
-            </div>
+              : (
+                <div className="dsh-redo-recovery">
+                  <span className="dsh-redo-panel-text">{t('recovery.text')}</span>
+                  <div className="dsh-redo-panel-actions">
+                    <button type="button" className="dsh-redo-button dsh-redo-primary" onClick={() => adopt(inputActions, false)}>
+                      {t('recovery.adopt')}
+                    </button>
+                    <button type="button" className="dsh-redo-button" onClick={discard}>
+                      {t('recovery.discard')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            {feedback === undefined ? null : <RedoFeedbackView feedback={feedback} t={t} dismiss={dismiss} />}
           </div>
-        )}
-      {recovery === undefined
-        ? null
-        : (
-          <div className="dsh-redo-recovery">
-            <span className="dsh-redo-panel-text">{t('recovery.text')}</span>
-            <div className="dsh-redo-panel-actions">
-              <button type="button" className="dsh-redo-button dsh-redo-primary" onClick={() => adopt(inputActions, false)}>
-                {t('recovery.adopt')}
-              </button>
-              <button type="button" className="dsh-redo-button" onClick={discard}>
-                {t('recovery.discard')}
-              </button>
-            </div>
-          </div>
-        )}
-      {feedback === undefined ? null : <RedoFeedbackView feedback={feedback} t={t} dismiss={dismiss} />}
-    </div>
+        )
+        : null}
+    </>
   )
 }

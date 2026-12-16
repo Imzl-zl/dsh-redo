@@ -43,6 +43,7 @@ const bundle = await build({
 
 const react = await import('react')
 const jsxRuntime = await import('react/jsx-runtime')
+const reactDom = await import('react-dom')
 
 /**
  * One DOM realm shared by React and the plugin entry.
@@ -77,6 +78,7 @@ function realm() {
     require: (name) => {
       if (name === 'react') return react
       if (name === 'react/jsx-runtime') return jsxRuntime
+      if (name === 'react-dom') return reactDom
       throw new Error(`unexpected runtime dependency: ${name}`)
     },
     window: dom.window,
@@ -302,13 +304,13 @@ function actionButton(target, label) {
 
 /** One button of the inline confirmation, found by its visible text. */
 function confirmButton(target, label) {
-  return [...target.document.querySelectorAll('.dsh-redo-panel button')]
+  return [...target.document.querySelectorAll('[data-dsh-redo-confirm] button, .dsh-redo-panel button')]
     .find(node => node.textContent === label)
 }
 
 /** The visible labels of the inline confirmation, in DOM order. */
 function confirmLabels(target) {
-  return [...target.document.querySelectorAll('.dsh-redo-panel button')]
+  return [...target.document.querySelectorAll('[data-dsh-redo-confirm] button, .dsh-redo-panel button')]
     .map(node => node.textContent)
 }
 /** Fire a real click in this realm and let React flush the resulting render. */
@@ -806,7 +808,7 @@ test('the tail reads the Turn it was given, not a fixed location', options, asyn
   await harness.unmount()
 })
 
-test('撤回 opens its confirmation in the unified input.dock with a one-line target quote', options, async () => {
+test('撤回 opens an anchored confirmation popover next to the clicked button and leaves input.dock clean', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target, { laterTurns: () => 0 })
 
@@ -817,21 +819,27 @@ test('撤回 opens its confirmation in the unified input.dock with a one-line ta
     return originalFocus.call(this, opts)
   }
   try {
-    await press(target, actionButton(target, 'action.retract'))
+    const retractBtn = actionButton(target, 'action.retract')
+    retractBtn.getBoundingClientRect = () => ({ top: 140, right: 1780, bottom: 168, left: 1752, width: 28, height: 28 })
+    Object.defineProperty(target.dom.window, 'innerWidth', { value: 1848, configurable: true })
+    Object.defineProperty(target.dom.window, 'innerHeight', { value: 1163, configurable: true })
+    await press(target, retractBtn)
 
     assert.equal(harness.opened.length, 1)
     assert.equal(harness.opened[0].instant, false, 'a permanent retraction always asks')
     assert.equal(harness.opened[0].action.target, 251)
+    assert.equal(harness.opened[0].action.anchor, retractBtn)
     assert.equal(panelText(target), 'confirm.retractLatest')
-    assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
-    assert.equal(target.document.querySelectorAll('.dsh-redo-panel').length, 1, 'rendered once in the dock')
+    assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
+    const popover = target.document.querySelector('[data-dsh-redo-popover]')
+    assert.notEqual(popover, null, 'confirmation renders as an anchored popover')
+    assert.equal(popover.getAttribute('role'), 'dialog')
+    assert.equal(popover.getAttribute('data-align'), 'end', 'top-right trigger right-aligns popover')
+    assert.equal(popover.getAttribute('data-side'), 'bottom', 'opens directly beneath trigger')
+    assert.equal(popover.style.top, '174px')
+    assert.equal(popover.querySelector('.dsh-redo-panel-quote'), null, 'anchored popover omits redundant quote')
     assert.equal(target.anchor.querySelector('.dsh-redo-panel') === null, true, 'no duplicate inline panel inside turnTail')
-    assert.equal(harness.dock.querySelector('.dsh-redo-panel') !== null, true, 'confirmation lives in the sticky input dock')
-    assert.equal(
-      harness.dock.querySelector('.dsh-redo-panel-quote')?.textContent,
-      'a message the human sent',
-      'confirmation names the target message with a one-line excerpt',
-    )
+    assert.equal(harness.dock.querySelector('.dsh-redo-panel'), null, 'dock stays empty while anchored popover owns confirmation')
     assert.ok(
       focusCalls.some(opts => opts?.preventScroll === true),
       'opening confirmation focuses without scrolling the transcript',
@@ -840,6 +848,52 @@ test('撤回 opens its confirmation in the unified input.dock with a one-line ta
     target.dom.window.HTMLElement.prototype.focus = originalFocus
     await harness.unmount()
   }
+})
+
+test('confirmation falls back to input.dock with a one-line target quote when no trigger anchor is connected', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+  await harness.update({
+    pending: {
+      kind: 'retract', messageId: 'msg-1', target: 251, text: 'a message the human sent', images: [],
+      laterTurns: 0, fileChanges: 'none', composerEmpty: true, draftRev: 0, attachmentIds: [],
+    },
+  })
+  assert.equal(target.document.querySelector('[data-dsh-redo-popover]'), null)
+  assert.notEqual(harness.dock.querySelector('.dsh-redo-panel'), null, 'falls back to sticky input dock')
+  assert.equal(
+    harness.dock.querySelector('.dsh-redo-panel-quote')?.textContent,
+    'a message the human sent',
+    'unanchored dock fallback names the target message with a one-line excerpt',
+  )
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
+  await harness.unmount()
+})
+
+test('clicking outside the anchored popover or clicking the active trigger again closes it', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+
+  const retractBtn = actionButton(target, 'action.retract')
+  await press(target, retractBtn)
+  assert.notEqual(target.document.querySelector('[data-dsh-redo-popover]'), null)
+  assert.equal(retractBtn.getAttribute('aria-expanded'), 'true')
+
+  // Clicking the active trigger button again toggles the popover closed.
+  await press(target, retractBtn)
+  assert.equal(harness.cancelled, 1)
+  assert.equal(target.document.querySelector('[data-dsh-redo-popover]'), null)
+
+  // Reopen, then pointerdown outside closes immediately.
+  await press(target, retractBtn)
+  assert.notEqual(target.document.querySelector('[data-dsh-redo-popover]'), null)
+  await act(async () => {
+    target.document.body.dispatchEvent(new target.dom.window.Event('pointerdown', { bubbles: true }))
+  })
+  assert.equal(harness.cancelled, 2)
+  assert.equal(target.document.querySelector('[data-dsh-redo-popover]'), null)
+
+  await harness.unmount()
 })
 
 test('a retraction of a middle message names how many turns it takes with it', options, async () => {
@@ -903,13 +957,13 @@ test('checking state does not flash red file buttons before C2 evidence arrives'
 
   await press(target, actionButton(target, 'action.retract'))
 
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsChecking'])
 
   // Once C2 answers `available`, all three choices appear cleanly.
   await harness.update({ evidence: { state: 'available', candidates: 2, integrity: { kind: 'complete' } } })
   assert.deepEqual(confirmLabels(target), [
-    'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
+    'restore.onlyFiles', 'confirm.cancel', 'confirm.retractOnly', 'confirm.retractAndRestore',
   ])
   assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=2)'])
 
@@ -924,7 +978,7 @@ test('unknown C2 evidence keeps restore buttons for submit-time Host verificatio
   await harness.update({ evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'ACL denied' } } })
 
   assert.deepEqual(confirmLabels(target), [
-    'confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel',
+    'restore.onlyFiles', 'confirm.cancel', 'confirm.retractOnly', 'confirm.retractAndRestore',
   ])
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsUnknown'])
 
@@ -983,7 +1037,7 @@ test('重新生成 confirms with its own modes when later turns would leave', op
   await harness.update({ evidence: { state: 'available', candidates: 2, integrity: { kind: 'complete' } } })
   assert.equal(panelText(target), 'confirm.retryText(count=3)')
   assert.deepEqual(confirmLabels(target), [
-    'confirm.retryAndRestore', 'confirm.retryOnly', 'restore.onlyFiles', 'confirm.cancel',
+    'restore.onlyFiles', 'confirm.cancel', 'confirm.retryOnly', 'confirm.retryAndRestore',
   ])
 
   await pressAndSettle(target, confirmButton(target, 'confirm.retryAndRestore'))
@@ -1000,7 +1054,7 @@ test('a busy operation disables every confirmation control and stays visible', o
   await press(target, actionButton(target, 'action.retract'))
   await harness.update({ busy: true, evidence: { state: 'available', candidates: 1, integrity: { kind: 'complete' } } })
 
-  const panel = target.document.querySelector('.dsh-redo-panel')
+  const panel = target.document.querySelector('[data-dsh-redo-confirm]')
   assert.equal(panel.getAttribute('aria-busy'), 'true')
   for (const button of panel.querySelectorAll('button')) {
     // Cancel stays available so a stuck panel is never a trap; the destructive
@@ -1022,14 +1076,16 @@ test('Escape cancels the open confirmation', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target)
 
-  await press(target, actionButton(target, 'action.retract'))
-  const panel = target.document.querySelector('.dsh-redo-panel')
+  const retractBtn = actionButton(target, 'action.retract')
+  await press(target, retractBtn)
+  const panel = target.document.querySelector('[data-dsh-redo-confirm]')
   await act(async () => {
     panel.dispatchEvent(new target.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   })
 
   assert.equal(harness.cancelled, 1)
-  assert.equal(target.document.querySelector('.dsh-redo-panel'), null)
+  assert.equal(target.document.querySelector('[data-dsh-redo-confirm]'), null)
+  assert.equal(target.document.activeElement, retractBtn, 'Escape returns focus to the trigger button')
 
   await harness.unmount()
 })
@@ -1342,42 +1398,42 @@ test('the confirmation panel follows the 7-mode decision table without dead-end 
   // checking (evidence undefined)
   await harness.update({ pending, evidence: undefined })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsChecking'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // available
   await harness.update({ pending, evidence: { state: 'available', candidates: 3, integrity: { kind: 'complete' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=3)'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['restore.onlyFiles', 'confirm.cancel', 'confirm.retractOnly', 'confirm.retractAndRestore'])
 
   // clean: no-snapshot(plain)
   await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'complete' }, reason: 'plain' } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsClean'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // unrestorable: no-snapshot(tools-without-capture)
   await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'unknown', detail: 'ran bash' }, reason: 'tools-without-capture' } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsNone'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // partial: no strict combined button, only conversation-only + loose captured-files restore
   await harness.update({ pending, evidence: { state: 'partial', candidates: 2, integrity: { kind: 'swept', detail: 'reclaimed' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartial(count=2)'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retractOnly', 'restore.onlyCaptured', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['restore.onlyCaptured', 'confirm.cancel', 'confirm.retractOnly'])
 
   // unrestorable: swept (0 candidates)
   await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'swept', detail: 'reclaimed' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsSwept'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // unrestorable: corrupt (0 candidates)
   await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'corrupt', detail: 'bad json' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsCorrupt'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // generic unknown: keeps all 3 choices for submit-time Host verification
   await harness.update({ pending, evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsUnknown'])
-  assert.deepEqual(confirmLabels(target), ['confirm.retractAndRestore', 'confirm.retractOnly', 'restore.onlyFiles', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['restore.onlyFiles', 'confirm.cancel', 'confirm.retractOnly', 'confirm.retractAndRestore'])
 
   // fileChanges === 'none' stays completely quiet regardless of evidence
   await harness.update({
@@ -1385,7 +1441,7 @@ test('the confirmation panel follows the 7-mode decision table without dead-end 
     evidence: { state: 'unknown', candidates: 0, integrity: { kind: 'unknown', detail: 'denied' } },
   })
   assert.deepEqual(panelNotes(target), [])
-  assert.deepEqual(confirmLabels(target), ['confirm.retract', 'confirm.cancel'])
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   await harness.unmount()
 })

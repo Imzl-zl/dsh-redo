@@ -34,6 +34,7 @@ const bundle = await build({
 
 const react = await import('react')
 const jsxRuntime = await import('react/jsx-runtime')
+const reactDom = await import('react-dom')
 
 /**
  * One Session event window, as the controller publishes it.
@@ -151,6 +152,7 @@ function mount(events) {
     require: (name) => {
       if (name === 'react') return react
       if (name === 'react/jsx-runtime') return jsxRuntime
+      if (name === 'react-dom') return reactDom
       throw new Error(`unexpected runtime dependency: ${name}`)
     },
     window: dom.window,

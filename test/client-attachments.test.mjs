@@ -39,7 +39,7 @@ const sandbox = {
   module,
   exports: module.exports,
   require(name) {
-    if (name === 'react' || name === 'react/jsx-runtime') return {}
+    if (name === 'react' || name === 'react/jsx-runtime' || name === 'react-dom') return {}
     throw new Error(`unexpected runtime dependency: ${name}`)
   },
   File, Uint8Array, btoa, setTimeout,

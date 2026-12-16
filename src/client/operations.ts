@@ -59,6 +59,8 @@ export interface PendingAction {
   readonly draftRev: number | undefined
   /** Attachment ids the composer held when the confirmation opened. */
   readonly attachmentIds: readonly string[]
+  /** Trigger button element that opened this confirmation, for anchored popover placement. */
+  readonly anchor?: HTMLElement | undefined
 }
 
 /**

@@ -496,6 +496,7 @@ export function apply(ctx: Context): void {
     isRunning: feeds.runningSource(sessionId).isRunning,
     operations: operationFeed(sessionId),
     openAction: (action, instant) => { openAction(sessionId, action, instant) },
+    cancel: () => { cancelOperation(sessionId) },
     laterTurns: (target) => {
       if (feeds.currentBinding(sessionId) === undefined) return undefined
       return countLaterTurns(feeds.windowEvents(sessionId), target)

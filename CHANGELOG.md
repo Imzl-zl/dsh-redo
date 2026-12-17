@@ -9,6 +9,20 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-17
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3` (one plugin version, one tarball).
+
+### Added
+
+- **DSH `0.3.0-rc.3` support.**
+  Added `0.3.0-rc.3` (Cordis `4.2.1` + companion `cordis-plugin-*` `1.2.1` + React `19.3.1`) to the verified target table and root dev graph (`engines.dsh = "0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3"`). Verified full `typecheck` / `test` (353 cases, 352 pass, 1 Windows symlink skip) / `build` / `check-build` / `check-contract`, plus isolated `0.3.0-rc.3` Web GUI end-to-end: direct tarball install with zero `allow-version` exemption, anchored confirmation popover (right-aligned 6 px below the clicked button, `data-side="bottom" data-align="end"`, C2 evidence "可还原 1 个文件", empty input dock), strict retract-and-restore deleting the newly created test file, original text refilled with focus in composer, turn hidden and still hidden after refresh, regenerate popover with file-restore options, `Escape` closing and returning focus to the trigger button, 0 console errors/warnings, and `check-sessions` 53 events / 0 refused.
+
+### Fixed
+
+- **Companion `@deepseek-ai/cordis-plugin-{group,include,loader}` versions pinned in the target table.**
+  Fresh `npm install` in the compatibility matrix previously resolved newer companion patches (`1.2.1`) whose peer range (`cordis@~4.2.1`) conflicted with the pinned `cordis@4.2.0`, failing `dsh 0.3.0-rc.1` / `0.3.0-rc.2` CI jobs with `ERESOLVE`. Each target row now pins its matching companion plugin version (`1.2.0` for rc.1/rc.2, `1.1.0` for rc.5, `1.2.1` for rc.3) and the contract gate checks it.
+
 ## [0.8.1] - 2026-12-16
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2` (one plugin version, one tarball).
@@ -850,7 +864,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.0...v0.7.1

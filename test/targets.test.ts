@@ -23,7 +23,7 @@ test('the manifest declares exactly the verified targets', () => {
   assert.equal(manifest.engines.dsh, expectedEngines())
   assert.equal(
     manifest.engines.dsh,
-    '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2',
+    '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3',
     'one tarball has been proved on all declared targets, so they are declarable',
   )
 })
@@ -55,11 +55,11 @@ test('an undeclared exact version and a range are both refused', () => {
 })
 
 test('an exact union is the only way to declare multiple targets', () => {
-  const union = parseContract('0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2')
+  const union = parseContract('0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3')
   assert.equal(union.ok, true)
-  assert.deepEqual(union.ok && union.versions, ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2'])
+  assert.deepEqual(union.ok && union.versions, ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3'])
   // All members are verified, so this exact union is the legitimate contract.
-  const declared = { ...manifest, engines: { dsh: '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2' } }
+  const declared = { ...manifest, engines: { dsh: '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3' } }
   assert.deepEqual(contractFailures(declared), [])
 })
 
@@ -72,7 +72,7 @@ test('a dev-dependency pin that drifts from the root target is reported', () => 
 
   const wrongCordisPlugin = {
     ...manifest,
-    devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis-plugin-include': '1.2.1' },
+    devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis-plugin-include': '1.1.0' },
   }
   assert.ok(contractFailures(wrongCordisPlugin).some(failure => failure.includes('cordis-plugin-include')))
 

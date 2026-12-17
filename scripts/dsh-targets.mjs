@@ -38,6 +38,18 @@ export const CORDIS_PLUGINS = [
  * neither is an independent choice — a target is a triple, not a version.
  */
 export const TARGETS = {
+  '0.3.0-rc.3': {
+    /** The cordis that release vendors. */
+    cordis: '4.2.1',
+    /** Companion cordis-plugin-* version paired with `cordis`. */
+    cordisPlugins: '1.2.1',
+    /** React major the client renders into. */
+    react: '19',
+    /** Exact React / React DOM the graph installs. */
+    reactVersion: '19.3.1',
+    /** Proven in that release's own dependency graph with this tarball. */
+    status: 'verified',
+  },
   '0.3.0-rc.2': {
     /** The cordis that release vendors. */
     cordis: '4.2.0',
@@ -95,7 +107,7 @@ export const TARGETS = {
  * isolated throwaway directories, never by moving these pins back and forth (a
  * lockfile that flips between two graphs proves nothing about either).
  */
-export const ROOT_TARGET = '0.3.0-rc.2'
+export const ROOT_TARGET = '0.3.0-rc.3'
 
 /** A plain semantic version, optionally a prerelease: never a range. */
 const EXACT = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u

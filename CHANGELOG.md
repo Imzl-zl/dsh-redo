@@ -9,6 +9,15 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4` (one plugin version, one tarball).
+
+### Added
+
+- **DSH `0.3.0-rc.4` support.**
+  Added `0.3.0-rc.4` (Cordis `4.2.1` + companion `cordis-plugin-*` `1.2.1` + React `19.3.1`) to the verified target table and root dev graph (`engines.dsh = "0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4"`). The release delta from rc.3 is only the `tool-bash` optional runtime-description backport and terminal card rendering; no plugin-facing surface changed. Verified full `typecheck` / `test` (353 cases, 352 pass, 1 Windows symlink skip) / `build` / `check-build` / `check-contract`, plus isolated `0.3.0-rc.4` Web GUI end-to-end with one tarball installed directly (zero `allow-version` exemption): `conversation.chat.user-actions` rendered native `重新生成` / `撤回` buttons, anchored confirmation showed `可还原 1 个文件`, strict retract-and-restore deleted the newly created test file, original text refilled with focus in composer, turn hidden after refresh, regenerate wrote one replacement + one `request/header` and completed, 0 console errors/warnings, and `check-sessions` 80 events / 0 refused.
+
 ## [0.8.2] - 2026-12-17
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3` (one plugin version, one tarball).
@@ -864,7 +873,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.7.1...v0.8.0

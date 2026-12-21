@@ -720,6 +720,31 @@ test('bash, str_replace_editor without fs activity, and unknown tools stay fail-
   }
 })
 
+test('ToolSearch stays read-only while the deferred MCP tool it loads remains opaque', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-tool-search-'))
+  try {
+    const ctx = fakeCtx(root, { processPath: (target) => String(target) })
+    apply(ctx as unknown as Context)
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    const session = fakeSession('session-tool-search')
+    const agent = { session }
+
+    await openTurnWithExecution(ctx, agent, 1, undefined, 'tool_search')
+    await fireToolExecute(ctx, { agent, name: 'mcp__netcatty__exec' })
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+
+    await waitFor(async () => (await readTurnSnapshot(config, 'session-tool-search', 1)) !== undefined)
+    const stored = await readTurnSnapshot(config, 'session-tool-search', 1)
+    assert.deepEqual(
+      stored?.coverage?.opaqueTools,
+      ['mcp__netcatty__exec'],
+      'only the deferred tool that may change files is reported',
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('config.readOnlyTools: [] disables name-based exemption so glob is opaque again', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-redo-no-exempt-'))
   try {

@@ -99,6 +99,19 @@ test('resolveConfirmPolicy: no-snapshot(tools-without-capture) resolves to unres
     allowLooseRestore: false,
     note: { key: 'confirm.snapshotsNone' },
   })
+
+  assert.deepEqual(resolveConfirmPolicy(pending('unknown'), {
+    ...evidence,
+    opaqueTools: ['bash', 'mcp__netcatty__exec'],
+  }), {
+    mode: 'unrestorable',
+    allowStrictRestore: false,
+    allowLooseRestore: false,
+    note: {
+      key: 'confirm.snapshotsNoneTools',
+      toolNames: ['bash', 'mcp__netcatty__exec'],
+    },
+  })
 })
 
 test('resolveConfirmPolicy: partial hides strict restore and keeps loose restore with count', () => {
@@ -113,6 +126,19 @@ test('resolveConfirmPolicy: partial hides strict restore and keeps loose restore
     allowStrictRestore: false,
     allowLooseRestore: true,
     note: { key: 'confirm.snapshotsPartial', params: { count: 2 } },
+  })
+  assert.deepEqual(resolveConfirmPolicy(pending('changed'), {
+    ...evidence,
+    opaqueTools: ['bash', 'mcp__netcatty__exec'],
+  }), {
+    mode: 'partial',
+    allowStrictRestore: false,
+    allowLooseRestore: true,
+    note: {
+      key: 'confirm.snapshotsPartialTools',
+      params: { count: 2 },
+      toolNames: ['bash', 'mcp__netcatty__exec'],
+    },
   })
 })
 
@@ -143,6 +169,37 @@ test('resolveConfirmPolicy: unknown + swept or corrupt (0 candidates) resolves t
       note: { key: 'confirm.snapshotsCorrupt' },
     },
   )
+  assert.deepEqual(
+    resolveConfirmPolicy(pending('changed'), {
+      state: 'unknown',
+      candidates: 0,
+      integrity: { kind: 'swept', detail: 'turns before 5 were reclaimed by retention' },
+      opaqueTools: ['bash', 'mcp__netcatty__exec'],
+    }),
+    {
+      mode: 'unrestorable',
+      allowStrictRestore: false,
+      allowLooseRestore: false,
+      note: {
+        key: 'confirm.snapshotsSweptTools',
+        toolNames: ['bash', 'mcp__netcatty__exec'],
+      },
+    },
+  )
+  assert.deepEqual(
+    resolveConfirmPolicy(pending('changed'), {
+      state: 'unknown',
+      candidates: 0,
+      integrity: { kind: 'corrupt', detail: "turn 2's index is unreadable" },
+      opaqueTools: ['pwsh'],
+    }),
+    {
+      mode: 'unrestorable',
+      allowStrictRestore: false,
+      allowLooseRestore: false,
+      note: { key: 'confirm.snapshotsCorruptTools', toolNames: ['pwsh'] },
+    },
+  )
 })
 
 test('resolveConfirmPolicy: generic unknown keeps restore actions for submit-time Host verification', () => {
@@ -158,6 +215,27 @@ test('resolveConfirmPolicy: generic unknown keeps restore actions for submit-tim
       allowStrictRestore: true,
       allowLooseRestore: true,
       note: { key: 'confirm.snapshotsUnknown' },
+    },
+  )
+})
+
+test('resolveConfirmPolicy: unknown evidence still names tools already known to be unobserved', () => {
+  assert.deepEqual(
+    resolveConfirmPolicy(pending('unknown'), {
+      state: 'unknown',
+      candidates: 0,
+      integrity: { kind: 'unknown', detail: 'one index is missing' },
+      opaqueTools: ['mcp__netcatty__exec'],
+      detail: 'one index is missing',
+    }),
+    {
+      mode: 'unknown',
+      allowStrictRestore: true,
+      allowLooseRestore: true,
+      note: {
+        key: 'confirm.snapshotsUnknownTools',
+        toolNames: ['mcp__netcatty__exec'],
+      },
     },
   )
 })

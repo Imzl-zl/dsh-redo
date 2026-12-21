@@ -123,6 +123,7 @@ test('a readable span with no captures says why, and distinguishes plain text fr
   ]))
   assert.equal(shell.state, 'no-snapshot')
   assert.equal(shell.reason, 'tools-without-capture')
+  assert.deepEqual(shell.opaqueTools, ['pwsh'])
   assert.match(shell.detail ?? '', /terminal command/u, 'an opaque tool is not "nothing changed"')
 })
 
@@ -135,6 +136,7 @@ test('known candidates beside an unprovable Turn are partial, not available', as
   assert.equal(evidence.state, 'partial')
   assert.equal(evidence.candidates, 1)
   assert.equal(evidence.integrity.kind, 'unknown')
+  assert.deepEqual(evidence.opaqueTools, ['pwsh'])
   assert.match(evidence.detail ?? '', /pwsh/u)
 })
 

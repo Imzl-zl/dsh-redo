@@ -648,6 +648,18 @@ function panelNotes(target) {
     .map(node => node.textContent.replace(/^\s*·\s*/u, ''))
 }
 
+/** Tool-name chips shown inline in the confirmation body, in display order. */
+function inlineToolNames(target) {
+  return [...target.document.querySelectorAll('.dsh-redo-tool-names .dsh-redo-tool-name')]
+    .map(node => node.textContent)
+}
+
+/** Tool-name chips behind the native "all tools" disclosure, in display order. */
+function allToolNames(target) {
+  return [...target.document.querySelectorAll('.dsh-redo-tool-list .dsh-redo-tool-name')]
+    .map(node => node.textContent)
+}
+
 test('a completed Turn with one message renders compact actions without repeating the message text', options, async () => {
   const target = flow([11])
   const harness = await actionHarness(target)
@@ -1411,13 +1423,37 @@ test('the confirmation panel follows the 7-mode decision table without dead-end 
   assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // unrestorable: no-snapshot(tools-without-capture)
-  await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'unknown', detail: 'ran bash' }, reason: 'tools-without-capture' } })
-  assert.deepEqual(panelNotes(target), ['confirm.snapshotsNone'])
+  await harness.update({
+    pending,
+    evidence: {
+      state: 'no-snapshot',
+      candidates: 0,
+      integrity: { kind: 'unknown', detail: 'ran bash' },
+      reason: 'tools-without-capture',
+      opaqueTools: ['bash', 'mcp__netcatty__exec'],
+    },
+  })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsNoneTools'])
+  assert.deepEqual(inlineToolNames(target), ['bash', 'mcp__netcatty__exec'])
+  assert.equal(
+    target.document.querySelector('.dsh-redo-tool-details'),
+    null,
+    'short names need no disclosure',
+  )
   assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // partial: no strict combined button, only conversation-only + loose captured-files restore
-  await harness.update({ pending, evidence: { state: 'partial', candidates: 2, integrity: { kind: 'swept', detail: 'reclaimed' } } })
-  assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartial(count=2)'])
+  await harness.update({
+    pending,
+    evidence: {
+      state: 'partial',
+      candidates: 2,
+      integrity: { kind: 'swept', detail: 'reclaimed' },
+      opaqueTools: ['mcp__netcatty__exec'],
+    },
+  })
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsPartialTools(count=2)'])
+  assert.deepEqual(inlineToolNames(target), ['mcp__netcatty__exec'])
   assert.deepEqual(confirmLabels(target), ['restore.onlyCaptured', 'confirm.cancel', 'confirm.retractOnly'])
 
   // unrestorable: swept (0 candidates)
@@ -1442,6 +1478,81 @@ test('the confirmation panel follows the 7-mode decision table without dead-end 
   })
   assert.deepEqual(panelNotes(target), [])
   assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
+
+  await harness.unmount()
+})
+
+test('the confirmation panel keeps many opaque tool names compact and expandable', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+  const names = [
+    'bash', 'mcp__alpha__exec', 'mcp__beta__write', 'mcp__gamma__delete', 'mcp__delta__move',
+  ]
+  const pending = {
+    kind: 'retract', messageId: 'msg-1', target: 5, text: 'a message', images: [],
+    laterTurns: 0, fileChanges: 'unknown', composerEmpty: true, draftRev: 0, attachmentIds: [],
+  }
+  await harness.update({
+    pending,
+    evidence: {
+      state: 'no-snapshot',
+      candidates: 0,
+      integrity: { kind: 'unknown', detail: 'opaque tools ran' },
+      reason: 'tools-without-capture',
+      opaqueTools: names,
+    },
+  })
+
+  assert.deepEqual(
+    panelNotes(target),
+    ['confirm.snapshotsNoneTools'],
+    'the inline note shows only the first three names',
+  )
+  assert.deepEqual(
+    inlineToolNames(target),
+    ['bash', 'mcp__alpha__exec', 'mcp__beta__write'],
+    'the inline chips show the first three names',
+  )
+  const details = target.document.querySelector('.dsh-redo-tool-details')
+  assert.ok(details !== null, 'the complete list stays available')
+  assert.equal(details.querySelector('summary')?.textContent, 'confirm.allTools(count=5)')
+  assert.deepEqual(
+    allToolNames(target),
+    names,
+    'expanding the native disclosure exposes every distinct tool name',
+  )
+  assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
+
+  await harness.unmount()
+})
+
+test('a long tool name stays single-line and exposes its full value through the disclosure', options, async () => {
+  const target = flow([11])
+  const harness = await actionHarness(target)
+  const longName = 'mcp__very_long_server_name__very_long_tool_name'
+  const pending = {
+    kind: 'retract', messageId: 'msg-1', target: 5, text: 'a message', images: [],
+    laterTurns: 0, fileChanges: 'unknown', composerEmpty: true, draftRev: 0, attachmentIds: [],
+  }
+  await harness.update({
+    pending,
+    evidence: {
+      state: 'no-snapshot',
+      candidates: 0,
+      integrity: { kind: 'unknown', detail: 'opaque tools ran' },
+      reason: 'tools-without-capture',
+      opaqueTools: [longName],
+    },
+  })
+
+  assert.deepEqual(panelNotes(target), ['confirm.snapshotsNoneTools'])
+  assert.deepEqual(inlineToolNames(target), [longName])
+  const inline = target.document.querySelector('.dsh-redo-tool-names .dsh-redo-tool-name')
+  assert.equal(inline?.getAttribute('title'), longName, 'pointer users can read the bounded value')
+  const details = target.document.querySelector('.dsh-redo-tool-details')
+  assert.ok(details !== null, 'the full value stays reachable without a hover-only tooltip')
+  assert.equal(details.querySelector('summary')?.textContent, 'confirm.fullToolNames')
+  assert.deepEqual(allToolNames(target), [longName])
 
   await harness.unmount()
 })

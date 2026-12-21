@@ -196,6 +196,29 @@ test('a complete span returns its snapshots ascending', () => {
   assert.deepEqual(range.snapshots.map(stored => stored.turn), [1, 2])
 })
 
+test('a range collects unobserved tool names once in Turn order', () => {
+  const reads: TurnRead[] = [
+    {
+      turn: 1,
+      state: 'ok',
+      stored: record({
+        turn: 1,
+        coverage: { observedFromStart: true, opaqueTools: ['pwsh', 'mcp__netcatty__exec'], selfRestored: false, lateWrites: false },
+      }),
+    },
+    {
+      turn: 2,
+      state: 'ok',
+      stored: record({
+        turn: 2,
+        coverage: { observedFromStart: true, opaqueTools: ['bash', 'pwsh'], selfRestored: false, lateWrites: false },
+      }),
+    },
+  ]
+  const range = combineRange(1, 2, reads, { kind: 'absent' })
+  assert.deepEqual(range.opaqueTools, ['pwsh', 'mcp__netcatty__exec', 'bash'])
+})
+
 test('the first problem wins, and a swept start is explained by the boundary', () => {
   const reads: TurnRead[] = [
     { turn: 2, state: 'missing' },

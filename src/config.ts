@@ -35,12 +35,20 @@ const MAX_READ_ONLY_TOOLS = 128
  * provably complete while leaving shells, code runners, `str_replace_editor`,
  * MCP, and unknown tools fail-closed. Set `config.readOnlyTools: []` in the
  * profile to disable name-based exemption completely.
+ *
+ * ToolSearch only reads its in-memory catalog and marks discovered schemas; it
+ * does not execute the tools it finds or write workspace files. Its default
+ * name and both documented collision fallbacks are exempt so the search call
+ * does not appear as an opaque tool beside the real deferred `mcp__…` call.
  */
 export const DEFAULT_READ_ONLY_TOOLS: readonly string[] = [
   'read',
   'read_image',
   'glob',
   'grep',
+  'tool_search',
+  'deferred_tool_search',
+  'mcp_tool_search',
 ]
 
 /**

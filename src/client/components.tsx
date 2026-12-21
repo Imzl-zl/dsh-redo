@@ -29,6 +29,11 @@ import type { SeatPresence, UserActionsSeatProps } from './seat-arbitration.ts'
 /** The destructive modes the confirmation offers. */
 export type OperationMode = 'retract' | 'retract-restore' | 'retry' | 'retry-restore' | 'restore'
 
+/** Keep the first few opaque tool names inline; the complete list stays expandable. */
+const MAX_INLINE_TOOL_NAMES = 3
+/** Longer identifiers stay on one line and expose their full value through the disclosure. */
+const MAX_INLINE_TOOL_CHARS = 32
+
 /** A file restore either reports its counts or says why nothing happened. */
 export type RestoreOutcome = ({ readonly ok: true } & RestoreCounts & { readonly detail?: string }) | OperationFailure
 
@@ -460,23 +465,68 @@ function RedoConfirmBody({
   readonly inlineMeta: boolean
 }) {
   const hasFileActions = policy.allowStrictRestore || policy.allowLooseRestore
+  const toolNames = policy.note?.toolNames ?? []
+  const shownTools = toolNames.slice(0, MAX_INLINE_TOOL_NAMES)
+  const hasMoreTools = toolNames.length > shownTools.length
+  const mayTruncate = shownTools.some(name => name.length > MAX_INLINE_TOOL_CHARS)
+  const hasFullList = hasMoreTools || mayTruncate
+  const fileNote = policy.note === undefined
+    ? undefined
+    : t(policy.note.key, policy.note.params)
+  const prefix = (index: number): string =>
+    inlineMeta ? (index === 0 ? '· ' : ' · ') : (index === 0 ? '' : ' · ')
   return (
     <div className="dsh-redo-panel-stack">
       <div className="dsh-redo-panel-head">
         <span className="dsh-redo-panel-text">{confirmation}</span>
-        {metaParts.length === 0
+        {fileNote === undefined && metaParts.length === 0
           ? null
           : (
-            <span className="dsh-redo-panel-meta">
+            <div className="dsh-redo-panel-meta">
+              {fileNote === undefined
+                ? null
+                : (
+                  <span className="dsh-redo-panel-note">
+                    {prefix(0)}
+                    {fileNote}
+                  </span>
+                )}
               {metaParts.map((part, index) => (
                 <span key={part} className="dsh-redo-panel-note">
-                  {inlineMeta ? (index === 0 ? '· ' : ' · ') : (index === 0 ? '' : ' · ')}
+                  {prefix(index + (fileNote === undefined ? 0 : 1))}
                   {part}
                 </span>
               ))}
-            </span>
+            </div>
           )}
       </div>
+      {toolNames.length === 0
+        ? null
+        : (
+          <div className="dsh-redo-tool-block">
+            <div className="dsh-redo-tool-names">
+              {shownTools.map(name => (
+                <code key={name} className="dsh-redo-tool-name" title={name}>{name}</code>
+              ))}
+            </div>
+            {hasFullList
+              ? (
+                <details className="dsh-redo-tool-details">
+                  <summary>
+                    {hasMoreTools
+                      ? t('confirm.allTools', { count: toolNames.length })
+                      : t('confirm.fullToolNames')}
+                  </summary>
+                  <div className="dsh-redo-tool-list">
+                    {toolNames.map(name => (
+                      <code key={name} className="dsh-redo-tool-name" title={name}>{name}</code>
+                    ))}
+                  </div>
+                </details>
+              )
+              : null}
+          </div>
+        )}
       {quote === undefined
         ? null
         : <p className="dsh-redo-panel-quote" title={pending.text}>{quote}</p>}
@@ -569,7 +619,7 @@ function RedoConfirmPopover({
 
   useLayoutEffect(() => {
     reposition()
-  }, [reposition, pending, policy.mode, metaParts.length])
+  }, [reposition, pending, policy.mode, policy.note?.toolNames?.length ?? 0, metaParts.length])
 
   useEffect(() => {
     const el = popoverRef.current
@@ -702,9 +752,7 @@ export function RedoOperationPanel({
         : later === 0 ? t('confirm.retractLatest') : t('confirm.retractText', { count: later })
   const policy = pending === undefined ? undefined : resolveConfirmPolicy(pending, evidence)
   const title = pending?.kind === 'retry' ? t('confirm.retryTitle') : t('confirm.retractTitle')
-  const fileNote = policy?.note === undefined ? undefined : t(policy.note.key, policy.note.params)
   const metaParts = [
-    fileNote,
     pending !== undefined && pending.kind === 'retract' && !pending.composerEmpty
       ? t('confirm.retractReplace')
       : undefined,

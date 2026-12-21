@@ -116,6 +116,28 @@ export const CSS = `
 .dsh-redo-panel-text { margin: 0; color: var(--dsw-alias-label-primary); font-weight: 500; }
 .dsh-redo-panel-meta { color: var(--dsw-alias-label-tertiary); min-width: 0; }
 .dsh-redo-panel-note { overflow-wrap: anywhere; }
+.dsh-redo-tool-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsh-redo-tool-names, .dsh-redo-tool-list { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.dsh-redo-tool-name {
+  display: inline-block; min-width: 0; max-width: 100%; padding: 0 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-3);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; line-height: 16px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dsh-redo-tool-list .dsh-redo-tool-name { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.dsh-redo-tool-details { min-width: 0; }
+.dsh-redo-tool-details > summary {
+  cursor: pointer; color: var(--dsw-alias-label-secondary); width: fit-content;
+  border-radius: var(--dsw-radius-sm);
+}
+.dsh-redo-tool-details > summary:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-focus-primary, var(--dsw-alias-interactive-bg-hover));
+  outline-offset: 2px;
+}
+.dsh-redo-tool-details[open] > summary { margin-bottom: 4px; }
 .dsh-redo-panel-quote {
   margin: 0; padding-left: 8px; border-left: 2px solid var(--dsw-alias-border-l2);
   color: var(--dsw-alias-label-tertiary); min-width: 0;

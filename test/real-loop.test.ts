@@ -45,8 +45,10 @@ import {
 } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 import { apply } from '../src/index.ts'
+import { resolveConfirmPolicy } from '../src/client/confirm-policy.ts'
+import { queryIndexEvidence, type ReadPage } from '../src/client/index-evidence.ts'
 import { RETRACT_HOOK } from '../src/protocol.ts'
-import { TurnCapture } from '../src/record.ts'
+import { TurnCapture, whenAllRecorded } from '../src/record.ts'
 import type { StoreConfig } from '../src/snapshot.ts'
 import { coverage, OBSERVED } from './support/coverage.ts'
 
@@ -559,6 +561,26 @@ function registerPipelineTools(ctx: Context): void {
   }))
 }
 
+/** Read persisted index files directly; only the browser Remote transport is replaced. */
+function storePageReader(root: string): ReadPage {
+  return async (path, offset, length, signal) => {
+    if (signal.aborted) return { kind: 'denied', detail: 'cancelled' }
+    try {
+      const bytes = await readFile(join(root, path))
+      const page = bytes.subarray(offset, offset + length)
+      return {
+        kind: 'page',
+        offset,
+        data: Uint8Array.from(page),
+        eof: offset + page.byteLength >= bytes.byteLength,
+      }
+    } catch (error: unknown) {
+      if ((error as { readonly code?: string }).code === 'ENOENT') return { kind: 'missing' }
+      return { kind: 'denied', detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+}
+
 test('real tool pipeline: pre-execute short-circuit allow still captures edit, and grep + denied bash stay strictly restorable', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-tools-'))
   try {
@@ -636,6 +658,28 @@ test('real tool pipeline: an executed bash call beside edit makes strict file re
     assert.equal(result.kind, 'error', 'an executed opaque shell tool must block strict restore')
     assert.match(result.text ?? '', /bash/u)
     assert.equal(await readFile(file, 'utf8'), 'edited bytes', 'strict refusal writes no file')
+
+    await whenAllRecorded()
+    const evidence = await queryIndexEvidence({
+      sessionId: agent.session.id,
+      fromTurn: 1,
+      throughTurn: 1,
+      readPage: storePageReader(join(home, 'redo', 'snapshots')),
+      signal: new AbortController().signal,
+    })
+    assert.equal(evidence.state, 'partial')
+    assert.equal(evidence.candidates, 1)
+    assert.deepEqual(evidence.opaqueTools, ['bash'])
+
+    const policy = resolveConfirmPolicy({ fileChanges: 'changed' }, evidence)
+    assert.equal(policy.mode, 'partial')
+    assert.equal(policy.allowStrictRestore, false)
+    assert.equal(policy.allowLooseRestore, true)
+    assert.deepEqual(policy.note, {
+      key: 'confirm.snapshotsPartialTools',
+      params: { count: 1 },
+      toolNames: ['bash'],
+    })
   } finally {
     await rm(home, { recursive: true, force: true })
   }

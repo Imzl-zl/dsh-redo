@@ -2,17 +2,19 @@
 
 DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
+当前交接基线见 [memory.md](memory.md)，稳定命令见 [tools.md](tools.md)。
+
 ## 当前收口任务
 
 **2026-12-15 交互位置、文件快照状态闭环、模块化架构优化（[优化方案](<docs/plans/2026-12-14-ux-and-architecture-optimization.md>) U0–U6）与 `0.3.0-rc.2` 支持已落地并通过全量与隔离真机验证**：
 
-- **U1 Host 配置与执行阶段追踪（`src/config.ts`、`src/tool-tracker.ts`）**：工具观测从 `tools/pre-execute` 迁至两版共有的 `tools/execute`（`{ prepend: true }`），被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再漏绑 `owners` 漏捕获写入；新增显式可配置的 `config.readOnlyTools`（默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可完全关闭按名豁免，`resolveConfig` 严格校验非空字符串、去重、上限 128），`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。
+- **U1 Host 配置与执行阶段追踪（`src/config.ts`、`src/tool-tracker.ts`）**：工具观测从 `tools/pre-execute` 迁至两版共有的 `tools/execute`（`{ prepend: true }`），被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再漏绑 `owners` 漏捕获写入；新增显式可配置的 `config.readOnlyTools`（当前默认 `['read', 'read_image', 'glob', 'grep', 'tool_search', 'deferred_tool_search', 'mcp_tool_search']`，后三项是 ToolSearch 的临时兼容，设 `[]` 可完全关闭按名豁免，`resolveConfig` 严格校验非空字符串、去重、上限 128），`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。宿主当前没有原生文件影响字段，插件也不自造生态级声明契约：通用声明方向依赖 DSH 上游公开契约，仍是待实施的 [0004](docs/adr/0004-declarative-tool-file-effects.md)；当前生效策略见 [0003](docs/adr/0003-tool-observation-and-read-only-policy.md)。
 - **U2 客户端唯一确认决策表与错误本地化（`src/client/confirm-policy.ts`、`src/protocol.ts`、`src/client/locales.ts`、`src/client/index-evidence.ts`）**：纯函数 `resolveConfirmPolicy(pending, evidence)` 统一驱动 7 态确认面板（`none` / `checking` / `available` / `clean` / `partial` / `unrestorable` / `unknown`）；`fileChanges === 'none'` 跳过 C2 查询（0 次 `readBytes`）；`checking` 不闪现红色文件按钮；`no-snapshot (plain / tools-without-capture)` 与 0 候选的 `swept`/`corrupt`（已修复 0 候选损坏索引保留 `integrity.kind === 'corrupt'`）隐藏必然失败的文件按钮；`partial` 仅提供「仅撤回对话」+ 宽松「仅还原已捕获文件」。`parseHostRefusal` 保留 Host 英文日志并由客户端 `localizeFailure` 按 `zh`/`en` 渲染简洁提示，未知文本原样透传。
-- **U3 能力驱动双槽位选位与统一确认面（`src/client/seat-arbitration.ts`、`src/client/chat-targets.ts`、`src/client/components.tsx`、`src/client/styles.ts`）**：通过宿主官方 `ctx.slots.inject('conversation.chat.user-actions', ...)` 的声明生命周期驱动 `SeatPresence`——宿主声明该槽（`0.3.0-rc.1`）时 `RedoUserActions` 在用户气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`（含失败/无回复轮、`aria-disabled` + `data-unavailable` + `data-action-ongoing` 悬停保持），同时 `RedoTurnTail` 返回 `null` 保证零重复；未声明该槽（`0.2.2-rc.5` 或自定义 `user` 渲染器）时 `RedoTurnTail` 自动兜底。零版本探测、零 `try/catch` 试探、零新增 `any`/双重 `unknown`。`WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 实现 O(1) 查找与流式期 0 次重渲染。删除重复的 `RedoInlinePanel`，确认（附单行目标消息摘要、Escape 取消不滚屏）、运行中占位、恢复与全部反馈统一归口到粘底可见的 `conversation.input.dock`（`RedoOperationPanel`）。
+- **U3 能力驱动双槽位选位与确认面（`src/client/seat-arbitration.ts`、`src/client/chat-targets.ts`、`src/client/components.tsx`、`src/client/styles.ts`）**：通过宿主官方 `ctx.slots.inject('conversation.chat.user-actions', ...)` 的声明生命周期驱动 `SeatPresence`——宿主声明该槽（`0.3.0-rc.1`）时 `RedoUserActions` 在用户气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`（含失败/无回复轮、`aria-disabled` + `data-unavailable` + `data-action-ongoing` 悬停保持），同时 `RedoTurnTail` 返回 `null` 保证零重复；未声明该槽（`0.2.2-rc.5` 或自定义 `user` 渲染器）时 `RedoTurnTail` 自动兜底。零版本探测、零 `try/catch` 试探、零新增 `any`/双重 `unknown`。`WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 实现 O(1) 查找与流式期 0 次重渲染。确认面板在触发按钮旁打开，无法保持锚点时回退 `conversation.input.dock`；运行中占位、原文恢复及全部反馈由 `input.dock` 的 `RedoOperationPanel` 承接。决策见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 - **U4 职责拆清（S15）**：Host 拆出 `src/config.ts`、`src/tool-tracker.ts`、`src/rewind.ts`（`src/index.ts` 1836 → 612 行，删除死状态 `agentsOf`）；Client 拆出 `src/client/confirm-policy.ts`、`src/client/chat-targets.ts`、`src/client/seat-arbitration.ts`、`src/client/visibility.ts`、`src/client/feeds.ts`、`src/client/components.tsx`、`src/client/styles.ts`（`src/client/index.tsx` 2494 → 528 行）。
 - **当前验证证据**：`0.3.0-rc.2` 根目标与隔离 `%TEMP%\dsh-redo-verify-rc5`（`0.2.2-rc.5` + Cordis `4.1.0` + React `18.3.1`）均通过全套命令（`typecheck`、`npm test` 345 项 / 344 通过 / 1 Windows symlink 跳过、`build`、`check-contract`、`check-build`）及 3 组关键变异核验；隔离 `0.3.0-rc.2` Web GUI（独立 `DSH_HOME`、随机端口、本地网关 `apifuli/gpt-6.1-sol`）实测通过加载、`user-actions` 原生图标行零重复、`read` 失败只读轮显示 `未改动文件` 且隐藏文件按钮、编辑轮 C2 显示 `可还原 1 个文件` + 严格「撤回并还原文件」删除新建文件 + 原文回填 + 刷新后保持隐藏 + `check-sessions` 53 事件 / 0 refused；性能基准 `bench-performance.mjs` 10,000 区间查询中位数 0.54 ms。`engines.dsh` 现为 `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`（根目标 `0.3.0-rc.2`）。
 
-前序基础实施入口为[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**（目标：**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支；官方气泡/时间/复制/user.before/第三方按钮全部保留）。其 UI 选位与无 `fs` 工具观测取舍已被本轮决策笔记（[implemented/2026-12-14-capability-slot-and-confirm-policy.md](<.agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md>)）修订。
+前序基础实施入口为[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**（目标：**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支；官方气泡/时间/复制/user.before/第三方按钮全部保留）。当前 UI 与工具观测取舍见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md)、[0003](docs/adr/0003-tool-observation-and-read-only-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 
 **2026-12-14 双宿主收口轮已完成**：客户端从 `conversation.chat.user-actions` / `conversation.composer.dock` 迁到两版共有的 `conversation.chat.turnTail` / `conversation.input.dock`。Step 2 的同一 tarball（`sha256 b0956b37…f055b5a`）在 `0.2.2-rc.5`（当时需 `allow-version`）与 `0.3.0-rc.1` 的隔离 profile 中完成了加载、turnTail 渲染、input.dock 确认 + C2 证据、撤回+恢复（原文回填、末尾光标、刷新后仍隐藏）与重新生成（Host 单命令、新轮一次模型请求并 completed）。随后补上“`readAttachment` 字节显式复制到自有 ArrayBuffer”并收口契约；**最终 tarball `sha256 3752a965080bc2620e2d70e37976e92b93ee5e79c226e428ea418b7409bbc8fe`** 在全新 rc.5 profile **不加 `allow-version` 豁免**直接安装成功，rc.1 装同一文件，两边 `verify-tarball check` 同 SHA、页面加载与 C2 启动行正常。最终产物与完整交互产物**不是同一份 `lib/client.js`**：只差 `draftFile` 的显式字节复制（两版同一边界，不是版本分支）；最终产物只做了安装/加载检查，未重复跑完整交互。详细证据见[验证记录](<docs/plans/verify-2026-12-14-dual-host.md>)。
 
@@ -33,11 +35,11 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 > 空会话元数据误告警已修：`warnUnassembled` 只在窗口包含真正对话事件（`user/message` / `assistant/message` / `command/run` / `turn/start`）而 Chat 节点仍为空时才告警，新建会话实测 0 error / 0 warn。
 
-> UI 选位与统一确认面已按 U1–U3 收口：`0.3.0-rc.1`（声明了 `conversation.chat.user-actions`）在用户气泡下方图标行紧贴时间与复制按钮渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`，`RedoTurnTail` 订阅 `SeatPresence` 返回 `null` 保证零重复；`0.2.2-rc.5`（未声明该槽）由 `RedoTurnTail` 自动兜底。已删除重复的 `RedoInlinePanel`，确认（含单行目标消息摘要与 7 态决策表，Escape 取消不滚屏）、运行中占位、原文恢复与全部错误/还原反馈统一归口到粘底可见的 `conversation.input.dock`（`RedoOperationPanel`）。
+> UI 选位与确认面已按 U1–U3 及 0.8.1 的锚点修订收口：`0.3.0-rc.1`（声明了 `conversation.chat.user-actions`）在用户气泡下方图标行紧贴时间与复制按钮渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`，`RedoTurnTail` 订阅 `SeatPresence` 返回 `null` 保证零重复；`0.2.2-rc.5`（未声明该槽）由 `RedoTurnTail` 自动兜底。已删除重复的 `RedoInlinePanel`；确认由 7 态决策表驱动并在触发按钮旁打开，锚点不存在或卸载时回退 `conversation.input.dock`，运行中占位、原文恢复与全部错误/还原反馈继续由 `RedoOperationPanel` 承接。
 
 > 交付口径补充：S11 的“按本次 turn 收口”落实为 `turn/end` 或 dispose（`agent/request` 钩子本身没有 signal 通道，所以那里只能靠 token/target/身份复核，已如实披露，不宣称取消可穿透到 apply）。
 
-> 语义安全口径（U1 更新）：`coverage` 出现之前写下的旧 index 仍只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读；工具观测改挂两版共有的 `tools/execute`（`{ prepend: true }`）并引入显式可配置的 `config.readOnlyTools`（默认仅含已源码核实无写盘路径的 `read` / `read_image` / `glob` / `grep`，用户可设 `[]` 完全关闭按名豁免；默认前提是 profile 未用会写盘的自定义工具覆盖这 4 个内置名）；其余一切无 `fs` 活动的工具（`bash` / `pwsh` / `run_code` / `str_replace_editor` / MCP / 未知工具）继续 fail-closed；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
+> 语义安全口径（U1 更新）：`coverage` 出现之前写下的旧 index 仍只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读；工具观测改挂两版共有的 `tools/execute`（`{ prepend: true }`），并用显式可配置的 `config.readOnlyTools` 放行已知只读工具（当前默认豁免 `read` / `read_image` / `glob` / `grep`，以及 ToolSearch 的三个临时入口名；用户可设 `[]` 完全关闭按名豁免，默认前提是 profile 未用会写盘的自定义工具覆盖这些名称）。其余工具按无 `fs` 活动即 fail-closed 处理；真正经过 DSH 文件接口的写入仍由运行期 `fs/*-intent` / `fs/observed` 捕获，MCP `readOnlyHint` 不参与判定；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
 
 ## 固定事实（无需每次重新交代）
 
@@ -73,7 +75,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
   `0.2.0-rc.1` 上 `renderFactorySlot` 和 `UserContentData` 还不存在（类型直接过不了），扩展点下界是
   `0.2.1-rc.2`。`scripts/pin-dsh-deps.mjs --target <dsh>` 现在按目标表**同时钉 cordis、React 与 @types**（表里写死的配对），
   只钉宿主类型会检查一个没人跑的 React 18 + 0.3 组合。
-- **能力驱动选位，零版本探测**：同一产物支持两目标，源码不加宿主版本判断或 `try/catch` 试探垫片。利用两版相同的 `ctx.slots.inject` 声明生命周期，宿主声明 `conversation.chat.user-actions`（`0.3.0-rc.1`）时由 `RedoUserActions` 落在用户气泡下方图标行且 `RedoTurnTail` 返回 `null`，未声明时（`0.2.2-rc.5` 或自定义渲染器）由 `RedoTurnTail` 自动兜底；确认/恢复/反馈统一落在两版共有的粘底 `conversation.input.dock`。历史范围变更见[CHANGELOG](CHANGELOG.md)，最新设计取舍见[决策笔记](<.agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md>)。
+- **能力驱动选位，零版本探测**：同一产物支持两目标，源码不加宿主版本判断或 `try/catch` 试探垫片。利用两版相同的 `ctx.slots.inject` 声明生命周期，宿主声明 `conversation.chat.user-actions`（`0.3.0-rc.1`）时由 `RedoUserActions` 落在用户气泡下方图标行且 `RedoTurnTail` 返回 `null`，未声明时（`0.2.2-rc.5` 或自定义渲染器）由 `RedoTurnTail` 自动兜底；确认面板跟随触发按钮，无锚点时回退 `conversation.input.dock`，运行状态、原文恢复和反馈继续由 `input.dock` 承接。历史范围变更见 [CHANGELOG](CHANGELOG.md)，当前设计取舍见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md)、[0003](docs/adr/0003-tool-observation-and-read-only-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 - **插件对宿主零运行时依赖**：`src` 里对 `@deepseek-ai/*` 全是 `import type`，构建产物 `lib/*.js` 里出现
   0 次。这保证不需要把宿主包打进插件，但不代表宿主 API 跨版本兼容；修改公共 API 参数或行为时，必须重新验证并收窄 `engines.dsh`。
 - 结论与接入点调研见 [docs/research/2026-10-24-edit-resend-seams.md](docs/research/2026-10-24-edit-resend-seams.md)；
@@ -224,16 +226,15 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 - **排除** 草稿里埋零宽标记：插件在 composer 序列化路径上没有挂点，标记会原样进 provider。
 - 代价（已知、可接受）：撤回时时间线会多一条 `/redo <seq>` 命令记录，替换落盘后它跟着被撤回的那段一起隐藏。
 
-## 交互（当前源码布局，2026-12-14 N5 已实施）
+## 交互（当前源码布局，2026-12-16 确认锚点修订）
 
-两版统一使用 `conversation.chat.turnTail` 与 `conversation.input.dock`；官方 renderer/复制/时间/user.before/第三方 user-actions 全部保留。**纯文本/图片payload、草稿CAS、忙态与反馈已在 S03–S05 修掉**；**重生成已在 S06 移交 Host**（`/redo <seq> retry|retry-files`，Client 不再 prompt）。
+宿主声明 `conversation.chat.user-actions` 时使用用户气泡下方动作槽，未声明或声明坍塌时由 `conversation.chat.turnTail` 兜底；确认面板跟随触发按钮，无锚点时回退 `conversation.input.dock`。官方 renderer/复制/时间/user.before/第三方 user-actions 全部保留。**纯文本/图片payload、草稿CAS、忙态与反馈已在 S03–S05 修掉**；**重生成已在 S06 移交 Host**（`/redo <seq> retry|retry-files`，Client 不再 prompt）。
 
-- **轮末动作归公共 turnTail**：插件在 `conversation.chat.turnTail` 里按 `owner.turn.turn` 从 Chat location index 取本轮所有直接用户消息（`kind: 'user'`，排除 steering/context/turn-trigger/goal 轮/无 durable id/hidden 节点），每条消息渲染一行摘要 + `重新生成` / `撤回`。0 条渲染 `null`，多条逐条列出，**不默认最后一条**，也**绝不拿 `owner.seq` 当 target**——它是 tail 的 closing seq（有已结算回答时是 assistant 消息 seq，否则是 tail 节点 seq），从来不是本条用户消息的 seq。官方气泡、时间、复制、悬停显现、`user.before` 与第三方 user-actions 一行都不动。
-- **撤回**＝立即、永久：点一下先在**输入框卡片上方的块级面板**（`conversation.input.dock`）展开确认
+- **轮末动作是兜底入口**：`conversation.chat.turnTail` 仅在 `user-actions` 未激活时，按 `owner.turn.turn` 从 Chat location index 取本轮所有直接用户消息（`kind: 'user'`，排除 steering/context/turn-trigger/goal 轮/无 durable id/hidden 节点），每条消息渲染一行摘要 + `重新生成` / `撤回`。0 条渲染 `null`，多条逐条列出，**不默认最后一条**，也**绝不拿 `owner.seq` 当 target**——它是 tail 的 closing seq（有已结算回答时是 assistant 消息 seq，否则是 tail 节点 seq），从来不是本条用户消息的 seq。官方气泡、时间、复制、悬停显现、`user.before` 与第三方 user-actions 一行都不动。
+- **撤回**＝立即、永久：点一下先在**触发按钮旁的锚定确认浮层**展开确认
   （无文件证据 `取消 / 仅撤回对话`；有改动或**无法确认**时主组 `取消 / 仅撤回对话 / 撤回并恢复文件`，
   另起一行次级入口 `仅恢复文件`，终端/exec-host 限制只说明一次，无法确认时说明「可尝试恢复」）。
-  确认**不能**塞进轮末动作行：那里要保持紧凑，且官方历史行仍受 hover 闸门影响（R9）。input dock 是真的块级容器、
-  不随轮次卸载，撤回后的内容也正好要回到输入框，因此确认、恢复与反馈都放在这里。
+  锚点不存在或打开期间卸载时回退到 `conversation.input.dock`；运行中占位、原文恢复和全部反馈留在 `input.dock`。
   确认与执行归**会话级操作状态**（`src/client/operations.ts`）：动作行只捕获目标/文字/图片/后续轮数/文件证据/
   输入框是否为空；执行期间 busy 是 Session 级唯一所有权；每个破坏性提交点都重验 target、binding 代次、
   running 与确认范围，范围变了就刷新确认而不是换一段撤掉。
@@ -471,5 +472,24 @@ cordis `4.1.0`）跑 `typecheck` → `test`。2026-12-09 已在本机用 `pin-ds
   2. 命令必须在 `whenIdle()` 之后再返回一次，保证返回时那一轮已经闭合；
   3. `planRestore` 先不写盘分类，让"恢复不了"在动盘之前就能拒绝撤回；
   4. 保留策略把活跃捕获的 digest 也当作保护集，跨会话并发不再误删。
+
+## 决策记录
+
+- 项目决策只写入 `docs/adr/`，由 `decision-notes` 维护；被取代的决定保留旧文并在新旧记录之间互链。
+- `.agents/notes/archived/` 是冻结历史，不迁移、不改写；旧状态目录不再接收新笔记。
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in this repository's GitHub Issues and use the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the five canonical triage labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
 
 

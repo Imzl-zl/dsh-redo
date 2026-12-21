@@ -124,6 +124,8 @@ export interface IndexEvidence {
   readonly integrity: RangeIntegrity
   /** Why there is no snapshot, for the two `no-snapshot` cases. */
   readonly reason?: NoSnapshotReason
+  /** Readable Turn records whose tools may have changed files without capture. */
+  readonly opaqueTools?: readonly string[]
   /** A short explanation for the user, when the state is not `available`. */
   readonly detail?: string
 }
@@ -369,6 +371,7 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
     if (failures.length > 0) return unknown(failures[0] as string)
 
     const range = combineRange(query.fromTurn, query.throughTurn, reads, boundary.read)
+    const opaqueTools = range.opaqueTools.length === 0 ? {} : { opaqueTools: range.opaqueTools }
     const candidates = new Set<string>()
     for (const snapshot of range.snapshots) {
       for (const entry of snapshot.entries) {
@@ -380,7 +383,13 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
     if (candidates.size > 0) {
       return range.integrity.kind === 'complete'
         ? { state: 'available', candidates: candidates.size, integrity: range.integrity }
-        : { state: 'partial', candidates: candidates.size, integrity: range.integrity, detail: range.integrity.detail }
+        : {
+            state: 'partial',
+            candidates: candidates.size,
+            integrity: range.integrity,
+            ...opaqueTools,
+            detail: range.integrity.detail,
+          }
     }
     // No candidates at all. That is only "no snapshot" when the records could be
     // read: a missing or corrupt index is a query that saw too little, not a span
@@ -394,6 +403,7 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
         state: 'unknown',
         candidates: 0,
         integrity: range.integrity,
+        ...opaqueTools,
         detail: range.integrity.detail,
       }
     }
@@ -402,11 +412,15 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
         state: 'unknown',
         candidates: 0,
         integrity: range.integrity,
+        ...opaqueTools,
         detail: range.integrity.detail,
       }
     }
     if (reads.some(read => read.state !== 'ok')) {
-      return unknown('part of the span has no index and the store cannot prove what it changed')
+      return {
+        ...unknown('part of the span has no index and the store cannot prove what it changed'),
+        ...opaqueTools,
+      }
     }
     const reason = noSnapshotReason(range.snapshots)
     return {
@@ -414,6 +428,7 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
       candidates: 0,
       integrity: range.integrity,
       reason,
+      ...opaqueTools,
       detail: reason === 'plain'
         ? 'no tool ran in this span, so nothing could have changed'
         : 'tools ran in this span but nothing was captured; a terminal command changes files this store cannot see',

@@ -181,6 +181,11 @@ export interface SnapshotRange {
   readonly snapshots: readonly StoredSnapshot[]
   /** Whether the span is proven complete. */
   readonly integrity: RangeIntegrity
+  /**
+   * Tools in readable Turn records whose file effects were not observed,
+   * deduplicated in Turn and first-seen order.
+   */
+  readonly opaqueTools: readonly string[]
 }
 
 /** The session-level retention boundary, persisted before an index is deleted. */
@@ -468,6 +473,7 @@ export function combineRange(
     start = boundary.boundary.retainedFromTurn
   }
   const snapshots: StoredSnapshot[] = []
+  const opaqueTools: string[] = []
   for (let turn = start; turn <= throughTurn; turn += 1) {
     const read = byTurn.get(turn)
     if (read === undefined || read.state === 'missing') {
@@ -482,8 +488,11 @@ export function combineRange(
       continue
     }
     snapshots.push(read.stored)
+    for (const name of read.stored.coverage?.opaqueTools ?? []) {
+      if (!opaqueTools.includes(name)) opaqueTools.push(name)
+    }
     const issue = turnIssue(read.stored)
     if (issue !== undefined) flag({ kind: 'unknown', detail: issue })
   }
-  return { snapshots, integrity }
+  return { snapshots, integrity, opaqueTools }
 }

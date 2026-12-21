@@ -38,6 +38,8 @@ export type ConfirmFileMode =
 export interface ConfirmNote {
   readonly key: RedoKey
   readonly params?: Record<string, unknown>
+  /** Complete tool names; the presenter derives the localized interpolation. */
+  readonly toolNames?: readonly string[]
 }
 
 /** What the confirmation panel renders for one pending action's file choices. */
@@ -64,6 +66,9 @@ export function resolveConfirmPolicy(
   pending: Pick<PendingAction, 'fileChanges'>,
   evidence: IndexEvidence | undefined,
 ): ConfirmPolicy {
+  const toolNames = evidence?.opaqueTools === undefined || evidence.opaqueTools.length === 0
+    ? undefined
+    : evidence.opaqueTools
   if (pending.fileChanges === 'none') {
     return { mode: 'none', allowStrictRestore: false, allowLooseRestore: false, note: undefined }
   }
@@ -96,7 +101,9 @@ export function resolveConfirmPolicy(
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
-      note: { key: 'confirm.snapshotsNone' },
+      note: toolNames === undefined
+        ? { key: 'confirm.snapshotsNone' }
+        : { key: 'confirm.snapshotsNoneTools', toolNames },
     }
   }
   if (evidence.state === 'partial') {
@@ -104,7 +111,13 @@ export function resolveConfirmPolicy(
       mode: 'partial',
       allowStrictRestore: false,
       allowLooseRestore: true,
-      note: { key: 'confirm.snapshotsPartial', params: { count: evidence.candidates } },
+      note: toolNames === undefined
+        ? { key: 'confirm.snapshotsPartial', params: { count: evidence.candidates } }
+        : {
+            key: 'confirm.snapshotsPartialTools',
+            params: { count: evidence.candidates },
+            toolNames,
+          },
     }
   }
   if (evidence.integrity.kind === 'swept') {
@@ -112,7 +125,9 @@ export function resolveConfirmPolicy(
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
-      note: { key: 'confirm.snapshotsSwept' },
+      note: toolNames === undefined
+        ? { key: 'confirm.snapshotsSwept' }
+        : { key: 'confirm.snapshotsSweptTools', toolNames },
     }
   }
   if (evidence.integrity.kind === 'corrupt') {
@@ -120,14 +135,18 @@ export function resolveConfirmPolicy(
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
-      note: { key: 'confirm.snapshotsCorrupt' },
+      note: toolNames === undefined
+        ? { key: 'confirm.snapshotsCorrupt' }
+        : { key: 'confirm.snapshotsCorruptTools', toolNames },
     }
   }
   return {
     mode: 'unknown',
     allowStrictRestore: true,
     allowLooseRestore: true,
-    note: { key: 'confirm.snapshotsUnknown' },
+    note: toolNames === undefined
+      ? { key: 'confirm.snapshotsUnknown' }
+      : { key: 'confirm.snapshotsUnknownTools', toolNames },
   }
 }
 

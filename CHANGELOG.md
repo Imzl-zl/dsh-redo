@@ -9,6 +9,29 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
+Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4` (one plugin version, one tarball).
+
+### Added
+
+- **Confirmation panel names tools whose file changes were not captured.**
+  `TurnCoverage.opaqueTools` now flows through `combineRange` → `queryIndexEvidence` → `resolveConfirmPolicy` into the confirmation panel, deduplicated in Turn and first-seen order. Real tool names (`pwsh`, any `mcp__<server>__<tool>`) render as compact single-line monospace chips; more than three tools or an identifier longer than 32 characters gets a keyboard-operable disclosure with the complete list. Copy only states that these tools may have changed files and that no snapshot exists; it never claims files were restored. Partial spans keep only `Restore captured files only` + conversation-only, and zero-candidate `no-snapshot`/`swept`/`corrupt` spans hide guaranteed-to-fail file buttons while still naming the readable unobserved tools.
+- **Temporary ToolSearch compatibility in `config.readOnlyTools`.**
+  `tool_search`, `deferred_tool_search`, and `mcp_tool_search` join the default read-only names so the search call itself is not reported as opaque; a deferred `mcp__…` tool that actually runs is still recorded. Set `readOnlyTools: []` to disable name-based exemptions completely. Runtime `fs/*-intent` / `fs/observed` capture and fail-closed handling for every other tool are unchanged.
+
+### Changed
+
+- **Explicit read-only names remain the current policy.**
+  ADR 0004 (tool-declared workspace file effects) is recorded as pending the DSH host exposing a native `ToolDefinition` contract; the plugin does not ship a plugin-owned `dsh-redo/tool-effects` symbol contract. Collaboration docs moved to `docs/adr/` and `docs/agents/`.
+- **Tighter confirmation copy** (`zh`/`en`): `以下工具可能改动了文件，但没有快照，无法自动还原` and `仅捕获 {count} 个文件；以下工具可能改动了文件但没有快照，无法联动撤回`.
+
+### Fixed
+
+- **Readable zero-candidate corrupt indexes keep their integrity.** `queryIndexEvidence` preserves `integrity.kind === 'corrupt'` even when no snapshot entries were found, and `swept`/`corrupt` states carry readable `opaqueTools` through to the panel instead of falling back to a generic note.
+
+Verified: full `typecheck`, `test` (358 cases, 357 pass, 1 Windows symlink skip), `build`, `check-build`, `check-contract`, and `git diff --check` pass on the final tree. Isolated `0.3.0-rc.4` Web GUI (`npx`, separate `DSH_HOME`, tarball install) end-to-end: a `pwsh` turn produced `opaqueTools: ["pwsh"]` and the confirmation panel named `pwsh` with only `Cancel` / `Retract`; a `write` + `pwsh` turn produced one captured file plus `opaqueTools: ["pwsh"]` and partial mode (`Restore captured files only` / `Cancel` / `Conversation only`, strict restore hidden).
+
 ## [0.8.3] - 2026-12-18
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4` (one plugin version, one tarball).
@@ -874,6 +897,7 @@ Initial release.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
 [Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...HEAD
+[0.9.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.0...v0.8.1

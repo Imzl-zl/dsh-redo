@@ -183,8 +183,12 @@ function mount(events) {
   let binding = { session, eventSource: source }
   let conversationSnapshot = { nodes: chatNodeStore([]) }
   let nodeScans = 0
+  const commands = { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) }
   apply({
     effect() {},
+    get(name) {
+      return name === 'remote:commands' ? commands : undefined
+    },
     // No getLocale: the seats translate through the 	 the slot hands them, so
     // a plugin that still resolved the locale itself would crash here.
     locale: { register() {} },
@@ -211,7 +215,6 @@ function mount(events) {
     },
     conversation: { createDrafts: () => [] },
     uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => conversationSnapshot }) }) },
-    remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
   })
   assert.ok(faces.has('conversation.chat.turnTail:redo-actions'), 'the Turn-tail actions seat must register')
   assert.ok(faces.has('conversation.input.dock:redo-visibility'), 'the visibility seat must register')

@@ -146,25 +146,26 @@ function setup({
   // the generation signal the commit checks compare.
   let binding = { session, eventSource: source }
   const faces = new Map()
-  let workspaceFilesSub
-  apply({
-    effect(fn, label) {
-      if (typeof label === 'string' && label.includes('workspace files')) fn?.()
+  const workspaceFiles = {
+    async readBytes(...args) {
+      calls.workspaceReads.push(args)
+      return { ok: false, error: { code: 'workspace-file/not-found', message: 'missing' } }
     },
-    inject(services, callback) {
-      if (Array.isArray(services) && services.includes('remote.workspaceFiles')) {
-        workspaceFilesSub = callback({
-          remote: {
-            workspaceFiles: {
-              async readBytes(...args) {
-                calls.workspaceReads.push(args)
-                return { ok: false, error: { code: 'workspace-file/not-found', message: 'missing' } }
-              },
-            },
-          },
-        })
-      }
-      return { dispose() { workspaceFilesSub?.() } }
+  }
+  const commands = {
+    async execute(...args) {
+      calls.order.push(`command:${String(args[1])}`)
+      calls.commands.push(args)
+      if (transport !== undefined) return transport
+      return { ok: true, value: { result } }
+    },
+  }
+  apply({
+    effect() {},
+    get(name) {
+      if (name === 'remote:workspaceFiles') return workspaceFiles
+      if (name === 'remote:commands') return commands
+      return undefined
     },
     locale: { register() {} },
     slots: {
@@ -185,14 +186,6 @@ function setup({
       scope: () => (focusable ? actx : undefined),
     },
     conversation,
-    remote: { commands: {
-      async execute(...args) {
-        calls.order.push(`command:${String(args[1])}`)
-        calls.commands.push(args)
-        if (transport !== undefined) return transport
-        return { ok: true, value: { result } }
-      },
-    } },
   })
   const row = faces.get('conversation.chat.turnTail:redo-actions')
   const panel = faces.get('conversation.input.dock:redo-panel')
@@ -649,8 +642,12 @@ test('apply drives SeatPresence purely from slots.inject lifecycle of conversati
   }
   const source = makeSource([])
   const session = { getSnapshot: () => ({ running: false }), subscribe: () => () => {} }
+  const commands = { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) }
   apply({
     effect() {},
+    get(name) {
+      return name === 'remote:commands' ? commands : undefined
+    },
     locale: { register() {} },
     slots,
     sessions: {
@@ -659,7 +656,6 @@ test('apply drives SeatPresence purely from slots.inject lifecycle of conversati
       scope: () => undefined,
     },
     conversation: { createDrafts: () => [] },
-    remote: { commands: { execute: async () => ({ ok: true, value: { result: { kind: 'success' } } }) } },
   })
 
   const tailFace = registered.get('conversation.chat.turnTail:redo-actions')

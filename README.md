@@ -6,7 +6,7 @@
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/v/dsh-redo?style=flat-square&color=CB3837" alt="npm version"></a>
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/dm/dsh-redo?style=flat-square" alt="npm downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="License: MIT"></a>
-    <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.3.0-rc.1">
+    <img src="https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.3-4D6BFE?style=flat-square" alt="DeepSeek Harness >=0.3.0-rc.3">
     <img src="https://img.shields.io/badge/platform-web-6B7280?style=flat-square" alt="Platform: web">
     <img src="https://img.shields.io/badge/plugin-cordis-8B5CF6?style=flat-square" alt="Plugin: cordis">
     <a href="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml"><img src="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -17,7 +17,7 @@
 
 ## 这是什么
 
-> **当前工作树尚未发布，双版本与全部安全边界待验证。**后续目标是**同一个插件版本、同一个安装包**兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`，不设 legacy 包或发行线。两版统一在轮末公共操作区明确选择原用户消息，确认/恢复在输入框上方；C2通过官方只读接口查询同一快照索引，执行仍严格预检。具体方案与未完成项见[实施计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)。下面安装契约与布局说明仍是当前源码状态，不能当成新方案已实现；没有真机/像素/Lexical证据。
+> **兼容性：** 同一个插件版本、同一个安装包支持 DSH `>=0.3.0-rc.3`。已在 `0.3.0-rc.3` / `0.3.0-rc.4` / `0.3.0-rc.5` 与 `0.4.0-alpha.1` 的各自依赖图上验证；后续 alpha 与正式版由 `engines.dsh` 范围直接准入，不需要因宿主更新重发插件。设计与历史见 [CHANGELOG](CHANGELOG.md) 和 ADR。
 
 DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"的入口。**dsh-redo** 把这件事补上：选中任意一条
 自己发过的消息，**当场撤回**它和它之后的所有内容（模型上下文、界面、刷新之后都是如此），然后把原文放回输入框。
@@ -49,7 +49,7 @@ DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"�
 
 ## 安装
 
-需要 DSH `0.3.0-rc.1`（精确版本，cordis `4.2.0` / React `19.3.1`），在 Web GUI 里使用。发布物已含构建好的 `lib/`，不需要自己 build。
+需要 DSH `>=0.3.0-rc.3`，在 Web GUI 里使用。已验证的依赖图：`0.3.0-rc.3` / `0.3.0-rc.4` / `0.3.0-rc.5`（cordis `4.2.1`）与 `0.4.0-alpha.1`（cordis `4.2.2-alpha.3`），React / React DOM `19.3.1`。发布物已含构建好的 `lib/`，不需要自己 build。
 
 ```sh
 dsh plugin --profile <profile> add dsh-redo
@@ -93,8 +93,9 @@ dsh plugin --profile <profile> add <本仓库绝对路径>
 
 | 项目 | 说明 |
 | --- | --- |
-| 当前声明 | `0.2.2-rc.5 || 0.3.0-rc.1`（精确 union；rc.5 = cordis `4.1.0` / React `18.3.1`，rc.1 = cordis `4.2.0` / React `19.3.1`） |
-| 验证方式 | 同一个 tarball（同一 SHA-256）分别装入两个隔离 profile，完成加载、动作选位、锚定确认与 `input.dock` 回退、撤回+恢复与重新生成 |
+| 当前声明 | `>=0.3.0-rc.3`（DSH 以 `includePrerelease: true` 求值，后续 alpha / 正式版直接准入） |
+| 已验证目标 | `0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`（cordis `4.2.1` + React `19.3.1`）；`0.4.0-alpha.1`（cordis `4.2.2-alpha.3` + React `19.3.1`） |
+| 验证方式 | 同一 tarball 在各目标的隔离依赖图中跑完 `typecheck` / `test` / `build`；每个目标由 `scripts/dsh-targets.mjs` 的图钉住，CI 矩阵按表执行 |
 | 平台 | Web GUI |
 | 扩展点 | `conversation.chat.user-actions`、`conversation.chat.turnTail`、`conversation.input.dock`、`agent/pre-step`、`agent/request`、`ctx.commands` |
 

@@ -1,7 +1,7 @@
 /**
  * Browser UI components for dsh-redo:
- * - {@link RedoUserActions}: primary native icon buttons in `conversation.chat.user-actions` (0.3.0-rc.1);
- * - {@link RedoTurnTail}: automatic fallback action rows in `conversation.chat.turnTail` (0.2.2-rc.5 or custom user renderers);
+ * - {@link RedoUserActions}: primary native icon buttons in `conversation.chat.user-actions` when declared;
+ * - {@link RedoTurnTail}: automatic fallback action rows in `conversation.chat.turnTail` (custom user renderers or hosts without that slot);
  * - {@link RedoOperationPanel}: anchored confirmation popover (falling back to `conversation.input.dock`
  *   when no trigger anchor is connected) plus sticky busy, recovery, and feedback surface;
  * - {@link RedoFeedbackView}: dismissible status/error line with localized Host refusals.
@@ -296,7 +296,7 @@ export function RedoUserActions({
 
 /**
  * Automatic fallback Turn-tail actions for hosts or themes that do not declare
- * `conversation.chat.user-actions` (`0.2.2-rc.5` or custom `user` renderers).
+ * `conversation.chat.user-actions` (custom `user` renderers, or hosts without that slot).
  *
  * Subscribes to {@link SeatPresence}: whenever `conversation.chat.user-actions`
  * is active, returns `null` so zero duplicate buttons ever appear.

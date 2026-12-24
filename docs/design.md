@@ -2,7 +2,7 @@
 
 面向要改这个插件的人。用户文档见 [README](../README.md)。
 
-> **当前状态（2026-12-15）：S01–S15、交互/快照状态闭环优化（U0–U6）与 `0.3.0-rc.2` 支持已落地并通过全量及隔离真机验证（`0.3.0-rc.2` 根目标与隔离 `0.2.2-rc.5` 依赖图均通过 345 项测试 / 344 通过 / 1 Windows symlink 跳过，隔离 `0.3.0-rc.2` Web GUI 实机通过且 `check-sessions` 0 refused）。** 一个插件版本、同一 tarball 支持 DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`，不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
+> **当前状态（2026-12-24）：** 兼容契约改为范围下界 `engines.dsh: ">=0.3.0-rc.3"`，后续 DSH alpha 与正式版由 DSH 的 `includePrerelease` 求值直接准入；根开发图是 `0.4.0-alpha.1`（cordis `4.2.2-alpha.3` / React `19.3.1`），`TARGETS` 钉住 `0.3.0-rc.3` / `rc.4` / `rc.5` 与 `0.4.0-alpha.1` 四个已验证依赖图。客户端 Remote 关联服务键改为 `ctx.get()` 的 `remote:<ns>` 优先 / `remote.<ns>` 回退（`src/client/remote-namespace.ts`），不再依赖 Cordis 的临时点号兼容层。不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
 
 ## 模块职责与已实施项（S01–S15 / U1–U4）
 
@@ -20,7 +20,8 @@
 | `src/client/visibility.ts` | `RedoVisibility`：每 conversation wrapper 单发现 observer + 每 flow 引用计数行级 observer，不扫 `document` |
 | `src/client/feeds.ts` | 每会话 `BindingWatch`（按 `retainInfo` 代次重挂）、`runningSource`、`rangeFeed`、`shadowedCommandKeys`、`hiddenTurns`、`windowEvents` |
 | `src/client/components.tsx` / `styles.ts` | `RedoUserActions`（28×28 原生图标按钮、`data-action-ongoing` 悬停保持）、`RedoTurnTail`（自动兜底）、锚定确认浮层（无锚点时回退 `input.dock`）、粘底运行/恢复/反馈 `RedoOperationPanel` |
-| `src/client/index.tsx` | Client 薄组合根（字典、样式、嵌套可选 `remote.workspaceFiles` fiber、操作状态机与草稿 CAS、三处 `slots.inject` 接线） |
+| `src/client/remote-namespace.ts` | Remote namespace lookup：`ctx.get('remote:<ns>')` 优先、`ctx.get('remote.<ns>')` 回退，覆盖 cordis `4.2.1` 与 `4.2.2+` 两种关联服务键拼写 |
+| `src/client/index.tsx` | Client 薄组合根（字典、样式、操作状态机与草稿 CAS、三处 `slots.inject` 接线、`remote:commands` / `remote:workspaceFiles` 按需读取） |
 
 完整动作、取舍与失败出口由[主计划](<plans/2026-12-13-single-plugin-dual-host.md>)维护；下面记录当前工作树实现。
 
@@ -217,8 +218,8 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
 
 浏览器半边按**能力驱动声明生命周期**选位，官方气泡、时间、复制、`user.before` 与任何第三方 user action 全部保留：
 
-- **`conversation.chat.user-actions`（主入口，`RedoUserActions`）**：通过 `wireUserActionsSeat` 监听宿主官方 `slots.inject('conversation.chat.user-actions', ...)`。在声明了该槽的宿主（`0.3.0-rc.1`）上，激活 `SeatPresence` 并在每条持久用户消息气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮（`↻ 重新生成` / `↶ 撤回`，含报错/无回复轮）。使用 `WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 做 O(1) 目标查找与 `sameTarget`/`sameComposer` 比较，流式输出期用户气泡 0 次重渲染；不可用态走原生 `aria-disabled` + `data-unavailable` + `onClick` 守卫以保留悬停提示；确认展开或运行中打 `data-action-ongoing="true"` 配合 CSS 规则保持历史悬停隐藏行可见。
-- **`conversation.chat.turnTail`（自动兜底，`RedoTurnTail`）**：订阅 `SeatPresence`——当 `user-actions` 激活时返回 `null`（零重复按钮）；在未声明 `user-actions` 的宿主（`0.2.2-rc.5` 或自定义 `user` 渲染器）或声明动态坍塌时自动接管，按 `owner.turn.turn` 从 Chat location index 取本轮直接用户消息（排除 steering/context/turn-trigger/goal/synthetic/hidden，绝不用 `owner.seq` 当 target）。
+- **`conversation.chat.user-actions`（主入口，`RedoUserActions`）**：通过 `wireUserActionsSeat` 监听宿主官方 `slots.inject('conversation.chat.user-actions', ...)`。在声明了该槽的宿主上，激活 `SeatPresence` 并在每条持久用户消息气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮（`↻ 重新生成` / `↶ 撤回`，含报错/无回复轮）。使用 `WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 做 O(1) 目标查找与 `sameTarget`/`sameComposer` 比较，流式输出期用户气泡 0 次重渲染；不可用态走原生 `aria-disabled` + `data-unavailable` + `onClick` 守卫以保留悬停提示；确认展开或运行中打 `data-action-ongoing="true"` 配合 CSS 规则保持历史悬停隐藏行可见。
+- **`conversation.chat.turnTail`（自动兜底，`RedoTurnTail`）**：订阅 `SeatPresence`——当 `user-actions` 激活时返回 `null`（零重复按钮）；在未声明 `user-actions` 的宿主或自定义 `user` 渲染器、或声明动态坍塌时自动接管，按 `owner.turn.turn` 从 Chat location index 取本轮直接用户消息（排除 steering/context/turn-trigger/goal/synthetic/hidden，绝不用 `owner.seq` 当 target）。
 - **锚定确认浮层与 `conversation.input.dock`**：正常确认在触发按钮旁打开，支持视口翻转、尺寸变化重定位、外部点击和 Escape 关闭；触发锚点不存在或卸载时回退到粘底 `input.dock` 并附单行目标消息摘要。运行中占位、原文恢复与全部错误/还原反馈仍由 `RedoOperationPanel` 承接；隐藏协调器 `RedoVisibility` 仍挂在 `input.dock`。
 
 ### 确认决策表与拒绝本地化（`src/client/confirm-policy.ts` / `src/protocol.ts`）
@@ -306,11 +307,12 @@ Host `CommandResult.text` 保持可读英文日志；`src/protocol.ts` 的 `pars
   `available` / `partial` / `no-snapshot`（区分“纯文本未改”与“跑过工具无捕获”）/ `unknown`。
   读取被拒、文件在读取中移动、预算或 deadline 用尽都是 `unknown`，**绝不是“没有快照”**。
 - 这仍然只是**索引证据**：它不证明路径身份、权限或副本字节，所以面板的措辞是“有 N 个路径有前态（提交时
-  宿主仍会严格预检）”，执行时由 Host 的 `planRestore` 决定。`remote.workspaceFiles` 走**嵌套 fiber** 注入
-  （`ctx.inject(['remote.workspaceFiles'], …)`）：浏览器端没有顶层 `workspaceFiles` 服务，而把完整路径放进
-  插件自身的 inject 列表又会因没有可选依赖语法让整个客户端永远 pending。
-- 双宿主激活（含发行 Slots/Renderer/SessionInput 组合）已在 2026-12-14 用同一 tarball 在 `0.2.2-rc.5` 与
-  `0.3.0-rc.1` 上完成交互验证，见[验证记录](<plans/verify-2026-12-14-dual-host.md>)。像素级视觉、Lexical 输入法、
+  宿主仍会严格预检）”，执行时由 Host 的 `planRestore` 决定。`workspaceFiles` / `commands` 两个 Remote namespace
+  由 `src/client/remote-namespace.ts` 在需要时通过 `ctx.get()` 读取：先 `remote:<ns>`（cordis `4.2.2+`），
+  缺失时回退 `remote.<ns>`（cordis `4.2.1`）。不把它们写进 `inject`，因为 cordis 的 inject 没有可选依赖语法，
+  且 0.4 的临时点号兼容层以后会移除，写死任一拼写都会让整条客户端 fiber 永久 pending。
+- 真实 Cordis 激活由 `test/activation.test.ts`（Host）与 `test/client-activation.test.mjs`（浏览器 bundle）覆盖；
+  历史双宿主交互验证见[验证记录](<plans/verify-2026-12-14-dual-host.md>)。像素级视觉、Lexical 输入法、
   Node 24 与 POSIX 仍未覆盖。
 
 ## 不给用户加命令

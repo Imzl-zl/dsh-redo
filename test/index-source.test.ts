@@ -125,21 +125,22 @@ test('without a store root or a file service, every page is a refusal', async ()
   assert.equal(withService.available, true)
 })
 
-test('the file service is read off the injected Remote, never as a service', () => {
+test('the file namespace is resolved across both cordis associated-key spellings', () => {
   const face: WorkspaceFilesFace = {
     async readBytes() { return { ok: true, value: { offset: 0, data: new Uint8Array(), eof: true } } },
   }
-  // Two rules, both learned inside a live host: the browser has **no**
-  // `workspaceFiles` service (asking for one throws "cannot get property … without
-  // inject"), and the Remote lives under the already-injected `remote` namespace.
-  assert.equal(workspaceFilesOf({ remote: { workspaceFiles: face } }), face)
-  assert.equal(workspaceFilesOf({ remote: {} }), undefined, 'a composition without that Remote is "absent"')
-  assert.equal(workspaceFilesOf({}), undefined)
   assert.equal(
-    workspaceFilesOf({ get: () => { throw new Error('cannot get property without inject') } }),
-    undefined,
-    'the lookup must not touch a service it did not inject',
+    workspaceFilesOf({ get: (name: string) => (name === 'remote:workspaceFiles' ? face : undefined) }),
+    face,
+    'DSH 0.4+ registers the colon key',
   )
+  assert.equal(
+    workspaceFilesOf({ get: (name: string) => (name === 'remote.workspaceFiles' ? face : undefined) }),
+    face,
+    'DSH 0.3 (cordis 4.2.1) registers the dotted key',
+  )
+  assert.equal(workspaceFilesOf({ get: () => undefined }), undefined, 'a composition without that Remote is "absent"')
+  assert.equal(workspaceFilesOf({}), undefined, 'a context without get is the same absent answer')
 })
 
 

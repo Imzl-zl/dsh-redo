@@ -7,11 +7,12 @@ on:
 
 jobs:
   # `engines.dsh` is what DSH enforces at install and profile start; the dev
-  # dependencies are the type-check target. This job keeps the two in step, using
-  # the same rule the test suite runs: `engines.dsh` names exactly the verified
-  # targets, every `@deepseek-ai/dsh*` pin sits on the root target, and cordis /
-  # React match that release's graph. A release is added by adding a row to
-  # `scripts/dsh-targets.mjs` — not by editing a range.
+  # dependencies are the type-check target. The contract is one floor range
+  # (`>=0.3.0-rc.3`) so newer alphas are admitted without a manifest edit, while
+  # `TARGETS` in `scripts/dsh-targets.mjs` lists the releases whose own graph
+  # (DSH + cordis + React) has been run. This job checks that the manifest still
+  # declares the floor, every row sits inside it, the floor and newest rows are
+  # verified, and every `@deepseek-ai/dsh*` pin sits on the newest root graph.
   contract:
     runs-on: ubuntu-latest
     steps:
@@ -21,10 +22,10 @@ jobs:
           node-version: 24
       - run: node scripts/check-contract.mjs
 
-  # The matrix comes from the target table, so the jobs below cannot list a
-  # different set of releases than the contract does. A verified target is a
-  # release blocker; a candidate runs with `continue-on-error` to earn verified
-  # status, and a failure there is a finding, not a release blocker.
+  # The matrix comes from the target table, so the jobs below run every release
+  # the contract table names. A verified target is a release blocker; a candidate
+  # runs with `continue-on-error` to earn verified status, and a failure there is
+  # a finding, not a release blocker.
   targets:
     runs-on: ubuntu-latest
     outputs:
@@ -44,9 +45,9 @@ jobs:
             process.stdout.write(`matrix=${JSON.stringify({ include })}\n`)
           ' >> "$GITHUB_OUTPUT"
 
-  # The development target IS the declared target, so this job is also the primary
-  # compatibility check: install, type-check, test and build against the one
-  # release `engines.dsh` admits.
+  # The development target is the newest verified release in the declared range,
+  # so this job is also the primary compatibility check: install, type-check,
+  # test and build against the root graph.
   build:
     runs-on: ubuntu-latest
     steps:

@@ -2,14 +2,14 @@
  * Capability-driven arbitration between `conversation.chat.user-actions` and
  * `conversation.chat.turnTail`.
  *
- * Both supported hosts (`0.2.2-rc.5` and `0.3.0-rc.1`) ship the identical
+ * Every supported host (`>=0.3.0-rc.3`) ships the identical
  * `SlotRegistry.inject(key, cb)` declaration-lifecycle mechanism:
- * - when `conversation.chat.user-actions` is declared (`0.3.0-rc.1`), `cb` runs
+ * - when `conversation.chat.user-actions` is declared, `cb` runs
  *   synchronously (or upon later declaration), registers `RedoUserActions`, and
  *   activates {@link SeatPresence}; `RedoTurnTail` subscribes and returns `null`
  *   so zero duplicate buttons appear;
- * - when `conversation.chat.user-actions` is never declared (`0.2.2-rc.5` or a
- *   custom `user` renderer without that slot) or its declaration collapses,
+ * - when `conversation.chat.user-actions` is never declared (a custom `user`
+ *   renderer without that slot, or a host that drops it) or its declaration collapses,
  *   `SeatPresence` stays/returns `false` and `RedoTurnTail` renders the fallback.
  *
  * Zero semver checks, zero `try/catch` slot probes, zero `SlotMap` merges.
@@ -35,8 +35,8 @@ export type UserActionsSeatProps<TInjected extends Record<string, unknown>> =
 /**
  * Narrow registration face for the optional `conversation.chat.user-actions` slot.
  *
- * `0.3.0-rc.1` merges `'conversation.chat.user-actions'` into `SlotMap` while
- * `0.2.2-rc.5` does not. Typing this boundary via a narrow local interface
+ * A host or custom renderer may not declare `'conversation.chat.user-actions'`.
+ * Typing this boundary via a narrow local interface
  * keeps both host type graphs compiling cleanly with zero `any` and zero double
  * `unknown` casts.
  */

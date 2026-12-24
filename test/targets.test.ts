@@ -1,36 +1,62 @@
 /**
- * The dual-target contract, as a test.
+ * The compatibility contract, as a test.
  *
  * The table is the single source for the manifest, the pins and CI, so its own
  * invariants have to be checked rather than assumed: a target added without a
- * graph, a candidate quietly promoted, or a contract that drifts from the table
- * would each be invisible until a host loaded a package nobody ran.
+ * graph, a row outside the declared floor, a root graph that is not the newest
+ * verified release, or a dev-dependency pin that drifted from that root would
+ * each be invisible until a host loaded the plugin.
  */
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import semver from 'semver'
 
 import {
-  contractFailures, expectedEngines, parseContract, pinManifest, ROOT_TARGET, TARGETS,
+  contractFailures, ENGINES_DSH, expectedEngines, FLOOR_TARGET, pinManifest, ROOT_TARGET, satisfiesContract, TARGETS,
 } from '../scripts/dsh-targets.mjs'
 
 /** The repository manifest, the thing the contract speaks about. */
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
-test('the manifest declares exactly the verified targets', () => {
+test('the manifest declares the one floor range and matches the verified table', () => {
   assert.deepEqual(contractFailures(manifest), [])
-  assert.equal(manifest.engines.dsh, expectedEngines())
-  assert.equal(
-    manifest.engines.dsh,
-    '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4',
-    'one tarball has been proved on all declared targets, so they are declarable',
-  )
+  assert.equal(manifest.engines.dsh, ENGINES_DSH)
+  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.3')
+  assert.equal(expectedEngines(), '>=0.3.0-rc.3', 'the floor is the contract; no second declaration may drift')
+  assert.equal(ROOT_TARGET, '0.4.0-alpha.1', 'the root graph is the newest verified release')
+  assert.equal(FLOOR_TARGET, '0.3.0-rc.3')
 })
 
-test('every target names its own cordis and React graph', () => {
+test('the floor admits future alphas and releases, and agrees with DSH\'s semver oracle', () => {
+  // DSH evaluates engines.dsh with semver + includePrerelease. The gate script
+  // compares a single `>=` floor itself so it can run before npm install, so
+  // every interesting boundary is checked against the real evaluator here.
+  for (const admitted of [
+    '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0',
+    '0.4.0-0', '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-beta.1', '0.4.0', '0.5.0-alpha.1', '0.10.0', '1.0.0',
+  ]) {
+    assert.equal(satisfiesContract(admitted), semver.satisfies(admitted, ENGINES_DSH, { includePrerelease: true }), admitted)
+    assert.equal(satisfiesContract(admitted), true, `${admitted} must be admitted by ${ENGINES_DSH}`)
+  }
+  for (const refused of ['0.3.0-alpha.1', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2', '0.4', 'not-a-version', '']) {
+    assert.equal(
+      satisfiesContract(refused),
+      semver.valid(refused) === null ? false : semver.satisfies(refused, ENGINES_DSH, { includePrerelease: true }),
+      refused,
+    )
+    assert.equal(satisfiesContract(refused), false, `${refused} must not be admitted by ${ENGINES_DSH}`)
+  }
+})
+
+test('every target sits inside the declared floor, and the floor is verified', () => {
+  const versions = Object.keys(TARGETS)
+  assert.ok(versions.includes(FLOOR_TARGET), 'the lowest admitted release needs its own row')
+  assert.equal(TARGETS[FLOOR_TARGET]?.status, 'verified')
   for (const [version, target] of Object.entries(TARGETS)) {
     assert.match(version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
+    assert.equal(satisfiesContract(version), true, `${version} must satisfy ${ENGINES_DSH}`)
     assert.equal(typeof target.cordis, 'string', `${version} must name a cordis`)
     assert.equal(typeof target.cordisPlugins, 'string', `${version} must name paired cordis companion plugins`)
     assert.ok(target.react === '18' || target.react === '19', `${version} must name a React major`)
@@ -38,84 +64,67 @@ test('every target names its own cordis and React graph', () => {
     assert.ok(target.status === 'verified' || target.status === 'candidate', `${version} has an unknown status`)
   }
   assert.equal(TARGETS[ROOT_TARGET]?.status, 'verified', 'the root graph must be a proven target')
+  assert.equal(Object.keys(TARGETS).sort(semver.rcompare)[0], ROOT_TARGET, 'the root graph must be the newest release')
 })
 
-test('an undeclared exact version and a range are both refused', () => {
-  for (const version of ['0.2.2-rc.4', '0.3.0-rc.99', '0.2.3-alpha.1']) {
-    const forged = { ...manifest, engines: { dsh: version } }
+test('a manifest that narrows or widens the contract is refused', () => {
+  for (const forgedRange of [
+    '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4',
+    '>=0.3.0-rc.1',
+    '^0.3.0-rc.3',
+    '',
+    1,
+    undefined,
+  ]) {
+    const forged = { ...manifest, engines: { dsh: forgedRange } }
     assert.ok(
-      contractFailures(forged).some(failure => failure.includes('verified targets')),
-      `${version} must not become declarable by editing the manifest alone`,
+      contractFailures(forged).some(failure => failure.includes('engines.dsh')),
+      `${JSON.stringify(forgedRange)} must not become declarable by editing the manifest alone`,
     )
   }
-
-  for (const range of ['>=0.2.2-rc.1 <0.3.0', '^0.3.0-rc.1', '0.3.0-rc.1 || *', '0.3.0-rc.1 || ']) {
-    assert.equal(parseContract(range).ok, false, `${range} must not be accepted as a contract`)
-  }
-})
-
-test('an exact union is the only way to declare multiple targets', () => {
-  const union = parseContract('0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4')
-  assert.equal(union.ok, true)
-  assert.deepEqual(union.ok && union.versions, ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4'])
-  // All members are verified, so this exact union is the legitimate contract.
-  const declared = { ...manifest, engines: { dsh: '0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4' } }
-  assert.deepEqual(contractFailures(declared), [])
 })
 
 test('a dev-dependency pin that drifts from the root target is reported', () => {
-  const drifted = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/dsh-fs': '0.2.2-rc.5' } }
+  const drifted = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/dsh-fs': '0.3.0-rc.3' } }
   assert.ok(contractFailures(drifted).some(failure => failure.includes('@deepseek-ai/dsh-fs')))
 
-  const wrongCordis = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis': '4.1.0' } }
+  const wrongCordis = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis': '4.2.1' } }
   assert.ok(contractFailures(wrongCordis).some(failure => failure.includes('cordis')))
 
   const wrongCordisPlugin = {
     ...manifest,
-    devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis-plugin-include': '1.1.0' },
+    devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis-plugin-include': '1.2.1' },
   }
   assert.ok(contractFailures(wrongCordisPlugin).some(failure => failure.includes('cordis-plugin-include')))
 
   const wrongReact = { ...manifest, devDependencies: { ...manifest.devDependencies, react: '19.2.0' } }
   assert.ok(contractFailures(wrongReact).some(failure => failure.includes('react')))
+
+  const wrongReactMajor = { ...manifest, devDependencies: { ...manifest.devDependencies, react: '18.3.1' } }
+  assert.ok(contractFailures(wrongReactMajor).some(failure => failure.includes('React')))
 })
 
 test('the root pin is a no-op, and it never touches the shipped contract', () => {
   const { manifest: pinned, changes } = pinManifest(manifest, ROOT_TARGET)
   assert.deepEqual(changes, [], 'the repository is already on the root graph')
   assert.deepEqual(pinned.devDependencies, manifest.devDependencies)
-  assert.deepEqual(pinned['engines'], manifest.engines, 'a local pin must not rewrite what the package claims')
+  assert.deepEqual(pinned.engines, manifest.engines, 'a local pin must not rewrite what the package claims')
 })
 
-test('the candidate pin drops the package that series never published', () => {
-  const { manifest: pinned, changes } = pinManifest(manifest, '0.2.2-rc.5')
+test('pinning the floor restores the 0.3 cordis/React graph the table names', () => {
+  const { manifest: pinned, changes } = pinManifest(manifest, FLOOR_TARGET)
   const devDependencies = pinned.devDependencies
-  assert.equal(devDependencies['@deepseek-ai/dsh-session-store'], undefined, 'rc.5 has no such release')
-  assert.ok(changes.some(line => line.includes('dsh-session-store') && line.includes('never published')))
-  assert.equal(devDependencies['@deepseek-ai/cordis'], '4.1.0')
-  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-group'], '1.1.0')
-  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-include'], '1.1.0')
-  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-loader'], '1.1.0')
-  assert.equal(devDependencies.react, '18.3.1')
-  assert.equal(devDependencies['react-dom'], '18.3.1')
-  assert.equal(devDependencies['@types/react'], '^18.0.0')
+  assert.equal(devDependencies['@deepseek-ai/cordis'], '4.2.1')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-group'], '1.2.1')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-include'], '1.2.1')
+  assert.equal(devDependencies['@deepseek-ai/cordis-plugin-loader'], '1.2.1')
+  assert.equal(devDependencies.react, '19.3.1')
+  assert.equal(devDependencies['react-dom'], '19.3.1')
   for (const [name, version] of Object.entries(devDependencies)) {
     if (!name.startsWith('@deepseek-ai/dsh')) continue
-    assert.equal(version, '0.2.2-rc.5', `${name} must move with the target`)
+    assert.equal(version, FLOOR_TARGET, `${name} must move with the target`)
   }
-  // Everything the series did publish is still there: the omission is one named
-  // package, not a quietly thinner graph.
-  assert.equal(Object.keys(devDependencies).filter(name => name.startsWith('@deepseek-ai/dsh')).length, 20)
+  assert.ok(changes.length > 0, 'moving off the root graph must report its changes')
+  assert.deepEqual(pinned.engines, manifest.engines, 'a local pin must not rewrite what the package claims')
   assert.throws(() => pinManifest(manifest, '9.9.9'), /no row in scripts\/dsh-targets\.mjs/u)
-})
-
-test('every omitted package exists in the root graph, so no row names a phantom', () => {
-  for (const [version, target] of Object.entries(TARGETS)) {
-    for (const name of target.omit ?? []) {
-      assert.ok(
-        manifest.devDependencies[name] !== undefined,
-        `${version} omits ${name}, which the root graph does not even have`,
-      )
-    }
-  }
 })

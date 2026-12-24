@@ -25,6 +25,7 @@
 import { BOOT_GLOBAL, parseBootInfo, type RedoBootInfo } from '../boot.ts'
 import { boundaryRelativePath, indexRelativePath } from '../index-format.ts'
 import type { PageOutcome, ReadPage } from './index-evidence.ts'
+import { remoteNamespaceOf } from './remote-namespace.ts'
 
 /** One byte window, as the workspace-files Remote answers it. */
 export interface WorkspaceFileBytes {
@@ -50,11 +51,11 @@ import { turnHolding, type SurfaceEventLike } from './intervals.ts'
 /**
  * The client's workspace file Remote, as far as this plugin needs it.
  *
- * The Remote lives under ctx.remote.workspaceFiles on the page (the host-side
- * workspaceFiles service is a different thing), and every call names the
- * Session whose ACL authorizes it — the same shape emote.commands.execute
- * already has. There is no client-side scopeOf: the Session id on the call is
- * the authorization handle.
+ * The namespace lives at `remote:workspaceFiles` on DSH 0.4+ (legacy
+ * `remote.workspaceFiles` on DSH 0.3; the host-side `workspaceFiles` service is a
+ * different thing), and every call names the Session whose ACL authorizes it —
+ * the same shape `remote:commands.execute` already has. There is no client-side
+ * scopeOf: the Session id on the call is the authorization handle.
  */
 export interface WorkspaceFilesFace {
   /**
@@ -74,27 +75,19 @@ export interface WorkspaceFilesFace {
 }
 
 /**
- * Read the client `workspaceFiles` service, if this composition has one.
+ * Read the client `workspaceFiles` Remote namespace, if this composition has one.
  *
- * The service is read through `ctx.get(name)` **only**. Reading it as a property
- * (`ctx.workspaceFiles`) is what a context without `inject` refuses to do — on the
- * real cordis it throws `cannot get property "workspaceFiles" without inject`,
- * which took down the retract click inside a live host even though every fake-ctx
- * test passed. `get` answers `undefined` for a service this fiber does not depend
- * on, which is the "absent" this plugin wants; a context that cannot even answer
- * `get` is treated the same way.
+ * The namespace is read through `ctx.get()` **only** (see
+ * {@link remoteNamespaceOf}), so this fiber never has to declare an associated
+ * service key whose spelling differs between supported cordis generations. `get`
+ * answers `undefined` for a service the context does not provide, which is the
+ * "absent" this plugin wants; a context that cannot answer `get` is the same.
  *
  * @param ctx - client context.
- * @returns the service, or undefined when it is absent.
+ * @returns the namespace, or undefined when it is absent.
  */
 export function workspaceFilesOf(ctx: object): WorkspaceFilesFace | undefined {
-  // The Remote namespace object is a plain value on the *injected* `remote`
-  // service (this plugin already declares `remote`), so reading one of its members
-  // is not a service read and cannot trip the inject guard. A missing member means
-  // this composition has no workspace-files Remote: the feature answers `unknown`.
-  const remote = (ctx as { remote?: { workspaceFiles?: unknown } }).remote
-  const files = remote?.workspaceFiles
-  return files === undefined || files === null ? undefined : files as WorkspaceFilesFace
+  return remoteNamespaceOf<WorkspaceFilesFace>(ctx, 'workspaceFiles')
 }
 
 /**

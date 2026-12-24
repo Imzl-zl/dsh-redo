@@ -2,15 +2,16 @@
  * dsh-redo — browser composition root.
  *
  * Wires the browser half of dsh-redo onto a single plugin bundle compatible
- * with both DSH `0.3.0-rc.1` and `0.2.2-rc.5`:
+ * with DSH `>=0.3.0-rc.3`:
  *
  * - **Capability-driven dual-slot action entry (`seat-arbitration.ts`)**:
  *   subscribes to `conversation.chat.user-actions` via the host's official
- *   `slots.inject` declaration lifecycle. On `0.3.0-rc.1` (slot declared),
+ *   `slots.inject` declaration lifecycle. When the host declares the slot,
  *   `RedoUserActions` renders native 28×28 icon buttons beside the official
- *   clock/copy icon and `RedoTurnTail` returns `null`. On `0.2.2-rc.5` (slot
- *   absent) or themes without that slot, `RedoTurnTail` automatically renders
- *   fallback action rows — zero version probing, zero duplicate buttons.
+ *   clock/copy icon and `RedoTurnTail` returns `null`. When it is absent
+ *   (custom user renderers and newer hosts that drop the slot), `RedoTurnTail`
+ *   automatically renders fallback action rows — zero version probing, zero
+ *   duplicate buttons.
  * - **Unified sticky confirmation/recovery/feedback surface (`components.tsx`)**:
  *   `RedoOperationPanel` in `conversation.input.dock` owns the 7-mode
  *   confirmation policy (`confirm-policy.ts`), running placeholder, composer
@@ -42,7 +43,7 @@ import {
 } from './components.tsx'
 import { clientSessions, createSessionFeeds, type ClientBinding } from './feeds.ts'
 import { queryIndexEvidence } from './index-evidence.ts'
-import { currentBootInfo, evidenceReadPage, turnSpan, workspaceFilesOf, type WorkspaceFilesFace } from './index-source.ts'
+import { currentBootInfo, evidenceReadPage, turnSpan, workspaceFilesOf } from './index-source.ts'
 import { countLaterTurns, turnFileChanges } from './intervals.ts'
 import { en, zh, type RedoKey } from './locales.ts'
 import {
@@ -52,10 +53,11 @@ import {
   type RecoveryContent,
 } from './operations.ts'
 import { createSeatPresence, wireUserActionsSeat } from './seat-arbitration.ts'
+import { remoteNamespaceOf } from './remote-namespace.ts'
 import { CSS } from './styles.ts'
 import { RedoVisibility, type RedoVisibilityInjected } from './visibility.ts'
 
-export const inject = ['slots', 'sessions', 'conversation', 'uiConversation', 'locale', 'remote', 'remote.commands']
+export const inject = ['slots', 'sessions', 'conversation', 'uiConversation', 'locale', 'remote']
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'redo'
@@ -89,15 +91,13 @@ interface ConversationInputFace {
   }
 }
 
-/** Command execution Remote face returning the full command handler outcome. */
+/** Command execution Remote namespace returning the full command handler outcome. */
 interface RemoteCommandsFace {
-  readonly commands: {
-    execute(
-      sessionId: SessionId,
-      line: string,
-      attachments: readonly never[],
-    ): Promise<CommandRun>
-  }
+  execute(
+    sessionId: SessionId,
+    line: string,
+    attachments: readonly never[],
+  ): Promise<CommandRun>
 }
 
 function conversationDrafts(ctx: Context): ConversationDraftsFace {
@@ -105,7 +105,9 @@ function conversationDrafts(ctx: Context): ConversationDraftsFace {
 }
 
 function remoteCommands(ctx: Context): RemoteCommandsFace {
-  return ctx.remote as unknown as RemoteCommandsFace
+  const commands = remoteNamespaceOf<RemoteCommandsFace>(ctx, 'commands')
+  if (commands === undefined) throw new Error('dsh-redo: the remote commands namespace is unavailable')
+  return commands
 }
 
 /**
@@ -123,17 +125,6 @@ export function apply(ctx: Context): void {
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'dsh-redo: styles')
-
-  // Nested optional fiber for `remote.workspaceFiles`: lets C2 index reads work
-  // when the Remote is present without blocking the plugin when absent.
-  let evidenceFiles: WorkspaceFilesFace | undefined
-  ctx.effect(() => {
-    const fiber = ctx.inject(['remote.workspaceFiles'], (sub) => {
-      evidenceFiles = workspaceFilesOf(sub)
-      return () => { evidenceFiles = undefined }
-    })
-    return () => { fiber.dispose() }
-  }, 'dsh-redo: workspace files (optional)')
 
   const feeds = createSessionFeeds(ctx)
   const operations = new Map<string, SessionOperations>()
@@ -169,7 +160,7 @@ export function apply(ctx: Context): void {
     target: SessionId,
     line: string,
   ): Promise<{ readonly verdict: CommandVerdict; readonly text: string | undefined }> => {
-    const run = await remoteCommands(ctx).commands.execute(target, line, [])
+    const run = await remoteCommands(ctx).execute(target, line, [])
     return { verdict: classifyCommandRun(run), text: commandRunText(run) }
   }
 
@@ -373,7 +364,7 @@ export function apply(ctx: Context): void {
     const controller = new AbortController()
     evidenceQueries.set(id, controller)
     const span = turnSpan(feeds.windowEvents(id), action.target)
-    const files = evidenceFiles
+    const files = workspaceFilesOf(ctx)
     const boot = currentBootInfo()
     const { readPage } = evidenceReadPage(files, id, boot)
     void queryIndexEvidence({

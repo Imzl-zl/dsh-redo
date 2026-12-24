@@ -10,6 +10,12 @@
 /** Companion cordis plugins whose patch versions move in lockstep with `@deepseek-ai/cordis`. */
 export declare const CORDIS_PLUGINS: readonly string[]
 
+/** The declared compatibility floor (`engines.dsh`). */
+export declare const ENGINES_DSH: string
+
+/** The lowest admitted release; it must stay a verified row in {@link TARGETS}. */
+export declare const FLOOR_TARGET: string
+
 /** One host target's dependency graph and verification status. */
 export interface HostTarget {
   readonly cordis: string
@@ -17,8 +23,6 @@ export interface HostTarget {
   readonly react: '18' | '19'
   readonly reactVersion: string
   readonly status: 'verified' | 'candidate'
-  /** Packages this series never published, so its graph cannot contain them. */
-  readonly omit?: readonly string[]
 }
 
 /** The table of host targets, keyed by exact DSH version. */
@@ -27,21 +31,25 @@ export declare const TARGETS: Record<string, HostTarget>
 /** The graph this repository's own dependencies were built from. */
 export declare const ROOT_TARGET: string
 
-/** The parsed contract: an exact set, or the reason it is not one. */
-export type ContractParse =
-  | { readonly ok: true, readonly versions: readonly string[] }
-  | { readonly ok: false, readonly reason: string }
-
 /**
- * Read one `engines.dsh` value as the exact set it declares.
- * @param value - the manifest's `engines.dsh`.
- * @returns the parse.
+ * Compare two exact semantic versions by semver precedence.
+ * @param left - one exact version.
+ * @param right - another exact version.
+ * @returns negative, zero, or positive, or undefined when either is invalid.
  */
-export declare function parseContract(value: unknown): ContractParse
+export declare function compareVersions(left: string, right: string): number | undefined
 
 /**
- * The contract the current table justifies.
- * @returns one exact version, or an exact union of two or more.
+ * Whether one exact DSH version is admitted by the declared floor, evaluated the
+ * way DSH evaluates `engines.dsh` (`includePrerelease`).
+ * @param version - one exact DSH version.
+ * @returns true when the version is valid and satisfies the floor.
+ */
+export declare function satisfiesContract(version: string): boolean
+
+/**
+ * The contract the manifest must declare.
+ * @returns the declared `engines.dsh`.
  */
 export declare function expectedEngines(): string
 

@@ -9,6 +9,24 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+Built and verified against DSH `>=0.3.0-rc.3` (verified graphs: `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.1`; one plugin version, one tarball).
+
+### Added
+
+- **DSH `0.4.0-alpha.1` and `0.3.0-rc.5` targets.** Root development graph moves to `0.4.0-alpha.1` (cordis `4.2.2-alpha.3`, companion `cordis-plugin-*` `1.2.2-alpha.3`, React / React DOM `19.3.1`). `TARGETS` now holds the `0.3.0-rc.3` .. `0.4.0-alpha.1` release graphs, each pinned to its exact cordis and React pair.
+- **Verified with the real DSH CLI.** The same `dsh-redo` tarball was installed into an isolated `DSH_HOME` with `@deepseek-ai/dsh@0.4.0-alpha.1`'s `dsh plugin add`, then loaded by `dsh web`: the plugin served its client bundle and `__DSH_REDO_BOOT__`, and a live text round completed send → retract (hidden turn + composer prefill, surviving refresh) → resend → regenerate through the host `remote:commands` namespace. Session logs checked clean (`0 refused`). File-snapshot restore is covered by the automated C2/index/restore tests, not by this text-only GUI run.
+
+### Changed
+
+- **Compatibility contract is now the floor range `engines.dsh: ">=0.3.0-rc.3"`.** DSH evaluates it with `includePrerelease: true`, so later alphas and releases are admitted without a manifest edit; a new host update no longer fails with the incompatibility refusal just because the exact union did not name it. `scripts/dsh-targets.mjs` still pins every verified release's dependency graph for CI, requires the floor and newest rows to be `verified`, and rejects any manifest that widens or narrows the declared floor.
+- **Client Remote namespaces no longer rely on dotted associated `inject` keys.** `src/client/remote-namespace.ts` resolves `remote:commands` / `remote:workspaceFiles` (cordis `4.2.2+`) first and falls back to `remote.commands` / `remote.workspaceFiles` (cordis `4.2.1`) through `ctx.get()`. The top-level client `inject` no longer declares `remote.commands`, and the optional `remote.workspaceFiles` fiber is gone: a cordis that drops the temporary dot-to-colon normalizer can no longer keep the plugin fiber pending or unresolved.
+
+### Fixed
+
+- **DSH `0.4.0-alpha.1` refused to load the plugin with `engines.dsh` mismatch.** The manifest's exact union ended at `0.3.0-rc.4`; the floor range admits `0.4.0-alpha.1` and future alphas.
+
 ## [0.9.0] - 2026-12-21
 
 Built and verified against DSH `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4` (one plugin version, one tarball).
@@ -896,7 +914,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.1...v0.8.2

@@ -1,6 +1,6 @@
 # 会话与文件撤回安全计划（2026-12-28）
 
-状态：**P0–P3 已实施并通过根图验证；P4 已核对宿主接口并关闭（不做）；P5–P7 为后续工作。**
+状态：**P0–P3 已实施并通过根图验证；P4 已核对宿主接口并关闭（不做）；P5 已实施索引级路径预览（提交时仍由 Host 复核磁盘）；P6–P7 为后续工作。**
 
 本文件是当前计划；已完成的历史方案在 `docs/plans/archive/`，历史验证记录在 `docs/plans/verify-*.md`，不修改其结论。当前设计见 [docs/design.md](../design.md)，相关决定见 [ADR 0005](../adr/0005-local-restore-safety-and-operation-ownership.md) 与 [ADR 0007](../adr/0007-trusted-after-state-and-conflict-restore.md)。
 
@@ -129,12 +129,13 @@
 - 最终策略：未知 Shell、MCP、自定义工具继续 fail-closed；已知文件工具只认真实 `fs` 写入证据与可信 after；`config.readOnlyTools` 显式名单为最终策略（默认仅 `read` / `read_image` / `glob` / `grep`，ToolSearch 三个临时入口名在所有支持宿主版本均不存在，已从默认名单移除；第三方工具需豁免时由用户显式配置）。不发明插件私有协议。
 - 命令卡片隐藏、会话消息遮蔽与真实命令副作用继续区分：第三方命令与失败命令按既有逻辑处理，不因关闭 P4 改变。
 
-### P5 文件级预览与用户确认（未实施）
+### P5 文件级预览与用户确认（已实施：索引级路径预览，磁盘复核仍在 Host）
 
-- 展示将还原、将删除、已恢复、存在冲突、无法确认的路径（当前只有计数与原因汇总）。
-- 明确终端、MCP、远端操作可能保留。
-- UI 证据与 Host 最终执行结论一致（本轮已让 C2 不再把无 after 的条目算作可还原）。
-- 不把查询失败显示为没有文件变化；不持久化完整 Shell 命令及敏感参数。
+- **预览分类**：`IndexEvidence.paths` 从共享的 `mergeSnapshots` 结果与 `trustedAfter` 生成，只有四种索引级结论：`restore`（可信 after 且前态是文件）、`remove`（前态为 absent，还原即删除）、`unverified`（无可信 after）、`blocked`（masked 前态或 exec-host 不可恢复写入）。C2 的候选计数仍只统计前两类；`blocked`/`unverified` 不计入可还原候选。
+- **面板展示**：确认面板在原有计数与工具名之外显示「路径预览（提交时复核）」汇总，并用原生 `<details>` 按组列出实际路径（每组最多显示 50 个，其余只报数量）；中英文文案齐全，路径过长可换行，展开区域限高滚动。
+- **诚实边界**：浏览器只读取快照索引，不读取当前工作区文件、不复制 Host 的目录身份/权限/字节判定。当前内容等于 before 的 `already`（已是恢复后状态）和既非 before 也非可信 after 的 `conflict` 仍由 Host 的 `planRestore` 在提交时决定；面板文案明确说明「已恢复不重写、冲突路径跳过；严格撤回遇到冲突拒绝整次」。完整路径级执行结果明细不在本轮范围。
+- **终端、MCP、远端与查询失败**：保留既有未捕获工具名称提示与“可能保留”说明；C2 查询失败仍为 `unknown`，不显示成没有文件改动；不持久化完整 Shell 命令及敏感参数。
+- **一致性**：预览与 Host 使用同一索引格式、合并规则与 `trustedAfter`，不把无 after 的条目算作可还原；真正提交时仍由 Host 逐路径重新分类并零写入拒绝严格冲突。
 
 ### P6 七版本真实验证（未实施）
 
@@ -150,10 +151,11 @@
 ## 五、验证证据（2026-12-28，根图 `0.4.0-rc.1`）
 
 - `npm run typecheck`：通过。
-- 全量测试（`node --test --test-timeout=60000 "test/*.test.ts" "test/*.test.mjs"`）：**391 项，390 通过，1 项 Windows symlink 跳过**（新增 2 项：恢复轮可合并的更宽撤回、应用前重新分类零写入；原恢复轮索引断言同步更新）。
+- 全量测试（`node --test --test-timeout=60000 "test/*.test.ts" "test/*.test.mjs"`）：**395 项，394 通过，1 项 Windows symlink 跳过**（P3 新增 2 项：恢复轮可合并的更宽撤回、应用前重新分类零写入；P5 新增 4 项：路径预览分组、legacy 无预览、确认策略透传、原生 disclosure 渲染）。
 - `npm run build`：通过；`node scripts/check-contract.mjs`：通过；`node scripts/check-build.mjs`：通过。
 - 本轮新增回归：`test/restore-flow.test.ts` 覆盖"撤回轮自身写入被捕获且索引 complete"、"经过撤回轮再撤回更早消息"、"预检后被改的文件导致零写入拒绝"；`test/real-loop.test.ts` 上游真实工具链用例保持通过。
 - P4 关闭核对：逐项检查宿主 `ToolDefinition` / `ToolExecution`、MCP 桥工具定义、`fs` / `sandbox` 事件与 `workspaceChanges` 服务；确认无公开文件影响接口、无安全替代。默认 `readOnlyTools` 缩为 `read` / `read_image` / `glob` / `grep`，ToolSearch 三个名称在全部支持宿主 tag 中均不存在，已从默认名单移除并更新配置默认值与接线回归测试。
+- P5 实现核对：`src/client/index-evidence.ts` 生成 `paths`，`src/client/confirm-policy.ts` 透传到 `ConfirmPolicy.paths`，`src/client/components.tsx` 渲染分组 disclosure，`src/client/locales.ts` 补齐中英文案，`src/client/styles.ts` 增加路径预览样式。
 - 未运行：七个目标图的隔离测试、真实 Web GUI 交互、真机 tarball 安装（P6 范围）。
 
 ## 六、已知限制与风险
@@ -163,4 +165,4 @@
 - after 证明依赖 `fs/observed` 与 `ctx.fs.stat` 的 version 相等；如果 provider 的 version 不稳定或读回期间文件持续变化，会保守降级为 `unknown` 并拒绝覆盖（这是期望的安全行为，不是缺陷）。
 - `maxFileBytes` 上限（默认 2 MiB）以内的文件才做摘要；超过上限的 after 记为 `large`。
 - 多轮断点只归因为"不在捕获轮次内的修改"（`chain-broken` / `conflict`）或"无法证明"（`unverified`）；不区分修改者是谁。
-- 恢复报告还没有路径级明细 UI（P5）。
+- 确认面板的路径预览只基于可读索引；当前磁盘状态（`already` / `conflict`）由 Host 在提交时判定并在结果中按计数/原因报告，不提供执行后的完整路径明细；终端、MCP 与远端改动仍可能保留。

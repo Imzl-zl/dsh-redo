@@ -71,6 +71,25 @@ test('resolveConfirmPolicy: available enables both strict and loose restore with
   })
 })
 
+test('resolveConfirmPolicy: carries the index path preview when paths were captured', () => {
+  const paths: IndexEvidence['paths'] = [
+    { path: '/work/a.txt', outcome: 'restore' },
+    { path: '/work/b.txt', outcome: 'unverified' },
+  ]
+  const evidence: IndexEvidence = {
+    state: 'available',
+    candidates: 1,
+    integrity: { kind: 'complete' },
+    paths,
+  }
+  assert.deepEqual(resolveConfirmPolicy(pending('changed'), evidence).paths, paths)
+  assert.equal(resolveConfirmPolicy(pending('changed'), {
+    state: 'available',
+    candidates: 1,
+    integrity: { kind: 'complete' },
+  }).paths, undefined)
+})
+
 test('resolveConfirmPolicy: no-snapshot(plain) resolves to clean with zero file actions', () => {
   const evidence: IndexEvidence = {
     state: 'no-snapshot',

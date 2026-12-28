@@ -135,6 +135,27 @@ export interface IndexEvidence {
   readonly opaqueTools?: readonly string[]
   /** A short explanation for the user, when the state is not `available`. */
   readonly detail?: string
+  /**
+   * Captured paths and the outcome the index alone can plan for each one.
+   *
+   * Present when readable Turn records name paths. This is still only index
+   * evidence: it does not read current workspace files, so "already restored"
+   * and "conflict" are decided by the Host at submit time.
+   */
+  readonly paths?: readonly EvidencePath[]
+}
+
+/** What the index alone says will happen to one captured path. */
+export type EvidencePathOutcome = 'restore' | 'remove' | 'unverified' | 'blocked'
+
+/** One captured path and its index-only planned outcome. */
+export interface EvidencePath {
+  /** Absolute path as the snapshot recorded it. */
+  readonly path: string
+  /** The index-only outcome: rewrite, delete, unverifiable, or unavailable. */
+  readonly outcome: EvidencePathOutcome
+  /** Why a blocked path cannot be restored. */
+  readonly reason?: 'masked' | 'exec-host'
 }
 
 /** Everything one query needs. */
@@ -306,6 +327,36 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, task: (item:
 }
 
 /**
+ * List captured paths with the outcome the index alone can justify.
+ *
+ * The browser cannot decide "already restored" or "conflict": those depend on
+ * the current file bytes and identities the Host verifies on submit. This
+ * preview therefore only reports what the merged snapshot promises: a rewrite
+ * when the pre-state is a stored file, a deletion when it is absent, or a skip
+ * when the post-state is unproven or the pre-state could not be captured.
+ *
+ * @param snapshot - the merged snapshot, or undefined when nothing was captured.
+ * @returns the preview paths, or undefined when there are none.
+ */
+function previewPaths(snapshot: StoredSnapshot | undefined): EvidencePath[] | undefined {
+  if (snapshot === undefined) return undefined
+  const paths: EvidencePath[] = []
+  for (const entry of snapshot.entries) {
+    if (entry.side.kind === 'masked') {
+      paths.push({ path: entry.path, outcome: 'blocked', reason: 'masked' })
+    } else if (trustedAfter(entry) === undefined) {
+      paths.push({ path: entry.path, outcome: 'unverified' })
+    } else {
+      paths.push({ path: entry.path, outcome: entry.side.kind === 'absent' ? 'remove' : 'restore' })
+    }
+  }
+  for (const write of snapshot.unrestorable ?? []) {
+    paths.push({ path: write.path, outcome: 'blocked', reason: 'exec-host' })
+  }
+  return paths.length === 0 ? undefined : paths
+}
+
+/**
  * Read one span's index evidence.
  *
  * Ordering matters: the boundary is read first, because it explains the Turns
@@ -381,6 +432,9 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
     const opaqueTools = range.opaqueTools.length === 0 ? {} : { opaqueTools: range.opaqueTools }
     const merged = mergeSnapshots(range.snapshots)
     const entries = merged?.entries ?? []
+    const paths = previewPaths(merged)
+    const withPaths = (evidence: IndexEvidence): IndexEvidence =>
+      paths === undefined ? evidence : { ...evidence, paths }
     // Only a path whose pre-state was captured *and* whose post-Turn state was
     // proven can be put back; an old index without `after` is readable evidence
     // but not a restore candidate.
@@ -388,9 +442,9 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
     const blocked = candidates < entries.length || (merged?.unrestorable?.length ?? 0) > 0
     if (candidates > 0) {
       if (!blocked && range.integrity.kind === 'complete') {
-        return { state: 'available', candidates, integrity: range.integrity }
+        return withPaths({ state: 'available', candidates, integrity: range.integrity })
       }
-      return {
+      return withPaths({
         state: 'partial',
         candidates,
         integrity: range.integrity,
@@ -398,30 +452,30 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
         detail: range.integrity.kind === 'complete'
           ? 'some paths have no usable pre-state or no proven post-turn state'
           : range.integrity.detail,
-      }
+      })
     }
     // No candidates at all. That is only "no snapshot" when the records could be
     // read: a missing or corrupt index is a query that saw too little, not a span
     // that has nothing.
     if (range.integrity.kind === 'swept' || range.integrity.kind === 'corrupt') {
-      return {
+      return withPaths({
         state: 'unknown',
         candidates: 0,
         integrity: range.integrity,
         ...opaqueTools,
         detail: range.integrity.detail,
-      }
+      })
     }
     if (reads.some(read => read.state !== 'ok')) {
-      return {
+      return withPaths({
         ...unknown('part of the span has no index and the store cannot prove what it changed'),
         ...opaqueTools,
-      }
+      })
     }
     const unverified = entries.some(entry => entry.side.kind !== 'masked' && trustedAfter(entry) === undefined)
     const reason = blocked ? (unverified ? 'unverified' : 'unrestorable')
       : range.integrity.kind === 'complete' ? 'plain' : 'tools-without-capture'
-    return {
+    return withPaths({
       state: 'no-snapshot',
       candidates: 0,
       integrity: range.integrity,
@@ -433,7 +487,7 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
           ? 'the captured paths have no proven post-turn state, so a restore cannot overwrite the workspace'
         : blocked ? 'the captured paths have no usable local pre-state'
           : 'file changes from a terminal command or another unobserved tool cannot be ruled out',
-    }
+    })
   } catch (error: unknown) {
     if (query.signal.aborted) return unknown('the query was cancelled')
     return unknown(`the index query failed: ${error instanceof Error ? error.message : String(error)}`)

@@ -13,7 +13,7 @@
  */
 
 import { parseHostRefusal } from '../protocol.ts'
-import type { IndexEvidence } from './index-evidence.ts'
+import type { EvidencePath, IndexEvidence } from './index-evidence.ts'
 import type { RedoKey } from './locales.ts'
 import type { OperationFailure, PendingAction } from './operations.ts'
 
@@ -51,6 +51,8 @@ export interface ConfirmPolicy {
   readonly allowLooseRestore: boolean
   /** Single file-status note to render, or undefined when none applies. */
   readonly note: ConfirmNote | undefined
+  /** Path-level preview carried from the readable index, when any paths were captured. */
+  readonly paths?: readonly EvidencePath[]
 }
 
 /** Translation function shape consumed from the slot's locale prop. */
@@ -69,53 +71,57 @@ export function resolveConfirmPolicy(
   const toolNames = evidence?.opaqueTools === undefined || evidence.opaqueTools.length === 0
     ? undefined
     : evidence.opaqueTools
+  const withPaths = (policy: ConfirmPolicy): ConfirmPolicy => {
+    const paths = evidence?.paths
+    return paths === undefined || paths.length === 0 ? policy : { ...policy, paths }
+  }
   if (pending.fileChanges === 'none') {
-    return { mode: 'none', allowStrictRestore: false, allowLooseRestore: false, note: undefined }
+    return withPaths({ mode: 'none', allowStrictRestore: false, allowLooseRestore: false, note: undefined })
   }
   if (evidence === undefined) {
-    return {
+    return withPaths({
       mode: 'checking',
       allowStrictRestore: false,
       allowLooseRestore: false,
       note: { key: 'confirm.snapshotsChecking' },
-    }
+    })
   }
   if (evidence.state === 'available') {
-    return {
+    return withPaths({
       mode: 'available',
       allowStrictRestore: true,
       allowLooseRestore: true,
       note: { key: 'confirm.snapshots', params: { count: evidence.candidates } },
-    }
+    })
   }
   if (evidence.state === 'no-snapshot') {
     if (evidence.reason === 'plain') {
-      return {
+      return withPaths({
         mode: 'clean',
         allowStrictRestore: false,
         allowLooseRestore: false,
         note: { key: 'confirm.snapshotsClean' },
-      }
+      })
     }
     if (evidence.reason === 'unverified') {
-      return {
+      return withPaths({
         mode: 'unrestorable',
         allowStrictRestore: false,
         allowLooseRestore: false,
         note: { key: 'confirm.snapshotsUnverified' },
-      }
+      })
     }
-    return {
+    return withPaths({
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
       note: toolNames === undefined
         ? { key: evidence.reason === 'unrestorable' ? 'confirm.snapshotsBlocked' : 'confirm.snapshotsNone' }
         : { key: 'confirm.snapshotsNoneTools', toolNames },
-    }
+    })
   }
   if (evidence.state === 'partial') {
-    return {
+    return withPaths({
       mode: 'partial',
       allowStrictRestore: false,
       allowLooseRestore: true,
@@ -126,36 +132,36 @@ export function resolveConfirmPolicy(
             params: { count: evidence.candidates },
             toolNames,
           },
-    }
+    })
   }
   if (evidence.integrity.kind === 'swept') {
-    return {
+    return withPaths({
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
       note: toolNames === undefined
         ? { key: 'confirm.snapshotsSwept' }
         : { key: 'confirm.snapshotsSweptTools', toolNames },
-    }
+    })
   }
   if (evidence.integrity.kind === 'corrupt') {
-    return {
+    return withPaths({
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
       note: toolNames === undefined
         ? { key: 'confirm.snapshotsCorrupt' }
         : { key: 'confirm.snapshotsCorruptTools', toolNames },
-    }
+    })
   }
-  return {
+  return withPaths({
     mode: 'unknown',
     allowStrictRestore: true,
     allowLooseRestore: true,
     note: toolNames === undefined
       ? { key: 'confirm.snapshotsUnknown' }
       : { key: 'confirm.snapshotsUnknownTools', toolNames },
-  }
+  })
 }
 
 /**

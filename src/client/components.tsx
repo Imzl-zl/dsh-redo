@@ -33,6 +33,15 @@ export type OperationMode = 'retract' | 'retract-restore' | 'retry' | 'retry-res
 const MAX_INLINE_TOOL_NAMES = 3
 /** Longer identifiers stay on one line and expose their full value through the disclosure. */
 const MAX_INLINE_TOOL_CHARS = 32
+/** Path-preview groups in display order. */
+const PATH_GROUPS = [
+  { outcome: 'restore', label: 'confirm.pathsRestore' },
+  { outcome: 'remove', label: 'confirm.pathsRemove' },
+  { outcome: 'unverified', label: 'confirm.pathsUnverified' },
+  { outcome: 'blocked', label: 'confirm.pathsBlocked' },
+] as const
+/** Most path rows rendered per group; the group count still covers every path. */
+const MAX_PREVIEW_PATHS = 50
 
 /** A file restore either reports its counts or says why nothing happened. */
 export type RestoreOutcome = ({ readonly ok: true } & RestoreCounts & { readonly detail?: string }) | OperationFailure
@@ -473,6 +482,21 @@ function RedoConfirmBody({
   const fileNote = policy.note === undefined
     ? undefined
     : t(policy.note.key, policy.note.params)
+  const previewPaths = policy.paths ?? []
+  const pathCountsOf = (outcome: (typeof PATH_GROUPS)[number]['outcome']): number =>
+    previewPaths.filter(item => item.outcome === outcome).length
+  const pathCounts = {
+    restore: pathCountsOf('restore'),
+    remove: pathCountsOf('remove'),
+    unverified: pathCountsOf('unverified'),
+    blocked: pathCountsOf('blocked'),
+  }
+  const pathGroups = PATH_GROUPS
+    .map(group => ({
+      key: group.label,
+      paths: previewPaths.filter(item => item.outcome === group.outcome).map(item => item.path),
+    }))
+    .filter(group => group.paths.length > 0)
   const prefix = (index: number): string =>
     inlineMeta ? (index === 0 ? '· ' : ' · ') : (index === 0 ? '' : ' · ')
   return (
@@ -525,6 +549,38 @@ function RedoConfirmBody({
                 </details>
               )
               : null}
+          </div>
+        )}
+      {previewPaths.length === 0
+        ? null
+        : (
+          <div className="dsh-redo-path-block">
+            <div className="dsh-redo-panel-meta">
+              {t('confirm.pathsSummary', pathCounts)}
+            </div>
+            <details className="dsh-redo-path-details">
+              <summary>{t('confirm.showPaths', { count: previewPaths.length })}</summary>
+              <div className="dsh-redo-path-groups">
+                {pathGroups.map(group => {
+                  const shown = group.paths.slice(0, MAX_PREVIEW_PATHS)
+                  const omitted = group.paths.length - shown.length
+                  return (
+                    <div key={group.key} className="dsh-redo-path-group">
+                      <div className="dsh-redo-path-group-title">{t(group.key, { count: group.paths.length })}</div>
+                      <div className="dsh-redo-path-list">
+                        {shown.map((path, index) => (
+                          <code key={`${String(index)}:${path}`} className="dsh-redo-path" title={path}>{path}</code>
+                        ))}
+                        {omitted > 0
+                          ? <span className="dsh-redo-path-more">{t('confirm.morePaths', { count: omitted })}</span>
+                          : null}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              <p className="dsh-redo-path-review">{t('confirm.pathsReview')}</p>
+            </details>
           </div>
         )}
       {quote === undefined
@@ -620,7 +676,7 @@ function RedoConfirmPopover({
 
   useLayoutEffect(() => {
     reposition()
-  }, [reposition, pending, policy.mode, policy.note?.toolNames?.length ?? 0, metaParts.length])
+  }, [reposition, pending, policy.mode, policy.note?.toolNames?.length ?? 0, policy.paths?.length ?? 0, metaParts.length])
 
   useEffect(() => {
     const el = popoverRef.current

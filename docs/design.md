@@ -261,6 +261,7 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
   可读索引里有未捕获工具时同时列出名称；
 - `unknown`（C2 不可用/ACL/预算/缺索引）：提示提交时校验，保留全部操作按钮交由 Host 唯一严格预检裁决；
   已读到的索引若含未捕获工具，仍列出这些名称。
+- **路径预览**（`IndexEvidence.paths` → `ConfirmPolicy.paths`）：可读索引按路径给出四种索引级结论——`restore`（可信 after 且前态为文件）、`remove`（前态 absent，还原即删除）、`unverified`（无可信 after）、`blocked`（masked 前态或 exec-host）。面板以「路径预览（提交时复核）」汇总并用原生 `<details>` 展示分组路径，每组渲染上限 50 条；同时明确当前磁盘的 `already` / `conflict` 仍由 Host 的 `planRestore` 在提交时决定（已恢复不重写、冲突跳过，严格撤回遇冲突拒绝整次）。浏览器不读取当前工作区文件、不复制 Host 的目录身份/权限/字节校验，因此不会给出会与 Host 结论漂移的“已恢复/冲突”预演。
 
 Host `CommandResult.text` 保持可读英文日志；`src/protocol.ts` 的 `parseHostRefusal` 识别本插件发出的拒绝文本并由 `localizeFailure` 按 `zh`/`en` 渲染简洁提示，未知文本原样透传。
 
@@ -332,7 +333,8 @@ Host `CommandResult.text` 保持可读英文日志；`src/protocol.ts` 的 `pars
   `available` / `partial` / `no-snapshot`（区分“纯文本未改”与“跑过工具无捕获”）/ `unknown`。
   读取被拒、文件在读取中移动、预算或 deadline 用尽都是 `unknown`，**绝不是“没有快照”**。
 - 这仍然只是**索引证据**：它不证明路径身份、权限或副本字节，所以面板的措辞是“有 N 个路径有前态（提交时
-  宿主仍会严格预检）”，执行时由 Host 的 `planRestore` 决定。`workspaceFiles` / `commands` 两个 Remote namespace
+  宿主仍会严格预检）”，执行时由 Host 的 `planRestore` 决定。面板另按可读索引展示路径预览（还原/删除/无法确认/
+  无法还原分组），不读取当前文件，也不预演 `already` / `conflict`；执行时仍由 Host 重新分类。`workspaceFiles` / `commands` 两个 Remote namespace
   由 `src/client/remote-namespace.ts` 在需要时通过 `ctx.get()` 读取：先 `remote:<ns>`（cordis `4.2.2+`），
   缺失时回退 `remote.<ns>`（cordis `4.2.1`）。不把它们写进 `inject`，因为 cordis 的 inject 没有可选依赖语法，
   且 0.4 的临时点号兼容层以后会移除，写死任一拼写都会让整条客户端 fiber 永久 pending。

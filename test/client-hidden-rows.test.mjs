@@ -984,6 +984,52 @@ test('checking state does not flash red file buttons before C2 evidence arrives'
   await harness.unmount()
 })
 
+test('the confirmation panel shows index-derived path previews behind a disclosure', options, async () => {
+  const target = flow([2, 11])
+  const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'changed' })
+
+  await press(target, actionButton(target, 'action.retract'))
+  await harness.update({
+    evidence: {
+      state: 'partial',
+      candidates: 2,
+      integrity: { kind: 'unknown', detail: 'turn 2 ran bash' },
+      detail: 'turn 2 ran bash',
+      paths: [
+        { path: '/work/keep.txt', outcome: 'restore' },
+        { path: '/work/created.txt', outcome: 'remove' },
+        { path: '/work/legacy.txt', outcome: 'unverified' },
+        { path: '/remote/app.txt', outcome: 'blocked', reason: 'exec-host' },
+      ],
+    },
+  })
+
+  assert.equal(
+    target.document.querySelector('.dsh-redo-path-block .dsh-redo-panel-meta')?.textContent,
+    'confirm.pathsSummary(restore=1,remove=1,unverified=1,blocked=1)',
+  )
+  const details = target.document.querySelector('.dsh-redo-path-details')
+  assert.ok(details !== null)
+  assert.equal(details.querySelector('summary')?.textContent, 'confirm.showPaths(count=4)')
+  assert.deepEqual(
+    [...details.querySelectorAll('.dsh-redo-path-group-title')].map(node => node.textContent),
+    [
+      'confirm.pathsRestore(count=1)',
+      'confirm.pathsRemove(count=1)',
+      'confirm.pathsUnverified(count=1)',
+      'confirm.pathsBlocked(count=1)',
+    ],
+  )
+  assert.deepEqual(
+    [...details.querySelectorAll('.dsh-redo-path')].map(node => node.textContent),
+    ['/work/keep.txt', '/work/created.txt', '/work/legacy.txt', '/remote/app.txt'],
+  )
+  assert.equal(details.querySelector('.dsh-redo-path-review')?.textContent, 'confirm.pathsReview')
+  assert.equal(details.open, false, 'the full path list stays behind the native disclosure')
+
+  await harness.unmount()
+})
+
 test('unknown C2 evidence keeps restore buttons for submit-time Host verification', options, async () => {
   const target = flow([2, 11])
   const harness = await actionHarness(target, { laterTurns: () => 1, fileChanges: () => 'unknown' })

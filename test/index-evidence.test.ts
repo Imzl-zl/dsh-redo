@@ -125,6 +125,57 @@ test('a complete span with captured paths is available, and counts distinct path
   assert.deepEqual(evidence.integrity, { kind: 'complete' })
 })
 
+test('the path preview groups captured paths by what the index alone can promise', async () => {
+  const session = 'session-1'
+  const file = (content: string) => ({ kind: 'file' as const, digest: digestOf(content), size: 1, binary: false })
+  const snapshot: StoredSnapshot = {
+    sessionId: session,
+    turn: 1,
+    entries: [
+      { path: '/work/keep.txt', at: 1, side: file('keep-before'), after: file('keep-after') },
+      { path: '/work/created.txt', at: 1, side: { kind: 'absent' }, after: file('created') },
+      { path: '/work/legacy.txt', at: 1, side: file('legacy') },
+      { path: '/work/chain.txt', at: 1, side: file('chain-before'), after: { kind: 'unknown', reason: 'chain-broken' } },
+      { path: '/work/large.txt', at: 1, side: { kind: 'masked', reason: 'large' } },
+    ],
+    unrestorable: [{ path: '/remote/app.txt', reason: 'exec-host' }],
+    coverage: OBSERVED,
+  }
+  const evidence = await query(store(session, [snapshot]))
+  assert.equal(evidence.state, 'partial')
+  assert.equal(evidence.candidates, 2)
+  assert.deepEqual(evidence.paths, [
+    { path: '/work/keep.txt', outcome: 'restore' },
+    { path: '/work/created.txt', outcome: 'remove' },
+    { path: '/work/legacy.txt', outcome: 'unverified' },
+    { path: '/work/chain.txt', outcome: 'unverified' },
+    { path: '/work/large.txt', outcome: 'blocked', reason: 'masked' },
+    { path: '/remote/app.txt', outcome: 'blocked', reason: 'exec-host' },
+  ])
+})
+
+test('a legacy capture previews its paths as unverified, while a plain Turn has none', async () => {
+  const legacy: StoredSnapshot = {
+    sessionId: 'session-1',
+    turn: 1,
+    entries: [{
+      path: '/work/legacy.txt',
+      side: { kind: 'file', digest: digestOf('before'), size: 1, binary: false },
+      at: 1,
+    }],
+    coverage: OBSERVED,
+  }
+  const unverified = await query(store('session-1', [legacy]))
+  assert.equal(unverified.state, 'no-snapshot')
+  assert.equal(unverified.reason, 'unverified')
+  assert.deepEqual(unverified.paths, [{ path: '/work/legacy.txt', outcome: 'unverified' }])
+
+  const plain = await query(store('session-1', [record('session-1', 1, undefined)]))
+  assert.equal(plain.state, 'no-snapshot')
+  assert.equal(plain.reason, 'plain')
+  assert.equal(plain.paths, undefined)
+})
+
 test('a legacy index without a proven post-turn state is not a restore candidate', async () => {
   const legacy: StoredSnapshot = {
     sessionId: 'session-1',

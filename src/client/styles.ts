@@ -138,6 +138,33 @@ export const CSS = `
   outline-offset: 2px;
 }
 .dsh-redo-tool-details[open] > summary { margin-bottom: 4px; }
+.dsh-redo-path-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsh-redo-path-details { min-width: 0; }
+.dsh-redo-path-details > summary {
+  cursor: pointer; color: var(--dsw-alias-label-secondary); width: fit-content;
+  border-radius: var(--dsw-radius-sm);
+}
+.dsh-redo-path-details > summary:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-focus-primary, var(--dsw-alias-interactive-bg-hover));
+  outline-offset: 2px;
+}
+.dsh-redo-path-details[open] > summary { margin-bottom: 4px; }
+.dsh-redo-path-groups {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  max-height: 180px; overflow: auto;
+}
+.dsh-redo-path-group { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dsh-redo-path-group-title { color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; }
+.dsh-redo-path-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dsh-redo-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+}
+.dsh-redo-path-more, .dsh-redo-path-review {
+  margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px;
+  overflow-wrap: anywhere;
+}
 .dsh-redo-panel-quote {
   margin: 0; padding-left: 8px; border-left: 2px solid var(--dsw-alias-border-l2);
   color: var(--dsw-alias-label-tertiary); min-width: 0;

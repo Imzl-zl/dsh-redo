@@ -9,6 +9,10 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
+Built and verified against DSH `>=0.3.0-rc.3` (verified graphs: `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, `0.4.0-rc.1`; one plugin version, one tarball).
+
 ### Added
 
 - **DSH `0.4.0-alpha.2`, `alpha.3`, and `rc.1` targets.** The root development graph moves to `0.4.0-rc.1` (Cordis `4.3.0`, companion Cordis plugins `1.3.0`, React / React DOM `19.3.1`). The target table also pins `alpha.2` and `alpha.3` to Cordis `4.2.2-alpha.4` and companion plugins `1.2.2-alpha.4`.
@@ -937,7 +941,8 @@ Initial release.
   empty `system/message` as the replacement so it never projects to a model message.
 - Inline confirmation before a mid-conversation rewrite, with the number of turns it drops.
 
-[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Imzl-zl/dsh-redo/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/Imzl-zl/dsh-redo/compare/v0.8.2...v0.8.3

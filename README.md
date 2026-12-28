@@ -102,7 +102,7 @@ dsh plugin --profile <profile> add <本仓库绝对路径>
 | --- | --- |
 | 当前声明 | `>=0.3.0-rc.3`（DSH 以 `includePrerelease: true` 求值，后续 alpha / 正式版直接准入） |
 | 已验证目标 | `0.3.0-rc.3` / `rc.4` / `rc.5`（Cordis `4.2.1` + companion `1.2.1`）；`0.4.0-alpha.1`（`4.2.2-alpha.3` + `1.2.2-alpha.3`）、`alpha.2` / `alpha.3`（`4.2.2-alpha.4` + `1.2.2-alpha.4`）、`rc.1`（`4.3.0` + `1.3.0`）；React `19.3.1` |
-| 验证方式 | 每个目标在全新隔离依赖图运行 `typecheck` / 395 项测试 / `build` / `check-build`；七个目标还各以独立的 `npx @deepseek-ai/dsh@<version>` 进程、隔离 `DSH_HOME` 和同一 tarball 完成安装、SHA 校验、profile 合成，并实际启动 Web 进程确认页面注入（2026-12-28）；尚未逐版跑真实浏览器 GUI 交互 |
+| 验证方式 | 每个目标在全新隔离依赖图运行 `typecheck` / 395 项测试 / `build` / `check-build`；七个目标还各以独立的 `npx @deepseek-ai/dsh@<version>` 进程、隔离 `DSH_HOME` 和同一 tarball 完成安装、SHA 校验、profile 合成，并实际启动 Web 进程确认页面注入（2026-12-28）。`0.4.0-rc.1` 另在隔离 npx Web 进程用真实 Chrome 完成发送/撤回/重新生成/刷新/文件恢复/冲突拒绝/Shell 提示/只读轮与冷读；其余六版本尚未逐版跑浏览器 GUI 交互 |
 | 平台 | Web GUI |
 | 扩展点 | `conversation.chat.user-actions`、`conversation.chat.turnTail`、`conversation.input.dock`、`agent/pre-step`、`agent/request`、`ctx.commands` |
 

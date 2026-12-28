@@ -1,6 +1,6 @@
 # 会话与文件撤回安全计划（2026-12-28）
 
-状态：**P0–P3 已实施并通过根图验证；P4 已核对宿主接口并关闭（不做）；P5 已实施索引级路径预览（提交时仍由 Host 复核磁盘）；P6 自动化与 npx 启动冒烟已通过（真实浏览器 GUI 交互待完成）；P7 发布收口待明确要求。**
+状态：**P0–P3 已实施并通过根图验证；P4 已核对宿主接口并关闭（不做）；P5 已实施索引级路径预览（提交时仍由 Host 复核磁盘）；P6 七目标自动化与 npx 启动冒烟已通过，`0.4.0-rc.1` 真实浏览器核心交互已通过（其余六版本浏览器交互未跑）；P7 发布收口待明确要求。**
 
 本文件是当前计划；已完成的历史方案在 `docs/plans/archive/`，历史验证记录在 `docs/plans/verify-*.md`，不修改其结论。当前设计见 [docs/design.md](../design.md)，相关决定见 [ADR 0005](../adr/0005-local-restore-safety-and-operation-ownership.md) 与 [ADR 0007](../adr/0007-trusted-after-state-and-conflict-restore.md)。
 
@@ -137,11 +137,20 @@
 - **终端、MCP、远端与查询失败**：保留既有未捕获工具名称提示与“可能保留”说明；C2 查询失败仍为 `unknown`，不显示成没有文件改动；不持久化完整 Shell 命令及敏感参数。
 - **一致性**：预览与 Host 使用同一索引格式、合并规则与 `trustedAfter`，不把无 after 的条目算作可还原；真正提交时仍由 Host 逐路径重新分类并零写入拒绝严格冲突。
 
-### P6 七版本真实验证（自动化与 npx 启动冒烟已完成；浏览器交互待完成）
+### P6 七版本真实验证（七目标自动化/npx 冒烟通过；`0.4.0-rc.1` 真机浏览器核心交互通过）
 
 - **七个隔离依赖图通过**（2026-12-28，提交 `2c10702`）：`0.3.0-rc.3` / `rc.4` / `rc.5`、`0.4.0-alpha.1` / `alpha.2` / `alpha.3`、`0.4.0-rc.1` 各自在全新临时目录按目标钉依赖、删除继承 lockfile 后 `npm install`，并通过 `typecheck`、**395 项测试（394 通过 / 1 项 Windows symlink 跳过）**、`build` 与 `check-build`。
 - **同一 tarball 的 npx 宿主冒烟通过**：`dsh-redo-0.10.0.tgz`（SHA-256 `c0874d461f2f8dc9fdacb225bc8ae1cb82368d073437c4b91a76df32b3b268db`，90,071 bytes）在七个目标各自的独立 `DSH_HOME` 与独立 `npx --yes @deepseek-ai/dsh@<version>` 进程中安装到 `web` profile；`verify-tarball` marker 核对同一 digest、`--dump-config` 包含 `dsh-redo`；实际启动 Web 进程后 GET 返回 HTTP 200，HTML 含 `__DSH_REDO_BOOT__` 与 `dsh-redo`。未使用 `allow-version` 豁免；每个进程树已终止。
-- **仍未完成（真实浏览器交互）**：未逐版在真实 GUI 中操作消息撤回、重新生成、刷新保持、只读轮、文件编辑、新建文件、手工冲突、Shell 风险提示、混合工具、取消失败或 Session 冷读；未配置模型 / 网关，没有发起模型请求。原计划中的真机交互清单保留为后续工作，不能以本次安装/启动冒烟替代。
+- **`0.4.0-rc.1` 真实浏览器交互通过**：同一隔离 tarball 和随机端口 npx Web 进程，经本地非官方 `magpie` 网关（`http://127.0.0.1:3425/v1`，实际请求使用 `token-sensenova/deepseek-flash`，推理 `max`；覆盖层另配置大肥鱼与福利站），在 Chrome 独立上下文完成：
+  - 发送 → 模型回复 → 撤回（纯文本紧凑确认）→ 原文回填、焦点/光标末尾 → 刷新后仍隐藏；
+  - 无文件轮“重新生成”不弹确认、新轮仅一个回答；
+  - 新建文件 + 编辑文件：确认面板显示 C2 计数与 P5 路径预览（`删除 1` / `还原 1`，展开分别列出真实路径），严格“撤回并还原文件”分别删除新建文件、把 `AFTER-EDIT` 还原为 `BEFORE-EDIT`；
+  - 手工冲突：索引预览仍显示 `还原 1`，提交时 Host 拒绝并给出零写入/对话未改动本地化告警，文件保持手工内容且不新开 turn；
+  - Shell-only：索引 `opaqueTools: ["pwsh"]`、无条目；确认框列 `pwsh` 并说明无法自动还原，撤回后文件保留；
+  - 只读轮：确认框“未改动文件”，无文件恢复按钮；
+  - 最终刷新保持隐藏，`check-sessions.mjs` 冷读 135 事件 / 0 refused，页面自身控制台无 error/warn。
+- **旧锁运维注意**：复用被强停过的隔离 `DSH_HOME` 前必须处理残留 `writer.lock`（先用 `scripts/store-writer.mjs status` 核对属主 pid 已死，再 `unlock --token … --yes`）。否则插件按设计降级 reader、无快照/恢复入口；本轮第一次尝试即观察到该降级，清锁重启后文件验证才在 writer 实例完成。
+- **仍未完成（其他版本与组合）**：其余六个版本未逐版跑浏览器 GUI；本轮未覆盖混合工具（同轮文件 + Shell）、独立“仅还原文件”、`重新生成并恢复文件`、多轮文件合并链、图片附件、取消失败路径与草稿冲突保护。大肥鱼/福利站模型只在隔离覆盖层中配置，未实际切换请求。不能以安装/启动冒烟或单版本交互替代剩余矩阵。
 - 详细证据见[验证记录](<verify-2026-12-28-p6.md>)。
 
 ### P7 最终文档和发布收口（进行中：本轮已更新当前计划、memory、AGENTS 与 ADR；发布仍待明确要求）
@@ -157,7 +166,7 @@
 - 本轮新增回归：`test/restore-flow.test.ts` 覆盖"撤回轮自身写入被捕获且索引 complete"、"经过撤回轮再撤回更早消息"、"预检后被改的文件导致零写入拒绝"；`test/real-loop.test.ts` 上游真实工具链用例保持通过。
 - P4 关闭核对：逐项检查宿主 `ToolDefinition` / `ToolExecution`、MCP 桥工具定义、`fs` / `sandbox` 事件与 `workspaceChanges` 服务；确认无公开文件影响接口、无安全替代。默认 `readOnlyTools` 缩为 `read` / `read_image` / `glob` / `grep`，ToolSearch 三个名称在全部支持宿主 tag 中均不存在，已从默认名单移除并更新配置默认值与接线回归测试。
 - P5 实现核对：`src/client/index-evidence.ts` 生成 `paths`，`src/client/confirm-policy.ts` 透传到 `ConfirmPolicy.paths`，`src/client/components.tsx` 渲染分组 disclosure，`src/client/locales.ts` 补齐中英文案，`src/client/styles.ts` 增加路径预览样式。
-- P6 已补跑：七个目标的全新隔离依赖图（均通过 typecheck、395 项测试、build、check-build）与七个独立 npx 宿主进程的 web profile 安装 / SHA 校验 / dump-config / Web 启动页面注入冒烟均通过；真实浏览器 GUI 交互仍未运行（详见[P6 验证记录](<verify-2026-12-28-p6.md>)）。
+- P6 已补跑：七个目标的全新隔离依赖图（均通过 typecheck、395 项测试、build、check-build）与七个独立 npx 宿主进程的 web profile 安装 / SHA 校验 / dump-config / Web 启动页面注入冒烟均通过；`0.4.0-rc.1` 另完成真实浏览器核心流程（发送/撤回/刷新/重新生成/新建与编辑文件恢复/手工冲突拒绝/Shell 提示/只读轮/冷读 0 refused），旧残留锁清理后重新验证（详见[P6 验证记录](<verify-2026-12-28-p6.md>)）。
 
 ## 六、已知限制与风险
 

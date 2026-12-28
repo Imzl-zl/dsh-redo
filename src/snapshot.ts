@@ -146,7 +146,7 @@ export async function capturePath(
     const stat = await handle.stat()
     if (!stat.isFile()) return { ok: false, reason: 'irregular' }
     const limit = config.maxBytes + 1
-    // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+    // Note: docs/adr/0001-performance-without-semantic-loss.md
     // Size is only an allocation hint: EOF and the extra byte decide the result.
     let probe = Buffer.allocUnsafe(Math.min(stat.size + 1, limit))
     let length = 0
@@ -195,6 +195,69 @@ export class CopyIntegrityError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'CopyIntegrityError'
+  }
+}
+
+/** The content identity of one file read back through a single handle. */
+export interface FileDigest {
+  readonly digest: string
+  readonly size: number
+  readonly binary: boolean
+}
+
+/** Outcome of reading a file back to prove what it holds now. */
+export type DigestOutcome =
+  | { readonly ok: true; readonly digest: FileDigest }
+  /** The file is past the copy cap, or did not hold still while it was read. */
+  | { readonly ok: false; readonly reason: 'large' | 'unstable' }
+
+/**
+ * Hash one regular file through a single handle, bounded by `maxBytes`.
+ *
+ * The handle is stat-ed before and after the read: a file that grew, shrank, or
+ * was replaced while it was being hashed is reported as unstable instead of
+ * yielding a digest of bytes that never existed together. The digest is of the
+ * bytes only; binding it to a provider's version token is the caller's job.
+ *
+ * @param absolute - absolute path to read.
+ * @param maxBytes - inclusive size cap.
+ * @returns the digest, or why it could not be proven.
+ * @throws when the path cannot be opened for a reason other than absence.
+ */
+export async function digestFile(absolute: string, maxBytes: number): Promise<DigestOutcome> {
+  let handle
+  try {
+    handle = await open(absolute, 'r')
+  } catch (error: unknown) {
+    if (isMissing(error)) return { ok: false, reason: 'unstable' }
+    throw error
+  }
+  try {
+    const before = await handle.stat()
+    if (!before.isFile() || before.nlink !== 1) return { ok: false, reason: 'unstable' }
+    if (before.size > maxBytes) return { ok: false, reason: 'large' }
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(Math.min(Math.max(before.size, 1), 64 * 1024))
+    let offset = 0
+    let binary = false
+    while (offset < before.size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, before.size - offset), offset)
+      if (bytesRead === 0) return { ok: false, reason: 'unstable' }
+      if (offset < BINARY_PROBE_BYTES) {
+        const probe = buffer.subarray(0, Math.min(bytesRead, BINARY_PROBE_BYTES - offset))
+        if (probe.includes(0)) binary = true
+      }
+      hash.update(buffer.subarray(0, bytesRead))
+      offset += bytesRead
+    }
+    const after = await handle.stat()
+    if (after.dev !== before.dev || after.ino !== before.ino || after.nlink !== 1
+      || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
+      return { ok: false, reason: 'unstable' }
+    }
+    return { ok: true, digest: { digest: hash.digest('hex'), size: before.size, binary } }
+  } finally {
+    await handle.close()
   }
 }
 

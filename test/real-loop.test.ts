@@ -39,6 +39,7 @@ import {
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import {
   mountAgentLoopTestDependencies, mountAgentLoopTestHarness,
@@ -47,9 +48,10 @@ import {
 import { apply } from '../src/index.ts'
 import { resolveConfirmPolicy } from '../src/client/confirm-policy.ts'
 import { queryIndexEvidence, type ReadPage } from '../src/client/index-evidence.ts'
-import { RETRACT_HOOK } from '../src/protocol.ts'
+import { parseRestoreSummary, RETRACT_HOOK } from '../src/protocol.ts'
 import { TurnCapture, whenAllRecorded } from '../src/record.ts'
 import type { StoreConfig } from '../src/snapshot.ts'
+import { afterOf } from './support/after.ts'
 import { coverage, OBSERVED } from './support/coverage.ts'
 
 const HEADER = { id: 'session-real-loop', version: 4, createdAt: 1, cwd: 'D:\\test' }
@@ -388,15 +390,71 @@ test('a request listener that throws still leaves a settled retraction', async (
  * @param sessionId - the real agent's session.
  * @param file - path the Turn will be recorded as changing.
  * @param before - bytes the file held before the Turn.
+ * @param after - bytes the Turn leaves behind (its proven post-state).
  */
-async function seedTurnSnapshot(home: string, sessionId: string, file: string, before: string): Promise<void> {
+async function seedTurnSnapshot(
+  home: string, sessionId: string, file: string, before: string, after: string,
+): Promise<void> {
   await writeFile(file, before)
   const config: StoreConfig = { root: join(home, 'redo', 'snapshots'), maxBytes: 2 * 1024 * 1024 }
   const capture = new TurnCapture(config, sessionId, 1, () => {})
   capture.capture(file)
   await capture.settled()
+  await writeFile(file, after)
+  capture.recordAfter(file, await afterOf(file))
   await capture.close(OBSERVED)
 }
+
+test('a UI abort during request preparation prevents a pending retraction', async () => {
+  const controller = new AbortController()
+  const { ctx, agent, adapter } = await realLoop({
+    beforeApply: (context) => {
+      context.on('agent/request', (payload, next) => {
+        if (payload.turn === 2) controller.abort()
+        return next()
+      })
+    },
+  })
+  await sendHumanTurn(agent, 'first question')
+  const from = agent.session.snapshotEvents().length
+  await assert.rejects(ctx.commands.execute(agent, `/redo ${String(firstUserSeq(agent))}`, [], controller.signal), { name: 'AbortError' })
+  await agent.whenIdle()
+  const appended = agent.session.snapshotEvents().slice(from)
+  assert.equal(eventsOf(appended, 'system/message').length, 0)
+  assert.equal(eventsOf(appended, 'user/message').length, 0)
+  assert.equal(adapter.calls.length, 1)
+})
+
+test('retry-files leaves the disk and surface intact when request preparation fails', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-retry-prepare-'))
+  try {
+    const { ctx, agent, adapter } = await realLoop({
+      home,
+      beforeApply: (context) => {
+        context.on('agent/request', (payload, next) => (
+          payload.turn === 1 ? next() : Promise.reject(new Error('request config unavailable'))
+        ))
+      },
+    })
+    await sendHumanTurn(agent, 'first question')
+    await whenAllRecorded()
+    const file = join(home, 'code.js')
+    await seedTurnSnapshot(home, agent.session.id, file, 'before the turn', 'written by the turn')
+    const from = agent.session.snapshotEvents().length
+    const result = await runCommand(ctx, agent, `/redo ${String(firstUserSeq(agent))} retry-files`)
+    const appended = agent.session.snapshotEvents().slice(from)
+    assert.equal(result.kind, 'error', result.text)
+    assert.equal(eventsOf(appended, 'turn/start').length, 1, 'the request reached the retry turn')
+    assert.equal(eventsOf(appended, 'user/message').length, 0)
+    assert.equal(eventsOf(appended, 'system/message').length, 0)
+    assert.equal(adapter.calls.length, 1)
+    assert.equal(await readFile(file, 'utf8'), 'written by the turn')
+    assert.equal(agent.status, 'idle')
+  } finally {
+    await whenAllRecorded()
+    await rm(home, { recursive: true, force: true })
+  }
+})
 
 test('restore-only runs on the maintenance boundary and never beside a running loop', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-restore-'))
@@ -405,8 +463,7 @@ test('restore-only runs on the maintenance boundary and never beside a running l
     await sendHumanTurn(agent, 'first question')
     const target = firstUserSeq(agent)
     const file = join(home, 'code.js')
-    await seedTurnSnapshot(home, agent.session.id, file, 'before the turn')
-    await writeFile(file, 'written by the turn')
+    await seedTurnSnapshot(home, agent.session.id, file, 'before the turn', 'written by the turn')
 
     // While another maintenance task owns the agent, a restore-only click must
     // decline: the public non-turn boundary is the only interlock with the loop.
@@ -439,6 +496,236 @@ test('restore-only runs on the maintenance boundary and never beside a running l
     assert.equal(appended.some(event => event.type === 'system/message'), false, 'restore-only writes no replacement')
     assert.equal(adapter.calls.length, 1, 'restore-only spends no model call')
     assert.equal(agent.status, 'idle')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// P1/P2: trusted post-write state and the before/after/current rule
+// ---------------------------------------------------------------------------
+
+test('real edit tool: a manual change after the turn blocks strict restore and is never overwritten', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-conflict-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-conflict',
+      batch: [{
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, old_string: 'original bytes', new_string: 'edited bytes' },
+      }],
+    })
+    await sendHumanTurn(agent, 'edit work.txt')
+    assert.equal(await readFile(file, 'utf8'), 'edited bytes')
+    // The user edits the file after the turn finished.
+    await writeFile(file, 'manual edit')
+    const target = firstUserSeq(agent)
+    const from = agent.session.snapshotEvents().length
+
+    const strict = await runCommand(ctx, agent, `/redo ${String(target)} files`)
+    assert.equal(strict.kind, 'error', strict.text)
+    assert.match(strict.text ?? '', /changed since the turn/u)
+    assert.equal(await readFile(file, 'utf8'), 'manual edit', 'the manual edit is untouched')
+    assert.equal(
+      agent.session.snapshotEvents().slice(from).some(event => event.type === 'system/message'),
+      false,
+      'a refused strict retraction writes no replacement',
+    )
+
+    const loose = await runCommand(ctx, agent, `/redo ${String(target)} restore`)
+    assert.equal(loose.kind, 'success', loose.text)
+    assert.deepEqual(parseRestoreSummary(loose.text), { restored: 0, removed: 0, skipped: 1 })
+    assert.match(loose.text ?? '', /changed since the turn/u)
+    assert.equal(await readFile(file, 'utf8'), 'manual edit', 'a loose restore skips the conflict too')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('real edit tool: a file already back at the pre-turn bytes is reported, not rewritten', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-already-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-already',
+      batch: [{
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, old_string: 'original bytes', new_string: 'edited bytes' },
+      }],
+    })
+    await sendHumanTurn(agent, 'edit work.txt')
+    assert.equal(await readFile(file, 'utf8'), 'edited bytes')
+    // The user already put the original content back.
+    await writeFile(file, 'original bytes')
+    const target = firstUserSeq(agent)
+    const from = agent.session.snapshotEvents().length
+
+    const result = await runCommand(ctx, agent, `/redo ${String(target)} files`)
+    assert.equal(result.kind, 'success', result.text)
+    assert.deepEqual(parseRestoreSummary(result.text), { restored: 0, removed: 0, skipped: 0 })
+    assert.match(result.text ?? '', /1 already at the pre-turn content/u)
+    assert.equal(await readFile(file, 'utf8'), 'original bytes')
+    const appended = agent.session.snapshotEvents().slice(from)
+    assert.equal(eventsOf(appended, 'system/message').length, 1, 'the conversation was retracted')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('real write tool: a new file the user edited is not deleted, and an untouched one is', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-create-'))
+  const home2 = await mkdtemp(join(tmpdir(), 'dsh-redo-real-create-clean-'))
+  try {
+    const created = join(home, 'created.txt')
+    const kept = join(home, 'kept.txt')
+    const first = await realToolLoop({
+      home,
+      sessionId: 'session-real-create-conflict',
+      batch: [{
+        id: 'call-write', name: 'write',
+        args: { file_path: created, content: 'made by the turn' },
+      }],
+    })
+    await sendHumanTurn(first.agent, 'create created.txt')
+    assert.equal(await readFile(created, 'utf8'), 'made by the turn')
+    await writeFile(created, 'user changed the new file')
+
+    const target = firstUserSeq(first.agent)
+    const refused = await runCommand(first.ctx, first.agent, `/redo ${String(target)} files`)
+    assert.equal(refused.kind, 'error', refused.text)
+    assert.match(refused.text ?? '', /changed since the turn/u)
+    assert.equal(await readFile(created, 'utf8'), 'user changed the new file', 'a user-edited new file is not deleted')
+
+    const second = await realToolLoop({
+      home: home2,
+      sessionId: 'session-real-create-clean',
+      batch: [{
+        id: 'call-write', name: 'write',
+        args: { file_path: kept, content: 'made by the turn' },
+      }],
+    })
+    await sendHumanTurn(second.agent, 'create kept.txt')
+    assert.equal(await readFile(kept, 'utf8'), 'made by the turn')
+    const clean = await runCommand(second.ctx, second.agent, `/redo ${String(firstUserSeq(second.agent))} files`)
+    assert.equal(clean.kind, 'success', clean.text)
+    assert.deepEqual(parseRestoreSummary(clean.text), { restored: 0, removed: 1, skipped: 0 })
+    await assert.rejects(readFile(kept, 'utf8'), { code: 'ENOENT' })
+  } finally {
+    await rm(home, { recursive: true, force: true })
+    await rm(home2, { recursive: true, force: true })
+  }
+})
+
+test('real apply_patch tool: a deleted file is recreated only when the deletion is still the proven state', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-delete-'))
+  try {
+    const deleted = join(home, 'deleted.txt')
+    await writeFile(deleted, 'original bytes')
+    const patch = [
+      '*** Begin Patch',
+      `*** Delete File: ${deleted}`,
+      '*** End Patch',
+    ].join('\n')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-delete',
+      batch: [{ id: 'call-patch', name: 'apply_patch', args: { input: patch } }],
+    })
+    await sendHumanTurn(agent, 'delete deleted.txt')
+    await assert.rejects(readFile(deleted, 'utf8'), { code: 'ENOENT' })
+
+    const target = firstUserSeq(agent)
+    const restored = await runCommand(ctx, agent, `/redo ${String(target)} files`)
+    assert.equal(restored.kind, 'success', restored.text)
+    assert.deepEqual(parseRestoreSummary(restored.text), { restored: 1, removed: 0, skipped: 0 })
+    assert.equal(await readFile(deleted, 'utf8'), 'original bytes', 'the captured bytes come back')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('real apply_patch tool: a deleted file someone recreated with new content is not overwritten', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-delete-conflict-'))
+  try {
+    const deleted = join(home, 'deleted.txt')
+    await writeFile(deleted, 'original bytes')
+    const patch = [
+      '*** Begin Patch',
+      `*** Delete File: ${deleted}`,
+      '*** End Patch',
+    ].join('\n')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-delete-conflict',
+      batch: [{ id: 'call-patch', name: 'apply_patch', args: { input: patch } }],
+    })
+    await sendHumanTurn(agent, 'delete deleted.txt')
+    await assert.rejects(readFile(deleted, 'utf8'), { code: 'ENOENT' })
+    await writeFile(deleted, 'user recreated it')
+
+    const result = await runCommand(ctx, agent, `/redo ${String(firstUserSeq(agent))} files`)
+    assert.equal(result.kind, 'error', result.text)
+    assert.match(result.text ?? '', /changed since the turn/u)
+    assert.equal(await readFile(deleted, 'utf8'), 'user recreated it')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a tool that writes but never reports a post-write version makes strict restore refuse', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-unproven-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-unproven',
+      fileTools: false,
+      extraTools: (context) => { registerUnprovenEdit(context, 'none') },
+      batch: [{
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, new_text: 'written without an observation' },
+      }],
+    })
+    await sendHumanTurn(agent, 'edit work.txt')
+    assert.equal(await readFile(file, 'utf8'), 'written without an observation')
+
+    const result = await runCommand(ctx, agent, `/redo ${String(firstUserSeq(agent))} files`)
+    assert.equal(result.kind, 'error', result.text)
+    assert.match(result.text ?? '', /post-turn state was never proven/u)
+    assert.equal(await readFile(file, 'utf8'), 'written without an observation')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale observation (the version before the write) cannot prove the post-write state', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-redo-real-stale-'))
+  try {
+    const file = join(home, 'work.txt')
+    await writeFile(file, 'original bytes')
+    const { ctx, agent } = await realToolLoop({
+      home,
+      sessionId: 'session-real-stale',
+      fileTools: false,
+      extraTools: (context) => { registerUnprovenEdit(context, 'stale') },
+      batch: [{
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, new_text: 'written after a stale observation' },
+      }],
+    })
+    await sendHumanTurn(agent, 'edit work.txt')
+    assert.equal(await readFile(file, 'utf8'), 'written after a stale observation')
+
+    const result = await runCommand(ctx, agent, `/redo ${String(firstUserSeq(agent))} files`)
+    assert.equal(result.kind, 'error', result.text)
+    assert.match(result.text ?? '', /post-turn state was never proven/u)
+    assert.equal(await readFile(file, 'utf8'), 'written after a stale observation')
   } finally {
     await rm(home, { recursive: true, force: true })
   }
@@ -524,7 +811,12 @@ class ToolStepAdapter extends LlmAdapter {
   }
 }
 
-/** Register minimal real tools (grep without fs events, edit through ctx.fs, bash without fs events). */
+/**
+ * Register the two non-file tools the pipeline tests need: a read-only search
+ * that emits no fs events, and an opaque shell stand-in. The file tools
+ * themselves are the **real** `@deepseek-ai/dsh-tool-fs` plugin, mounted
+ * separately so the edit path is the shipped one, not a test double.
+ */
 function registerPipelineTools(ctx: Context): void {
   const stringOutput = {
     schema: { type: 'string' as const },
@@ -544,19 +836,72 @@ function registerPipelineTools(ctx: Context): void {
     output: stringOutput,
     async execute() { return 'ran shell' },
   }))
+}
+
+/** One scripted model call: a batch of tool calls on the first turn, text afterwards. */
+type ToolBatch = readonly { readonly id: string; readonly name: string; readonly args: Record<string, unknown> }[]
+
+/**
+ * Mount the production loop with the **real** file tools (`@deepseek-ai/dsh-tool-fs`)
+ * and a scripted model, so a file mutation runs the shipped lifecycle:
+ * `fs/*-intent` → provider write → `fs/observed` → tool result.
+ */
+async function realToolLoop(options: {
+  readonly home: string
+  readonly sessionId: string
+  readonly batch: ToolBatch
+  readonly fileTools?: boolean
+  readonly extraTools?: (ctx: Context) => void
+}) {
+  const adapter = new ToolStepAdapter(options.batch)
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  ctx.llm.registerAdapter(['mock'], adapter)
+  await ctx.plugin(CommandRuntime)
+  ctx.provide('dshHomePath', (...segments: string[]) => join(options.home, ...segments))
+  registerPipelineTools(ctx)
+  options.extraTools?.(ctx)
+  if (options.fileTools !== false) {
+    await ctx.plugin(ToolFs, { read: false, readImage: false, write: true, edit: true, applyPatch: true })
+  }
+  apply(ctx as never)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(brandString<SessionId>(options.sessionId), {
+    provider: 'mock',
+    model: 'mock',
+  }, { cwd: options.home })
+  return { ctx, agent, adapter }
+}
+
+/**
+ * A file tool that resolves a mutation intent and writes, but never reports a
+ * post-write version the way the shipped tools do. `emit: 'stale'` reports the
+ * pre-write version instead (what a read observation would carry).
+ */
+function registerUnprovenEdit(ctx: Context, emit: 'none' | 'stale'): void {
   ctx.tools.register(defineTool({
     name: 'edit',
-    description: 'Local file edit via ctx.fs intent waterfall',
+    description: 'Writes through ctx.fs without a trustworthy post-write observation',
     parameters: {
-      path: { type: 'string', required: true, description: 'file path' },
-      content: { type: 'string', required: true, description: 'new content' },
+      file_path: { type: 'string', required: true, description: 'file path' },
+      new_text: { type: 'string', required: true, description: 'new content' },
     },
-    output: stringOutput,
-    async execute(args: { path: string; content: string }, exec) {
-      const target = await ctx.fs.resolve(args.path)
-      const intent = await ctx.waterfall('fs/write-intent', target, exec, () => undefined)
-      await ctx.fs.writeText(target, args.content, intent, exec.signal)
-      return 'edited'
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true } } },
+      render: (_args: unknown, value: { path: string }) => [{ type: 'text' as const, text: value.path }],
+    },
+    async execute(args: { file_path: string; new_text: string }, exec) {
+      const target = await ctx.fs.resolve(args.file_path)
+      // Resolve the mutation intent so the plugin captures the pre-state; the
+      // intent itself is a version guard for `editText`, which this stand-in
+      // replaces with a whole-file write.
+      await ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
+      const before = await ctx.fs.stat(target)
+      await ctx.fs.writeText(target, args.new_text, undefined, exec.signal)
+      if (emit === 'stale' && before !== undefined) {
+        ctx.emit('fs/observed', target, { kind: 'present', version: before.version }, exec)
+      }
+      return { path: args.file_path }
     },
   }))
 }
@@ -590,7 +935,10 @@ test('real tool pipeline: pre-execute short-circuit allow still captures edit, a
     const adapter = new ToolStepAdapter([
       { id: 'call-grep', name: 'grep', args: { pattern: 'original' } },
       { id: 'call-bash', name: 'bash', args: { command: 'echo blocked' } },
-      { id: 'call-edit', name: 'edit', args: { path: file, content: 'edited bytes' } },
+      {
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, old_string: 'original bytes', new_string: 'edited bytes' },
+      },
     ])
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -598,6 +946,7 @@ test('real tool pipeline: pre-execute short-circuit allow still captures edit, a
     await ctx.plugin(CommandRuntime)
     ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
     registerPipelineTools(ctx)
+    await ctx.plugin(ToolFs, { read: false, readImage: false, write: true, edit: true, applyPatch: false })
 
     // Registered BEFORE redo: mimics an approval policy that denies `bash` and
     // short-circuits `edit` to `{ kind: 'allow' }` without calling `next()`.
@@ -633,7 +982,10 @@ test('real tool pipeline: an executed bash call beside edit makes strict file re
     await writeFile(file, 'original bytes')
 
     const adapter = new ToolStepAdapter([
-      { id: 'call-edit', name: 'edit', args: { path: file, content: 'edited bytes' } },
+      {
+        id: 'call-edit', name: 'edit',
+        args: { file_path: file, old_string: 'original bytes', new_string: 'edited bytes' },
+      },
       { id: 'call-bash', name: 'bash', args: { command: 'echo allowed' } },
     ])
     const ctx = new Context()
@@ -642,6 +994,7 @@ test('real tool pipeline: an executed bash call beside edit makes strict file re
     await ctx.plugin(CommandRuntime)
     ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
     registerPipelineTools(ctx)
+    await ctx.plugin(ToolFs, { read: false, readImage: false, write: true, edit: true, applyPatch: false })
     apply(ctx as never)
 
     const harness = await mountAgentLoopTestHarness(ctx)

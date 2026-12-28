@@ -317,18 +317,53 @@ test('one stable event window is unwrapped once across subscriptions and action 
 
 test('command keys reuse a stable chat snapshot and invalidate for both nodes and rewinds', options, t => {
   const harness = mount(liveSession())
-  const card = { kind: 'command', data: { name: 'redo', args: '1', commandId: 'r' } }
+  const retracted = retractedSession(liveSession())
+  const sourceEventSeq = retracted.find(event => event.type === 'system/message').seq
+  const card = { kind: 'command', data: {
+    kind: 'command', name: 'redo', args: ' 1', commandId: 'r', seq: 7, time: 1700000000000,
+    outcome: { kind: 'success', sourceEventSeq },
+  } }
   harness.setConversation([card])
   for (let row = 0; row < 100; row += 1) assert.deepEqual([...harness.visibility.shadowedCommandKeys()], [])
   const stable = harness.nodeScans
-  harness.publish(retractedSession(liveSession()))
+  harness.publish(retracted)
   assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandr'], 'rewind invalidates the same chat snapshot')
-  harness.setConversation([card, { kind: 'command', data: { name: 'redo', args: '5 restore', commandId: 'f' } }])
+  harness.setConversation([card, { kind: 'command', data: {
+    kind: 'command', name: 'redo', args: ' 5 restore', commandId: 'f', seq: 12, time: 1700000000001,
+    outcome: { kind: 'success', text: 'redo: restored 1, removed 0, skipped 0' },
+  } }])
   assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandr', 'commandf'], 'a late restore command invalidates without a rewind')
   harness.publish(liveSession())
   assert.deepEqual([...harness.visibility.shadowedCommandKeys()], ['commandf'], 'window replacement removes obsolete shadows')
   t.diagnostic(`100 stable chat reads: node-table scans=${stable}`)
   assert.equal(stable, 1, 'unchanged chat snapshots must not be rescanned per reader')
+})
+
+test('a command settlement wakes the dock and hides only the call owning the exact replacement', options, () => {
+  const events = retractedSession(liveSession())
+  const { data, seq, time } = events.find(event => event.type === 'command/run')
+  const sourceEventSeq = events.find(event => event.type === 'system/message').seq
+  const harness = mount(events)
+  const command = { kind: 'command', seq, time, name: data.name, args: data.args, commandId: data.commandId }
+  const settled = { kind: 'success', sourceEventSeq }
+  const node = (overrides) => ({ kind: 'command', data: { ...command, ...overrides } })
+  const others = [
+    node({ commandId: 'failed', outcome: { kind: 'error', text: 'refused' } }),
+    node({ commandId: 'other-source', outcome: { kind: 'success', sourceEventSeq: sourceEventSeq - 1 } }),
+    node({ commandId: 'other-target', args: ' 2', outcome: settled }),
+    node({ commandId: 'no-run', args: null, name: null, outcome: settled }),
+  ]
+  harness.setConversation([...others, node({ outcome: null })])
+  const keys = () => [...harness.visibility.shadowedCommandKeys()]
+  assert.deepEqual(keys(), [], 'a replacement by itself does not prove the command succeeded')
+  let observed
+  const stop = harness.visibility.subscribeSuperseded(() => { observed = keys() })
+  harness.setConversation([...others, node({ outcome: settled })])
+  harness.source.append({ type: 'event', event: {
+    type: 'command/done', seq: events.length, data: { commandId: data.commandId, ...settled },
+  } })
+  assert.deepEqual(observed, [`command${data.commandId}`], 'settlement refreshes the dock without depending on a DOM mutation')
+  stop()
 })
 
 test('stream and unrelated log deltas do not materialize history, but retraction still does', options, t => {
@@ -490,8 +525,8 @@ test('the running flag keeps notifying after the Session was re-materialized', o
   assert.equal(harness.actions.isRunning(), true)
   stop()
 })
-test('the plugin wires user-actions when declared and keeps turnTail + input.dock on both hosts', options, () => {
-  // With `conversation.chat.user-actions` declared (0.3.0-rc.1), all three seats wire up
+test('the plugin wires user-actions when declared and keeps turnTail + input.dock across supported hosts', options, () => {
+  // With `conversation.chat.user-actions` declared, all three seats wire up
   // while `conversation.composer.dock` remains retired.
   const harness = mount(liveSession())
   assert.deepEqual(

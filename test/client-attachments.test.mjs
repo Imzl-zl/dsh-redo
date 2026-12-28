@@ -164,6 +164,7 @@ function setup({
     effect() {},
     get(name) {
       if (name === 'remote:workspaceFiles') return workspaceFiles
+      if (name === 'typert') return { remotes: new Map([['workspaceFiles/readBytes', { parameters: [{}, { wire: 'location' }, {}] }]]) }
       if (name === 'remote:commands') return commands
       return undefined
     },
@@ -630,7 +631,7 @@ test('apply drives SeatPresence purely from slots.inject lifecycle of conversati
       const list = declarations.get(name) ?? []
       list.push(factory)
       declarations.set(name, list)
-      // Simulate 0.2.2-rc.5 at boot: only turnTail and input.dock are declared.
+      // Leave user-actions undeclared to exercise the turnTail fallback.
       if (name !== 'conversation.chat.user-actions') factory()
       return () => {}
     },
@@ -659,12 +660,12 @@ test('apply drives SeatPresence purely from slots.inject lifecycle of conversati
   })
 
   const tailFace = registered.get('conversation.chat.turnTail:redo-actions')
-  assert.ok(tailFace, 'turnTail fallback registers on both hosts')
+  assert.ok(tailFace, 'turnTail fallback registers across supported hosts')
   assert.ok(tailFace.seatPresence, 'turnTail receives SeatPresence')
-  assert.equal(tailFace.seatPresence.isActive(), false, '0.2.2-rc.5 without user-actions keeps presence false')
+  assert.equal(tailFace.seatPresence.isActive(), false, 'an undeclared user-actions slot keeps presence false')
   assert.equal(registered.has('conversation.chat.user-actions:redo-user-actions'), false)
 
-  // Now simulate 0.3.0-rc.1 declaring `conversation.chat.user-actions`.
+  // Declare `conversation.chat.user-actions` and verify the native seat takes over.
   const userActionFactories = declarations.get('conversation.chat.user-actions') ?? []
   assert.equal(userActionFactories.length, 1)
   const notifications = []

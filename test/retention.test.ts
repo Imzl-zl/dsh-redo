@@ -299,10 +299,7 @@ test('the resolved config applies the documented defaults', () => {
     keepTurns: 100,
     keepDays: 30,
     maxFileBytes: 2 * 1024 * 1024,
-    readOnlyTools: [
-      'read', 'read_image', 'glob', 'grep',
-      'tool_search', 'deferred_tool_search', 'mcp_tool_search',
-    ],
+    readOnlyTools: ['read', 'read_image', 'glob', 'grep'],
   }
   assert.deepEqual(resolveConfig(undefined), defaults)
   assert.deepEqual(resolveConfig({}), defaults)
@@ -343,10 +340,7 @@ test('cordis validates through the standard-schema face', () => {
     keepTurns: 3,
     keepDays: 30,
     maxFileBytes: 2 * 1024 * 1024,
-    readOnlyTools: [
-      'read', 'read_image', 'glob', 'grep',
-      'tool_search', 'deferred_tool_search', 'mcp_tool_search',
-    ],
+    readOnlyTools: ['read', 'read_image', 'glob', 'grep'],
   })
 })
 

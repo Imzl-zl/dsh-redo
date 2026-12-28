@@ -35,7 +35,7 @@ interface Listener {
 }
 
 /** Minimal stand-in for the Cordis context this plugin uses. */
-function fakeCtx(home: string, fs: { processPath(target: unknown): string }) {
+function fakeCtx(home: string, fs: { processPath(target: unknown): string; stat?(target: unknown): Promise<unknown> }) {
   const listeners = new Map<string, Listener[]>()
   const services = new Map<string, unknown>([
     ['dshHomePath', (...segments: string[]) => join(home, ...segments)],
@@ -85,15 +85,34 @@ test('the intent and tool-execute listeners are registered ahead of shipped poli
   )
 })
 
-/** Dispatch one `tools/execute` waterfall step, the way the tool pipeline does after approval. */
+/**
+ * Dispatch one `tools/execute` waterfall step, the way the tool pipeline does
+ * after approval. The body runs inside `next()`, so anything the tool does —
+ * writing the file, emitting `fs/observed` — happens while the wrapper is
+ * still waiting on it.
+ */
 async function fireToolExecute(
   ctx: ReturnType<typeof fakeCtx>,
   execution: unknown,
-): Promise<void> {
-  for (const handler of ctx.listeners.get('tools/execute') ?? []) {
-    await (handler.handler as unknown as (
-      payload: unknown, next: () => Promise<void>,
-    ) => Promise<unknown>)(execution, async () => {})
+  body: () => Promise<unknown> = async () => ({ isError: false, value: null, content: [] }),
+): Promise<unknown> {
+  const list = ctx.listeners.get('tools/execute') ?? []
+  const call = async (index: number): Promise<unknown> => (index < list.length
+    ? await (list[index]?.handler as unknown as (
+        payload: unknown, next: () => Promise<unknown>,
+      ) => Promise<unknown>)(execution, () => call(index + 1))
+    : await body())
+  return await call(0)
+}
+
+/**
+ * Dispatch one positional event (`fs/observed`, `fs/write-intent`, …) to every
+ * listener, the way Cordis emit/waterfall hands the arguments over.
+ */
+async function emitEvent(ctx: ReturnType<typeof fakeCtx>, event: string, ...args: readonly unknown[]): Promise<void> {
+  for (const { handler } of ctx.listeners.get(event) ?? []) {
+    const next = async (): Promise<unknown> => undefined
+    await (handler as unknown as (...params: unknown[]) => Promise<unknown>)(...args, next)
   }
 }
 
@@ -171,7 +190,7 @@ test('a write on another execution host is refused, never read through the local
 
     // The restore reports the refusal and writes nothing: no local file is
     // touched, so the span cannot pass as a complete restore.
-    const report = await restoreSnapshot(stored, { config, overwrite: true })
+    const report = await restoreSnapshot(stored, { config })
     assert.deepEqual(report.restored, [])
     assert.deepEqual(report.removed, [])
     assert.deepEqual(report.skipped.map(skip => [skip.path, skip.reason]), [
@@ -188,7 +207,13 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
   try {
     const file = join(root, 'target.txt')
     await writeFile(file, 'before the turn')
-    const ctx = fakeCtx(root, { processPath: () => file })
+    // The local fs answers `stat` with the provider's opaque version token; the
+    // tool body reports the new token through `fs/observed` after writing.
+    let version = 'v1'
+    const ctx = fakeCtx(root, {
+      processPath: () => file,
+      stat: async () => ({ version, type: 'file', size: 0 }),
+    })
     apply(ctx as unknown as Context)
 
     const agent = { session: fakeSession() }
@@ -202,15 +227,22 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
         payload: unknown, next: () => Promise<void>,
       ) => Promise<unknown>)({ agent, messages: [], turn: 2, step: 1 }, async () => {})
     }
-    // Bind the execution to its agent, as the real pipeline does.
-    const execution = { agent }
-    await fireToolExecute(ctx, execution)
-    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
-      await handler({ targetKey: 'k' }, execution, async () => undefined)
-    }
-    // The tool writes only after the waterfall settles; the capture must
-    // already hold the previous bytes by then.
-    await writeFile(file, 'after the turn')
+    // Bind the execution to its agent, as the real pipeline does. The tool body
+    // runs inside `next()`: it resolves the intent, writes, and reports the
+    // post-write version, in the order the shipped file tools use.
+    const execution = { agent, name: 'write' }
+    const target = { targetKey: 'k', displayPath: file }
+    await fireToolExecute(ctx, execution, async () => {
+      for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+        await handler(target, execution, async () => undefined)
+      }
+      // The tool writes only after the waterfall settles; the capture must
+      // already hold the previous bytes by then.
+      await writeFile(file, 'after the turn')
+      version = 'v2'
+      await emitEvent(ctx, 'fs/observed', target, { kind: 'present', version }, execution)
+      return { isError: false, value: null, content: [] }
+    })
 
     for (const handler of ctx.listeners.get('session/event') ?? []) {
       handler.handler as unknown as (session: unknown, event: unknown) => void
@@ -230,10 +262,12 @@ test('a write intent waits for the capture, so the bytes stored are the old ones
     assert.ok(stored !== undefined, 'the turn recorded no snapshot')
     assert.equal(stored.entries.length, 1)
     assert.equal(stored.entries[0]?.path, file)
+    assert.equal(stored.entries[0]?.after?.kind, 'file', 'the post-write state was proven')
 
     // The decisive check: restoring puts the *old* bytes back, which only holds
     // if the capture finished before the tool's write.
-    await restoreSnapshot(stored, { config, overwrite: true })
+    const report = await restoreSnapshot(stored, { config })
+    assert.deepEqual(report.restored, [file])
     assert.equal(await readFile(file, 'utf8'), 'before the turn')
   } finally {
     await rm(root, { recursive: true, force: true })
@@ -529,6 +563,45 @@ test('a Turn that also ran a tool with no fs activity is unknown, and names that
   }
 })
 
+test('incidental reads and captured writes cannot certify an unknown execution or a failed path lookup', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-mixed-'))
+  try {
+    const file = join(root, 'captured.txt')
+    await writeFile(file, 'before')
+    const ctx = fakeCtx(root, { processPath(target) {
+      if ((target as { targetKey: string }).targetKey === 'unresolved') throw new Error('no local path')
+      return file
+    } })
+    apply(ctx as unknown as Context)
+    const session = fakeSession('session-mixed')
+    const agent = { session }
+    const shell = await openTurnWithExecution(ctx, agent, 1, undefined, 'pwsh')
+    const target = { targetKey: 'known', displayPath: file }
+    for (const { handler } of ctx.listeners.get('fs/observed') ?? []) {
+      Reflect.apply(handler, undefined, [target, { kind: 'absent' }, shell])
+    }
+    const custom = { agent, name: 'custom_mcp_tool' }
+    const editor = { agent, name: 'apply_patch' }
+    await fireToolExecute(ctx, custom)
+    await fireToolExecute(ctx, editor)
+    for (const { handler } of ctx.listeners.get('fs/write-intent') ?? []) {
+      await handler(target, custom, async () => undefined)
+      await handler({ targetKey: 'unresolved', displayPath: 'missing' }, editor, async () => undefined)
+      await handler(target, editor, async () => undefined)
+    }
+    await fireSessionEvent(ctx, session, { type: 'turn/end', data: { turn: 1 } })
+    const config = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 }
+    await waitFor(async () => (await readTurnSnapshot(config, session.id, 1)) !== undefined)
+    const range = await readSnapshotRange(config, session.id, 1, 1)
+    assert.equal(range.snapshots[0]?.entries[0]?.path, file)
+    assert.deepEqual(range.opaqueTools, ['pwsh', 'custom_mcp_tool', 'apply_patch'])
+    assert.equal(range.integrity.kind, 'unknown')
+    assert.ok(ctx.warnings.some(message => message.includes('no local path')))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a tool that only read through ctx.fs is not an invisible-write risk', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-redo-observed-tool-'))
   try {
@@ -720,11 +793,11 @@ test('bash, str_replace_editor without fs activity, and unknown tools stay fail-
   }
 })
 
-test('ToolSearch stays read-only while the deferred MCP tool it loads remains opaque', async () => {
+test('an explicitly configured read-only name is exempt while an MCP tool stays opaque', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-redo-tool-search-'))
   try {
     const ctx = fakeCtx(root, { processPath: (target) => String(target) })
-    apply(ctx as unknown as Context)
+    apply(ctx as unknown as Context, { readOnlyTools: ['tool_search'] })
     const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
     const session = fakeSession('session-tool-search')
     const agent = { session }

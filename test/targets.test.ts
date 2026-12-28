@@ -25,7 +25,7 @@ test('the manifest declares the one floor range and matches the verified table',
   assert.equal(manifest.engines.dsh, ENGINES_DSH)
   assert.equal(manifest.engines.dsh, '>=0.3.0-rc.3')
   assert.equal(expectedEngines(), '>=0.3.0-rc.3', 'the floor is the contract; no second declaration may drift')
-  assert.equal(ROOT_TARGET, '0.4.0-alpha.1', 'the root graph is the newest verified release')
+  assert.equal(ROOT_TARGET, '0.4.0-rc.1', 'the root graph is the newest verified release')
   assert.equal(FLOOR_TARGET, '0.3.0-rc.3')
 })
 
@@ -52,6 +52,12 @@ test('the floor admits future alphas and releases, and agrees with DSH\'s semver
 
 test('every target sits inside the declared floor, and the floor is verified', () => {
   const versions = Object.keys(TARGETS)
+  for (const requested of [
+    '0.3.0-rc.4', '0.3.0-rc.5',
+    '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.3', '0.4.0-rc.1',
+  ]) {
+    assert.equal(TARGETS[requested]?.status, 'verified', `${requested} must have a verified dependency graph`)
+  }
   assert.ok(versions.includes(FLOOR_TARGET), 'the lowest admitted release needs its own row')
   assert.equal(TARGETS[FLOOR_TARGET]?.status, 'verified')
   for (const [version, target] of Object.entries(TARGETS)) {
@@ -102,6 +108,10 @@ test('a dev-dependency pin that drifts from the root target is reported', () => 
 
   const wrongReactMajor = { ...manifest, devDependencies: { ...manifest.devDependencies, react: '18.3.1' } }
   assert.ok(contractFailures(wrongReactMajor).some(failure => failure.includes('React')))
+  for (const name of ['@types/react', '@types/react-dom']) {
+    const drifted = { ...manifest, devDependencies: { ...manifest.devDependencies, [name]: '^18.0.0' } }
+    assert.ok(contractFailures(drifted).some(failure => failure.includes(name)))
+  }
 })
 
 test('the root pin is a no-op, and it never touches the shipped contract', () => {
@@ -127,4 +137,23 @@ test('pinning the floor restores the 0.3 cordis/React graph the table names', ()
   assert.ok(changes.length > 0, 'moving off the root graph must report its changes')
   assert.deepEqual(pinned.engines, manifest.engines, 'a local pin must not rewrite what the package claims')
   assert.throws(() => pinManifest(manifest, '9.9.9'), /no row in scripts\/dsh-targets\.mjs/u)
+})
+
+test('the 0.4 release targets pin the host-specific Cordis graph and shared React runtime', () => {
+  for (const [version, cordis, cordisPlugins] of [
+    ['0.4.0-alpha.1', '4.2.2-alpha.3', '1.2.2-alpha.3'],
+    ['0.4.0-alpha.2', '4.2.2-alpha.4', '1.2.2-alpha.4'],
+    ['0.4.0-alpha.3', '4.2.2-alpha.4', '1.2.2-alpha.4'],
+    ['0.4.0-rc.1', '4.3.0', '1.3.0'],
+  ] as const) {
+    assert.deepEqual(
+      {
+        cordis: TARGETS[version]?.cordis,
+        cordisPlugins: TARGETS[version]?.cordisPlugins,
+        react: TARGETS[version]?.reactVersion,
+      },
+      { cordis, cordisPlugins, react: '19.3.1' },
+      version,
+    )
+  }
 })

@@ -449,6 +449,8 @@ test('a shared flow handles late turns and command cards without rescanning per 
   flowElement.append(card)
   const pending = document.createElement('div')
   pending.dataset.chatNodeKey = 'scope:command-pending'
+  pending.dataset.chatFlowKind = 'command'
+  pending.dataset.chatTurn = '2'
   flowElement.append(pending)
 
   // Count actual DOM operations, not elapsed time. StrictMode replays the
@@ -1415,11 +1417,13 @@ test('the confirmation panel follows the 7-mode decision table without dead-end 
   // available
   await harness.update({ pending, evidence: { state: 'available', candidates: 3, integrity: { kind: 'complete' } } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshots(count=3)'])
+  assert.ok(target.document.body.textContent.includes('confirm.restoreRisk'))
   assert.deepEqual(confirmLabels(target), ['restore.onlyFiles', 'confirm.cancel', 'confirm.retractOnly', 'confirm.retractAndRestore'])
 
   // clean: no-snapshot(plain)
   await harness.update({ pending, evidence: { state: 'no-snapshot', candidates: 0, integrity: { kind: 'complete' }, reason: 'plain' } })
   assert.deepEqual(panelNotes(target), ['confirm.snapshotsClean'])
+  assert.equal(target.document.body.textContent.includes('confirm.restoreRisk'), false)
   assert.deepEqual(confirmLabels(target), ['confirm.cancel', 'confirm.retract'])
 
   // unrestorable: no-snapshot(tools-without-capture)

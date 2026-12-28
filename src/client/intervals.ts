@@ -91,7 +91,7 @@ function rewoundRangeOf(event: SurfaceEventLike): SupersededInterval | undefined
 
 // Only arrays produced here are indexed: callers may change their own mutable
 // arrays between queries. Weak keys keep old event windows collectible.
-// Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+// Note: docs/adr/0001-performance-without-semantic-loss.md
 const INTERVAL_INDEXES = new WeakMap<readonly SupersededInterval[], readonly SupersededInterval[]>()
 
 /**
@@ -114,6 +114,12 @@ export function covers(intervals: readonly SupersededInterval[], seq: number): b
   return interval !== undefined && seq <= interval.to
 }
 
+/** Replacements in log order and by the event seq published in a successful command outcome. */
+export interface RewindIndex {
+  readonly intervals: readonly SupersededInterval[]
+  readonly bySource: ReadonlyMap<number, SupersededInterval>
+}
+
 /**
  * Collect the intervals one session's loaded events say were replaced.
  *
@@ -122,18 +128,21 @@ export function covers(intervals: readonly SupersededInterval[], seq: number): b
  * the interval test.
  *
  * @param events - loaded session events, oldest first.
- * @returns the shadowed intervals; empty when the window holds no replacement.
+ * @returns both views of the same intervals, built in one window pass.
  */
-export function deriveIntervals(events: readonly SurfaceEventLike[]): readonly SupersededInterval[] {
+export function deriveRewinds(events: readonly SurfaceEventLike[]): RewindIndex {
   const intervals: SupersededInterval[] = []
+  const bySource = new Map<number, SupersededInterval>()
   for (const event of events) {
     const range = rewoundRangeOf(event)
-    if (range !== undefined) intervals.push(range)
+    if (range === undefined) continue
+    intervals.push(range)
+    bySource.set(event.seq, range)
   }
   if (intervals.length > 1) {
     // Keep the public markers and their order intact, but answer coverage from
     // their sorted union. Thousands of rewinds no longer cost a full scan for
-    // every surface row (or every command's target).
+    // every surface row.
     const merged: SupersededInterval[] = []
     for (const interval of [...intervals].sort((left, right) => left.from - right.from)) {
       const previous = merged[merged.length - 1]
@@ -142,7 +151,12 @@ export function deriveIntervals(events: readonly SurfaceEventLike[]): readonly S
     }
     INTERVAL_INDEXES.set(intervals, merged)
   }
-  return intervals
+  return { intervals, bySource }
+}
+
+/** The shadowed intervals alone, for callers that only need surface coverage. */
+export function deriveIntervals(events: readonly SurfaceEventLike[]): readonly SupersededInterval[] {
+  return deriveRewinds(events).intervals
 }
 
 /**

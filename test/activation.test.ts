@@ -136,7 +136,7 @@ test('the command it registers is a real CommandDefinition and refuses bad input
     assert.equal(definition.name, 'redo')
     assert.equal(typeof definition.description, 'string')
     assert.ok(definition.description.length > 0, 'the discovery UI shows this text')
-    assert.equal(definition.input?.hint, '<message seq> [files|restore]')
+    assert.equal(definition.input?.hint, '<message seq> [files|restore|retry|retry-files]')
 
     // The parse happens before the agent is touched, so a malformed input must be
     // a clean error result rather than a throw out of the command handler.

@@ -1,5 +1,5 @@
 /**
- * Rewind command parsing, surface validation/replacement, retry message
+ * Surface validation/replacement, retry message
  * reconstruction, and per-Agent Operation lifecycle helpers.
  *
  * Keeps all pure/stateful rewind mechanics out of the Host composition root
@@ -17,7 +17,8 @@ import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
 
-import type { RestorePlan, RestoreReport, SkipReason, SkippedPath } from './restore.ts'
+import type { RangeIntegrity, StoredSnapshot } from './index-format.ts'
+import type { RestorePlan, SkipReason, SkippedPath } from './restore.ts'
 
 /**
  * Source kind of the sentinel that wakes the loop for one retraction.
@@ -30,9 +31,6 @@ export const SENTINEL_KIND = 'redo-retract'
 
 /** Request-id prefix of the message one Host-owned retry sends. */
 export const RETRY_RPC_PREFIX = 'redo/retry:'
-
-/** What the `/redo` command accepts. */
-export const USAGE = '/redo <message seq> [files|restore|retry|retry-files]'
 
 /** Where one operation is in its life, for the hooks that may observe it. */
 export type OperationStage =
@@ -47,6 +45,7 @@ export type OperationStage =
 
 /** One destructive operation's ownership of its agent. */
 export interface Operation {
+  readonly commandSignal: AbortSignal
   /** Message id of the wake/retry message; also the operation's identity. */
   readonly id: string
   /** Session seq the operation was asked to undo. */
@@ -55,6 +54,15 @@ export interface Operation {
   readonly mode: 'retract' | 'restore' | 'retry'
   /** Pre-flighted file restore plan (strict modes), once computed. */
   plan: RestorePlan | undefined
+  /**
+   * The merged snapshot and range integrity the strict plan was derived from.
+   *
+   * Kept so the request hook can classify the same span again against the disk
+   * immediately before it writes anything: a file that changed between the
+   * pre-flight and the apply is a refusal with zero writes, not a partial
+   * restore followed by an unchanged conversation.
+   */
+  origin?: { readonly snapshot: StoredSnapshot; readonly integrity: RangeIntegrity }
   stage: OperationStage
   /** Turn the loop opened for this operation, once `agent/pre-step` admitted it. */
   turn: number | undefined
@@ -71,20 +79,11 @@ export interface Operation {
 }
 
 /** One pending rewind, recorded at `agent/pre-step` and consumed at `agent/request`. */
-export type RedoPlan =
-  | { readonly kind: 'retry'; readonly turn: number; readonly step: number; readonly operation: Operation }
-  | { readonly kind: 'retract'; readonly turn: number; readonly step: number; readonly operation: Operation }
-
-/** What one `/redo` argument asked for. */
-export type RedoCommand =
-  | { readonly kind: 'retract'; readonly target: number; readonly restore: boolean }
-  | { readonly kind: 'files'; readonly target: number }
-  | { readonly kind: 'retry'; readonly target: number; readonly restore: boolean }
-
-/** What one range restore did, or why it refused. */
-export type RestoreRun =
-  | { readonly ok: true; readonly report: RestoreReport; readonly text: string }
-  | { readonly ok: false; readonly text: string }
+export interface RedoPlan {
+  readonly turn: number
+  readonly step: number
+  readonly operation: Operation
+}
 
 /** Why a target cannot be rewritten. */
 export type Refusal = 'missing' | 'head' | 'not-user'
@@ -109,8 +108,9 @@ const SKIP_LABEL: Record<SkipReason, string> = {
   symlink: 'symlink',
   'missing-copy': 'snapshot copy missing',
   'bad-copy': 'snapshot copy does not match its index',
-  conflict: 'changed since the turn',
+  conflict: 'changed since the turn (edited outside the captured turns or not the proven post-turn state)',
   'exec-host': 'on another execution host',
+  unverified: 'post-turn state was never proven',
   failed: 'write failed',
 }
 
@@ -120,11 +120,12 @@ const SKIP_LABEL: Record<SkipReason, string> = {
  * @param target - seq of the message being retracted, retried, or restored.
  * @returns the operation, with its unique message id already minted.
  */
-export function beginOperation(mode: Operation['mode'], target: number): Operation {
+export function beginOperation(mode: Operation['mode'], target: number, commandSignal: AbortSignal): Operation {
   let resolve: (result: CommandResult) => void = () => {}
   let closed: () => void = () => {}
   const closedPromise = new Promise<void>((settle) => { closed = settle })
   const operation: Operation = {
+    commandSignal,
     id: randomUUID(),
     target,
     mode,
@@ -238,18 +239,6 @@ export function rewind(agent: Agent, target: number, turn: number, step: number)
   }).seq
 }
 
-/** Parse the `/redo` argument string. */
-export function parseRedoCommand(rawInput: string): RedoCommand | undefined {
-  const match = /^(\d+)(?:\s+(files|restore|retry|retry-files))?$/u.exec(rawInput.trim())
-  if (match === null) return undefined
-  const target = Number(match[1])
-  if (!Number.isSafeInteger(target)) return undefined
-  if (match[2] === 'restore') return { kind: 'files', target }
-  if (match[2] === 'retry') return { kind: 'retry', target, restore: false }
-  if (match[2] === 'retry-files') return { kind: 'retry', target, restore: true }
-  return { kind: 'retract', target, restore: match[2] === 'files' }
-}
-
 /** Build the durable user message one retry enqueues directly from the Session log. */
 export function retryMessageFor(agent: Agent, target: number, id: string): UserMessage | undefined {
   // oxlint-disable-next-line typescript/no-deprecated -- guarded legacy history read
@@ -296,6 +285,7 @@ export function staleReason(
   operations: WeakMap<Agent, Operation>,
   disposed: WeakSet<Agent>,
 ): string | undefined {
+  if (operation.commandSignal.aborted) return 'redo: the command was cancelled; nothing was retracted'
   if (operations.get(agent) !== operation) {
     return 'redo: this retraction no longer owns the session; nothing was retracted'
   }

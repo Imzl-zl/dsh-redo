@@ -3,7 +3,7 @@
  *
  * The real-host bug class here is service lookup, not string formatting: a
  * dotted key keeps a fiber pending forever on a cordis that only knows `:`, and
- * a colon key is unknown on cordis 4.2.1. The current cordis (4.2.2) is exercised
+ * a colon key is unknown on cordis 4.2.1. The pinned target's Cordis is exercised
  * for real; the legacy spelling is exercised through a minimal `get` because only
  * 0.3 hosts ship cordis 4.2.1.
  */
@@ -15,7 +15,7 @@ import { Context } from '@deepseek-ai/cordis'
 
 import { remoteNamespaceOf } from '../src/client/remote-namespace.ts'
 
-test('a real cordis 4.2.2 context resolves the colon namespace through ctx.get without an associated inject key', async () => {
+test('a real Cordis context resolves the colon namespace through ctx.get without an associated inject key', async () => {
   const ctx = new Context()
   const remote = { parent: true }
   const commands = { execute: async () => ({ kind: 'success' }) }

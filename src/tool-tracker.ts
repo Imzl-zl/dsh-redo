@@ -6,7 +6,8 @@
  * - which Turns this plugin observed from their first step;
  * - which Turns this plugin wrote through its own file restore;
  * - binding every dispatched tool execution (`tools/execute`, `{ prepend: true }`)
- *   to the Turn that started it and observing its `ctx.fs` activity.
+ *   to the Turn that started it, observing its `ctx.fs` activity, and settling
+ *   the post-mutation state it left behind.
  *
  * Binding happens on `tools/execute` rather than `tools/pre-execute`: a call
  * denied by approval/guards or cancelled before dispatch never reaches
@@ -14,24 +15,33 @@
  * guarantees the binding runs ahead of around-dispatch wrappers even when an
  * earlier `tools/pre-execute` policy short-circuits to `{ kind: 'allow' }`.
  *
+ * The post-state is bound to the **same** execution object the tool body
+ * receives: upstream's file tools emit `fs/observed(target, observation, exec)`
+ * right after a successful mutation, and the pipeline hands the tool body the
+ * very object this module saw in `tools/execute`. An observation for a target
+ * this execution resolved a mutation intent for is therefore the provider's
+ * version of what the tool just wrote; observations from reads, or from any
+ * target this execution never asked to mutate, are ignored.
+ *
  * @module dsh-redo/tool-tracker
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 // Type-only: pull the `fs/*` and `tools/execute` event declarations into Cordis `Events`.
-import type {} from '@deepseek-ai/dsh-fs'
+import type { FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-tools'
 
-import type { TurnCoverage } from './index-format.ts'
+import type { AfterSide, TurnCoverage } from './index-format.ts'
+
+const INTENT_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
 
 /**
  * One tool execution as this plugin saw it.
  *
  * `turn` is bound at `tools/execute` and never re-read: the Turn that started a
  * tool owns its writes, even when the tool finishes after that Turn closed.
- * `visible` starts `true` only for explicitly configured `readOnlyTools`, and
- * flips `true` for any other tool the moment it touches `ctx.fs`.
+ * Only a known file tool can become covered by a recorded intent.
  */
 export interface ExecutionRecord {
   readonly agent: Agent
@@ -41,14 +51,11 @@ export interface ExecutionRecord {
   readonly turn: number | undefined
   /** Tool name, for the coverage report. */
   readonly name: string
-  /** Whether the execution is proven not to hide uncaptured disk writes. */
-  visible: boolean
-}
-
-/** Target shape passed to `fs/*-intent` waterfalls. */
-export interface FsIntentTarget {
-  readonly targetKey: string
-  readonly displayPath: string
+  coverage: 'awaiting-intent' | 'covered' | 'opaque'
+  /** Targets this execution resolved a mutation intent for, keyed by target key. */
+  readonly mutated: Map<string, FsTarget>
+  /** Post-mutation observations the tool body emitted for those targets. */
+  readonly observed: Map<string, FsObservation>
 }
 
 /** Callbacks the Host supplies when attaching `tools/execute` and `fs/*` hooks. */
@@ -56,9 +63,24 @@ export interface TrackerHooks {
   /** Whether this Host process owns the snapshot store writer lock. */
   readonly writesSnapshots: boolean
   /** Capture a local pre-state or record an exec-host refusal for an open Turn. */
-  readonly captureForTurn: (agent: Agent, turn: number, local: boolean, target: FsIntentTarget) => Promise<void>
+  readonly captureForTurn: (agent: Agent, turn: number, local: boolean, target: FsTarget) => Promise<'recorded' | 'unresolved'>
   /** Downgrade a closed Turn's index when a write escaped its Turn boundary. */
   readonly downgradeTurn: (sessionId: string, turn: number | undefined) => Promise<void>
+  /** Report one diagnostic the tracker cannot surface itself. */
+  readonly warn: (message: string) => void
+  /**
+   * Prove what one mutated target holds after its tool body returned.
+   * @param execution - the execution that mutated it.
+   * @param target - the target it resolved an intent for.
+   * @param observation - the post-write observation attributable to it, if any.
+   * @param ok - whether the tool result was a success.
+   * @returns the proven post-state, or why it is unknown.
+   */
+  readonly afterFor: (
+    execution: ExecutionRecord, target: FsTarget, observation: FsObservation | undefined, ok: boolean,
+  ) => Promise<AfterSide>
+  /** Record the settled post-state on the Turn's capture. */
+  readonly recordAfter: (agent: Agent, turn: number, target: FsTarget, after: AfterSide) => void
 }
 
 /**
@@ -69,7 +91,6 @@ export class TurnExecutionTracker {
   private readonly observedTurns = new Map<string, Set<number>>()
   private readonly openTurnBySession = new Map<string, number>()
   private readonly closedTurnBySession = new Map<string, number>()
-  private readonly selfWrittenTurns = new Map<string, Set<number>>()
   private readonly executionsByTurn = new Map<string, Map<number, Set<ExecutionRecord>>>()
   private readonly owners = new WeakMap<object, ExecutionRecord>()
 
@@ -82,13 +103,6 @@ export class TurnExecutionTracker {
     const observed = this.observedTurns.get(sessionId) ?? new Set<number>()
     observed.add(turn)
     this.observedTurns.set(sessionId, observed)
-  }
-
-  /** Record that this plugin wrote files directly through a restore during `turn`. */
-  markSelfRestored(sessionId: string, turn: number): void {
-    const written = this.selfWrittenTurns.get(sessionId) ?? new Set<number>()
-    written.add(turn)
-    this.selfWrittenTurns.set(sessionId, written)
   }
 
   /** Record a `turn/start` boundary from the Session event stream. */
@@ -106,7 +120,6 @@ export class TurnExecutionTracker {
     this.openTurnBySession.delete(sessionId)
     this.closedTurnBySession.set(sessionId, turn)
     const observed = this.observedTurns.get(sessionId)?.delete(turn) ?? false
-    const selfRestored = this.selfWrittenTurns.get(sessionId)?.delete(turn) ?? false
     const runs = this.executionsByTurn.get(sessionId)
     const executions = runs?.get(turn)
     runs?.delete(turn)
@@ -114,26 +127,23 @@ export class TurnExecutionTracker {
 
     const opaqueTools: string[] = []
     for (const execution of executions ?? []) {
-      if (execution.visible) continue
+      if (execution.coverage === 'covered') continue
       if (!opaqueTools.includes(execution.name)) opaqueTools.push(execution.name)
     }
     return {
       observedFromStart: observed,
       opaqueTools,
-      selfRestored,
+      // The plugin's own restore writes are captured as ordinary mutations of
+      // the Turn that ran them, so no new record has a self-restore gap. The
+      // field stays in the format because an index written before that change
+      // still says `true` and must keep refusing.
+      selfRestored: false,
       lateWrites: false,
     }
   }
 
-  /** Note that one tool execution showed `ctx.fs` activity. */
-  private markVisible(actor: object | undefined): void {
-    if (actor === undefined) return
-    const record = this.owners.get(actor)
-    if (record !== undefined) record.visible = true
-  }
-
   /**
-   * Register `tools/execute`, `fs/*-intent`, and `fs/observed` listeners on `ctx`.
+   * Register `tools/execute` and `fs/*-intent` listeners on `ctx`.
    *
    * Both `tools/execute` and `fs/*-intent` use `{ prepend: true }` and delegate
    * via `next()`: `fs-observation-policy` occupies the single intent decision
@@ -141,11 +151,10 @@ export class TurnExecutionTracker {
    * around-dispatch wrappers run.
    */
   attach(ctx: Context, hooks: TrackerHooks): void {
-    const handleIntent = async (target: FsIntentTarget, actor: object | undefined): Promise<void> => {
+    const handleIntent = async (target: FsTarget, actor: object | undefined): Promise<void> => {
       if (!hooks.writesSnapshots) return
       const owner = actor === undefined ? undefined : this.owners.get(actor)
       if (owner === undefined) return
-      owner.visible = true
       const sessionId = owner.agent.session.id
       const turn = owner.turn
       if (turn === undefined) {
@@ -156,50 +165,53 @@ export class TurnExecutionTracker {
         void hooks.downgradeTurn(sessionId, turn)
         return
       }
-      await hooks.captureForTurn(owner.agent, turn, owner.local, target)
+      const outcome = await hooks.captureForTurn(owner.agent, turn, owner.local, target)
+      if (outcome === 'unresolved') owner.coverage = 'opaque'
+      else {
+        if (owner.coverage === 'awaiting-intent') owner.coverage = 'covered'
+        // A non-local mutation is recorded as unrestorable; there is no local
+        // file whose post-state this process could prove.
+        if (owner.local) owner.mutated.set(target.targetKey, target)
+      }
     }
 
-    ctx.on('fs/write-intent', async (target, actor, next) => {
-      this.markVisible(actor)
+    const recordIntent = async <Decision>(
+      target: FsTarget, actor: object | undefined, next: () => Decision | Promise<Decision>,
+    ): Promise<Decision> => {
       const intent = await next()
       await handleIntent(target, actor)
       return intent
-    }, { prepend: true })
+    }
+    ctx.on('fs/write-intent', recordIntent, { prepend: true })
+    ctx.on('fs/edit-intent', recordIntent, { prepend: true })
+    ctx.on('fs/delete-intent', recordIntent, { prepend: true })
 
-    ctx.on('fs/edit-intent', async (target, actor, next) => {
-      this.markVisible(actor)
-      const intent = await next()
-      await handleIntent(target, actor)
-      return intent
-    }, { prepend: true })
-
-    ctx.on('fs/delete-intent', async (target, actor, next) => {
-      this.markVisible(actor)
-      const intent = await next()
-      await handleIntent(target, actor)
-      return intent
-    }, { prepend: true })
-
-    ctx.on('fs/observed', (_target, _observation, actor) => {
-      this.markVisible(actor)
+    ctx.on('fs/observed', (target, observation, actor) => {
+      if (actor === undefined) return
+      const owner = this.owners.get(actor)
+      // A read observation for a path this execution never resolved a mutation
+      // intent for says nothing about what it wrote.
+      if (owner === undefined || !owner.mutated.has(target.targetKey)) return
+      owner.observed.set(target.targetKey, observation)
     })
 
-    // Note: tools/execute + readOnlyTools policy — see .agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md
     ctx.on('tools/execute', async (exec, next) => {
       const agent = exec.agent
+      let record: ExecutionRecord | undefined
       if (agent !== undefined) {
         const sessionId = agent.session.id
         const turn = this.openTurnBySession.get(sessionId)
-        // `ToolExecution.host` arrived in 0.3.0-rc.1; on 0.2.2-rc.5 the field is
-        // absent at both type and runtime, which is the same default-local case.
-        const host = (exec as { readonly host?: unknown }).host
+        const host = exec.host
         const name = typeof exec.name === 'string' && exec.name !== '' ? exec.name : 'tool'
-        const record: ExecutionRecord = {
+        record = {
           agent,
           local: host === undefined,
           turn,
           name,
-          visible: this.readOnlyTools.has(name),
+          coverage: this.readOnlyTools.has(name) ? 'covered'
+            : INTENT_TOOLS.has(name) ? 'awaiting-intent' : 'opaque',
+          mutated: new Map(),
+          observed: new Map(),
         }
         this.owners.set(exec, record)
         if (turn !== undefined) {
@@ -210,7 +222,47 @@ export class TurnExecutionTracker {
           this.executionsByTurn.set(sessionId, turns)
         }
       }
-      return next()
+      const result = await next()
+      if (record !== undefined) await this.settle(record, result, hooks)
+      return result
     }, { prepend: true })
+  }
+
+  /**
+   * Settle the post-state of every target one execution mutated.
+   *
+   * Runs after the tool body returned, before the dispatch result is handed
+   * back to the loop, so no later step can interleave a write of its own before
+   * the read-back. A failure to prove the state is recorded as `unknown` — it
+   * must never fail the tool result the model already produced, and it must
+   * never be mistaken for a proven result.
+   *
+   * @param record - the finished execution.
+   * @param result - what `next()` returned from the rest of the dispatch chain.
+   * @param hooks - the Host's file-access callbacks.
+   */
+  private async settle(record: ExecutionRecord, result: unknown, hooks: TrackerHooks): Promise<void> {
+    if (!hooks.writesSnapshots) return
+    const turn = record.turn
+    if (turn === undefined || record.mutated.size === 0) return
+    const ok = typeof result === 'object' && result !== null
+      && (result as { readonly isError?: unknown }).isError === false
+    for (const target of record.mutated.values()) {
+      let after: AfterSide
+      try {
+        after = await hooks.afterFor(record, target, record.observed.get(target.targetKey), ok)
+      } catch (error: unknown) {
+        hooks.warn(`redo: cannot prove the post-write state of ${target.displayPath}: ${String(error)}`)
+        after = { kind: 'unknown', reason: 'unverified' }
+      }
+      try {
+        hooks.recordAfter(record.agent, turn, target, after)
+      } catch (error: unknown) {
+        // A bookkeeping failure must not turn a successful tool call into an
+        // error result the model would retry; the missing after is already the
+        // conservative outcome (the restore refuses that path).
+        hooks.warn(`redo: cannot record the post-write state of ${target.displayPath}: ${String(error)}`)
+      }
+    }
   }
 }

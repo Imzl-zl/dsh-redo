@@ -63,6 +63,42 @@ export type SnapshotSide =
   /** A stored copy, named by the SHA-256 of its bytes. */
   | { readonly kind: 'file'; readonly digest: string; readonly size: number; readonly binary: boolean }
 
+/**
+ * Why the state a path was left in after a Turn's last mutation cannot be
+ * proven. Every arm is a refusal to claim the workspace still holds what the
+ * Turn wrote, so a restore must not overwrite what is there now.
+ */
+export type AfterUnknownReason =
+  /** The index predates post-mutation capture: its pre-state is readable, its result is not. */
+  | 'legacy'
+  /** The tool reported success but no post-write observation was attributable to it. */
+  | 'unverified'
+  /** The path no longer matched the version the tool reported when it was read back. */
+  | 'changed'
+  /** The tool execution failed, so what it left behind is unknown. */
+  | 'failed'
+  /** The post-write file is larger than the snapshot copy cap. */
+  | 'large'
+  /** The span's Turns did not form one continuous chain for this path. */
+  | 'chain-broken'
+
+/**
+ * What a path held after its Turn's last mutation.
+ *
+ * `file` is a content digest read back while the file still carried the version
+ * the tool reported after writing; `absent` is a deletion the tool reported and
+ * the store confirmed; `unknown` says the store cannot prove the result and a
+ * restore must not touch the path. An index written before this field existed
+ * has no `after` at all, which reads as `unknown / legacy`.
+ */
+export type AfterSide =
+  /** The Turn left the path deleted. */
+  | { readonly kind: 'absent' }
+  /** A stored digest of the bytes the Turn left behind. */
+  | { readonly kind: 'file'; readonly digest: string; readonly size: number; readonly binary: boolean }
+  /** The result cannot be proven; `reason` says why. */
+  | { readonly kind: 'unknown'; readonly reason: AfterUnknownReason }
+
 /** One path as a Turn's snapshot recorded it. */
 export interface SnapshotEntry {
   /** Absolute process path the file lived at, canonicalized when captured. */
@@ -71,6 +107,13 @@ export interface SnapshotEntry {
   readonly side: SnapshotSide
   /** Unix epoch milliseconds of the capture. */
   readonly at: number
+  /**
+   * What the path held after the Turn's last mutation of it.
+   *
+   * Absent only in indexes written before the store proved post-mutation state;
+   * such an entry can be previewed but not used to overwrite the workspace.
+   */
+  readonly after?: AfterSide
 }
 
 /** One write this store could not capture, with the reason it could not. */
@@ -95,7 +138,7 @@ export interface UnrestorableWrite {
  * tool that runs a subprocess (a shell command, a ripgrep-backed search) can
  * therefore write files nothing here observes. This record is what keeps a
  * restore honest about that: every Turn states what was watched, and any
- * execution that showed no `fs` activity at all is named, so a strict restore
+ * execution with unproven file effects is named, so a strict restore
  * refuses the span instead of certifying a state the store cannot know.
  */
 export interface TurnCoverage {
@@ -106,15 +149,17 @@ export interface TurnCoverage {
    * deduplicated by tool name, in first-seen order.
    *
    * An empty list is the only value that permits a proof: every tool that ran
-   * either showed `fs` activity (so any write it made passed through an intent
-   * this plugin captured) or did not run at all.
+   * was explicitly trusted as read-only or used a recognized mutation path.
    */
   readonly opaqueTools: readonly string[]
   /**
    * This plugin's own file restore wrote in this Turn.
    *
-   * Those writes do not pass through an intent, so they are not in the capture
-   * set and a later, wider rewind cannot undo them from this record.
+   * Only indexes written before the plugin captured its own restore writes
+   * carry `true`: current records capture those writes as ordinary mutations,
+   * with a pre-state and a proven after-state, so a later, wider rewind can
+   * merge through them. A legacy `true` still means the Turn's record cannot
+   * describe everything it changed.
    */
   readonly selfRestored: boolean
   /**
@@ -271,6 +316,60 @@ export function parseSide(value: unknown): SnapshotSide | undefined {
   return { kind: 'file', digest: record.digest, size: record.size, binary: record.binary }
 }
 
+/** Every reason an unproven post-state may carry, as a set for parsing. */
+const AFTER_UNKNOWN_REASONS: ReadonlySet<string> = new Set<AfterUnknownReason>([
+  'legacy', 'unverified', 'changed', 'failed', 'large', 'chain-broken',
+])
+
+/**
+ * Parse one recorded post-Turn state, returning undefined for anything
+ * off-format. A digest that is not a SHA-256 address or a reason outside the
+ * known set is rejected rather than adopted as "unknown".
+ * @param value - the persisted JSON value.
+ * @returns the after side, or undefined when it is not this store's shape.
+ */
+export function parseAfterSide(value: unknown): AfterSide | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  if (record.kind === 'absent') return { kind: 'absent' }
+  if (record.kind === 'unknown') {
+    if (typeof record.reason !== 'string' || !AFTER_UNKNOWN_REASONS.has(record.reason)) return undefined
+    return { kind: 'unknown', reason: record.reason as AfterUnknownReason }
+  }
+  if (record.kind !== 'file') return undefined
+  if (typeof record.digest !== 'string' || !isDigest(record.digest)) return undefined
+  if (typeof record.size !== 'number' || !Number.isSafeInteger(record.size) || record.size < 0) return undefined
+  if (record.size > MAX_COPY_BYTES) return undefined
+  if (typeof record.binary !== 'boolean') return undefined
+  return { kind: 'file', digest: record.digest, size: record.size, binary: record.binary }
+}
+
+/**
+ * Whether two sides describe the same file state: same content digest and size,
+ * or both absent. A masked side is never equal to anything, because its content
+ * was never captured.
+ * @param left - one side (pre-state or post-state).
+ * @param right - the other side.
+ * @returns true when the two describe the same state.
+ */
+export function sameSide(left: SnapshotSide | AfterSide, right: SnapshotSide | AfterSide): boolean {
+  if (left.kind === 'absent' || right.kind === 'absent') return left.kind === right.kind
+  if (left.kind === 'file' && right.kind === 'file') return left.digest === right.digest && left.size === right.size
+  return false
+}
+
+/**
+ * The proven post-Turn state of one entry, or undefined when the index cannot
+ * prove it (no `after` field, or an `unknown` side).
+ * @param entry - one stored entry.
+ * @returns the trusted after side, or undefined.
+ */
+export function trustedAfter(entry: SnapshotEntry): Exclude<AfterSide, { readonly kind: 'unknown' }> | undefined {
+  const after = entry.after
+  if (after === undefined || after.kind === 'unknown') return undefined
+  return after
+}
+
 /**
  * Parse one Turn coverage record.
  *
@@ -331,7 +430,9 @@ export function parseStoredSnapshot(value: unknown, sessionId: string, turn: num
     if (typeof entry.at !== 'number' || !Number.isFinite(entry.at) || entry.at < 0) return undefined
     const side = parseSide(entry.side)
     if (side === undefined) return undefined
-    entries.push({ path: entry.path, side, at: entry.at })
+    const after = entry.after === undefined ? undefined : parseAfterSide(entry.after)
+    if (entry.after !== undefined && after === undefined) return undefined
+    entries.push({ path: entry.path, side, at: entry.at, ...after === undefined ? {} : { after } })
   }
   const unrestorable: UnrestorableWrite[] = []
   if (record.unrestorable !== undefined) {
@@ -495,4 +596,74 @@ export function combineRange(
     if (issue !== undefined) flag({ kind: 'unknown', detail: issue })
   }
   return { snapshots, integrity, opaqueTools }
+}
+
+/**
+ * Merge consecutive Turns' snapshots into the state a rewind restores.
+ *
+ * Retracting an earlier message retracts every Turn after it, so the workspace
+ * has to go back past all of their work, not just the earliest one's. The rule is
+ * **earliest pre-state per path**: the first Turn that touched a path names the
+ * value to put back, because each later Turn's pre-state is itself a state this
+ * rewind is undoing.
+ *
+ * A path that only a later Turn touched therefore keeps that Turn's side, which
+ * is what makes creations undoable: a file created in Turn 5 is recorded as
+ * `absent` there, no earlier Turn ever saw it, and restoring deletes it.
+ *
+ * The merged **after** is the last Turn's proven post-state, but only while the
+ * chain is continuous: every later Turn's captured pre-state must equal the
+ * previous Turn's proven post-state. A gap means something else changed the
+ * path between those Turns, so the merged after is `unknown` and the restore
+ * will not overwrite it.
+ *
+ * The result is a synthetic snapshot rather than a list, so the restore keeps one
+ * Turn number to report, one entry order (first touched), and one shape.
+ *
+ * @param snapshots - Turn snapshots, in any order.
+ * @returns the merged snapshot, or undefined when nothing was captured at all.
+ */
+export function mergeSnapshots(snapshots: readonly StoredSnapshot[]): StoredSnapshot | undefined {
+  const ordered = [...snapshots].sort((left, right) => left.turn - right.turn)
+  const earliest = ordered[0]
+  if (earliest === undefined) return undefined
+  // Map keeps insertion order, so the entries come out in first-touched order.
+  const entries = new Map<string, SnapshotEntry>()
+  // Refusals merge the same way: the earliest Turn that named a path owns the
+  // reason, and one unrestorable write anywhere in the span keeps it unrestorable.
+  const unrestorable = new Map<string, UnrestorableWrite>()
+  for (const snapshot of ordered) {
+    for (const write of snapshot.unrestorable ?? []) {
+      if (!unrestorable.has(write.path)) unrestorable.set(write.path, write)
+    }
+    for (const entry of snapshot.entries) {
+      const existing = entries.get(entry.path)
+      if (existing === undefined) {
+        entries.set(entry.path, entry)
+        continue
+      }
+      // The chain is only continuous when this Turn's captured pre-state is the
+      // state the previous Turn provably left behind. Anything else (a manual
+      // edit, another Session, a Turn whose after was never proven) breaks it.
+      const previous = existing.after
+      const continuous = previous !== undefined
+        && previous.kind !== 'unknown'
+        && sameSide(previous, entry.side)
+      const after: AfterSide = !continuous
+        ? {
+            kind: 'unknown',
+            reason: previous === undefined
+              ? 'legacy'
+              : previous.kind === 'unknown' ? previous.reason : 'chain-broken',
+          }
+        : entry.after ?? { kind: 'unknown', reason: 'legacy' }
+      entries.set(entry.path, { ...existing, after })
+    }
+  }
+  return {
+    sessionId: earliest.sessionId,
+    turn: earliest.turn,
+    entries: [...entries.values()],
+    ...unrestorable.size === 0 ? {} : { unrestorable: [...unrestorable.values()] },
+  }
 }

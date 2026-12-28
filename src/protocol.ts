@@ -1,5 +1,5 @@
 /**
- * The few literals both halves must agree on.
+ * Command grammar and result conventions shared by the Host and browser.
  *
  * The host half and the browser half are one package, but they are bundled
  * separately and never share a value at runtime: the host writes a cancel
@@ -14,6 +14,26 @@
  *
  * @module dsh-redo/protocol
  */
+
+export const REDO_ARGUMENTS = '<message seq> [files|restore|retry|retry-files]'
+
+/** What one `/redo` argument asked for. */
+export type RedoCommand =
+  | { readonly kind: 'retract'; readonly target: number; readonly restore: boolean }
+  | { readonly kind: 'files'; readonly target: number }
+  | { readonly kind: 'retry'; readonly target: number; readonly restore: boolean }
+
+/** Parse the `/redo` argument string recorded by the command executor. */
+export function parseRedoCommand(rawInput: string): RedoCommand | undefined {
+  const match = /^(\d+)(?:\s+(files|restore|retry|retry-files))?$/u.exec(rawInput.trim())
+  if (match === null) return undefined
+  const target = Number(match[1])
+  if (!Number.isSafeInteger(target)) return undefined
+  if (match[2] === 'restore') return { kind: 'files', target }
+  if (match[2] === 'retry') return { kind: 'retry', target, restore: false }
+  if (match[2] === 'retry-files') return { kind: 'retry', target, restore: true }
+  return { kind: 'retract', target, restore: match[2] === 'files' }
+}
 
 /**
  * Cancel cause that closes a retraction turn.

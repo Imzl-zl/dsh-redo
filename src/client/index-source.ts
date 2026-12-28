@@ -10,7 +10,7 @@
  *    (`index-format.ts`), joined with the separator the Host reported. The page
  *    never invents a path.
  * 3. **How to read it.** Through the client's `workspaceFiles` service: a
- *    Session-scoped handle (`scopeOf`) and byte windows (`readBytes`). That call
+ *    Session id and byte windows (`readBytes`). That call
  *    is authorized by the Session's own ACL, so a refusal is a normal answer.
  *
  * `workspaceFiles` is looked up **defensively** rather than injected: a cordis
@@ -22,31 +22,16 @@
  * @module dsh-redo/client/index-source
  */
 
+import type { WorkspaceByteReadOptions, WorkspaceFileBytes } from '@deepseek-ai/dsh-api-workspace-files/types'
+import type { RemoteResult, TypertRegistryContract } from '@deepseek-ai/dsh-typert-protocol'
 import { BOOT_GLOBAL, parseBootInfo, type RedoBootInfo } from '../boot.ts'
 import { boundaryRelativePath, indexRelativePath } from '../index-format.ts'
 import type { PageOutcome, ReadPage } from './index-evidence.ts'
-import { remoteNamespaceOf } from './remote-namespace.ts'
-
-/** One byte window, as the workspace-files Remote answers it. */
-export interface WorkspaceFileBytes {
-  readonly offset: number
-  readonly data: Uint8Array
-  readonly eof: boolean
-}
-
-/**
- * The result envelope every client Remote method returns.
- *
- * Not a guess: the generated client typings declare
- * Promise<RemoteResult<T>> for every method
- * (@deepseek-ai/dsh-agent-preset-registry/lib/typert.remote-client.d.ts), and a
- * live call answered {ok, error}. A raw value would have been wrong in a way no
- * unit test could see.
- */
-export type RemoteResult<T> =
-  | { readonly ok: true, readonly value: T, readonly error?: undefined }
-  | { readonly ok: false, readonly error: { readonly code?: string, readonly message?: string } }
 import { turnHolding, type SurfaceEventLike } from './intervals.ts'
+import { clientServiceOf, remoteNamespaceOf } from './remote-namespace.ts'
+
+type ByteWindow = Pick<WorkspaceFileBytes, 'offset' | 'data' | 'eof'>
+type PageResult = Extract<RemoteResult<ByteWindow>, { ok: true }> | { readonly ok: false; readonly error: unknown }
 
 /**
  * The client's workspace file Remote, as far as this plugin needs it.
@@ -57,21 +42,21 @@ import { turnHolding, type SurfaceEventLike } from './intervals.ts'
  * the same shape `remote:commands.execute` already has. There is no client-side
  * scopeOf: the Session id on the call is the authorization handle.
  */
-export interface WorkspaceFilesFace {
+export interface WorkspaceFilesFace<Address = string> {
   /**
    * Read a byte window of one file.
    * @param sessionId - the Session whose ACL the read must use.
-   * @param path - absolute path or a path the Session's workspace resolves.
+   * @param address - local snapshot path in the negotiated wire format.
    * @param options - byte window; omitted means the whole file under the Host cap.
    * @param signal - cancellation.
    * @returns the window, with the offset it actually answered and whether it reached EOF.
    */
   readBytes(
     sessionId: string,
-    path: string,
-    options: { readonly range?: { readonly offset: number, readonly length: number } },
+    address: Address,
+    options: Pick<WorkspaceByteReadOptions, 'range'>,
     signal: AbortSignal,
-  ): Promise<RemoteResult<WorkspaceFileBytes>>
+  ): Promise<PageResult>
 }
 
 /**
@@ -87,7 +72,15 @@ export interface WorkspaceFilesFace {
  * @returns the namespace, or undefined when it is absent.
  */
 export function workspaceFilesOf(ctx: object): WorkspaceFilesFace | undefined {
-  return remoteNamespaceOf<WorkspaceFilesFace>(ctx, 'workspaceFiles')
+  const registry = clientServiceOf<TypertRegistryContract>(ctx, 'typert')
+  const address = registry?.remotes.get('workspaceFiles/readBytes')?.parameters[1]?.wire
+  if (address === 'path') return remoteNamespaceOf<WorkspaceFilesFace>(ctx, 'workspaceFiles')
+  if (address !== 'location') return undefined
+  const remote = remoteNamespaceOf<WorkspaceFilesFace<{ readonly path: string }>>(ctx, 'workspaceFiles')
+  if (remote === undefined) return undefined
+  return {
+    readBytes: (sessionId, path, options, signal) => remote.readBytes(sessionId, { path }, options, signal),
+  }
 }
 
 /**
@@ -220,7 +213,7 @@ export function evidenceReadPage(
       readPage: async () => ({
         kind: 'denied',
         detail: files === undefined
-          ? 'this client has no workspace file service'
+          ? 'the workspaceFiles/readBytes service or its address protocol is unavailable'
           : 'this page was not given the snapshot store root',
       }),
     }

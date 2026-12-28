@@ -29,15 +29,27 @@ function digestOf(content: string): string {
   return createHash('sha256').update(content).digest('hex')
 }
 
-/** One stored record with a captured copy for `path`. */
-function record(sessionId: string, turn: number, path: string | undefined, coverage: TurnCoverage = OBSERVED): StoredSnapshot {
+/**
+ * One stored record with a captured pre-state and a proven post-state for
+ * `path`. `before` and `after` are content labels; their digests are what the
+ * index holds.
+ */
+function record(
+  sessionId: string,
+  turn: number,
+  path: string | undefined,
+  coverage: TurnCoverage = OBSERVED,
+  before = `before:${String(path)}`,
+  after = `after:${String(path)}`,
+): StoredSnapshot {
   return {
     sessionId,
     turn,
     entries: path === undefined ? [] : [{
       path,
-      side: { kind: 'file', digest: digestOf(String(turn)), size: 1, binary: false },
+      side: { kind: 'file', digest: digestOf(before), size: 1, binary: false },
       at: 1,
+      after: { kind: 'file', digest: digestOf(after), size: 1, binary: false },
     }],
     coverage,
   }
@@ -103,8 +115,9 @@ test('a complete span with captured paths is available, and counts distinct path
   const files = store('session-1', [
     record('session-1', 1, '/work/a.txt'),
     record('session-1', 2, '/work/b.txt'),
-    // The same path in two Turns is one candidate, not two.
-    record('session-1', 3, '/work/a.txt'),
+    // The same path in two Turns is one candidate, not two. Turn 3's captured
+    // pre-state is what Turn 1 left behind, so the chain is continuous.
+    record('session-1', 3, '/work/a.txt', OBSERVED, 'after:/work/a.txt', 'after:/work/a.txt:2'),
   ])
   const evidence = await query(files, { fromTurn: 1, throughTurn: 3 })
   assert.equal(evidence.state, 'available')
@@ -112,11 +125,55 @@ test('a complete span with captured paths is available, and counts distinct path
   assert.deepEqual(evidence.integrity, { kind: 'complete' })
 })
 
+test('a legacy index without a proven post-turn state is not a restore candidate', async () => {
+  const legacy: StoredSnapshot = {
+    sessionId: 'session-1',
+    turn: 1,
+    entries: [{
+      path: '/work/legacy.txt',
+      side: { kind: 'file', digest: digestOf('before'), size: 1, binary: false },
+      at: 1,
+    }],
+    coverage: OBSERVED,
+  }
+  const alone = await query(store('session-1', [legacy]))
+  assert.equal(alone.state, 'no-snapshot')
+  assert.equal(alone.reason, 'unverified')
+  assert.equal(alone.candidates, 0)
+  assert.match(alone.detail ?? '', /post-turn state/u)
+
+  const mixed = await query(store('session-1', [legacy, record('session-1', 2, '/work/proven.txt')]), { throughTurn: 2 })
+  assert.equal(mixed.state, 'partial')
+  assert.equal(mixed.candidates, 1, 'only the path with a proven post-state counts')
+})
+
+test('unusable paths prevent clean and strict results even when the turn was observed', async () => {
+  const session = 'session-1'
+  const masked: StoredSnapshot = {
+    ...record(session, 1, undefined),
+    entries: [{ path: '/large', at: 1, side: { kind: 'masked', reason: 'large' } }],
+  }
+  const remote: StoredSnapshot = {
+    ...record(session, 1, undefined),
+    unrestorable: [{ path: '/remote', reason: 'exec-host' }],
+  }
+  for (const blocked of [masked, remote]) {
+    const alone = await query(store(session, [blocked]))
+    assert.equal(alone.state, 'no-snapshot')
+    assert.equal(alone.reason, 'unrestorable')
+    const mixed = await query(store(session, [blocked, record(session, 2, '/local')]), { throughTurn: 2 })
+    assert.equal(mixed.state, 'partial')
+    assert.equal(mixed.candidates, 1)
+  }
+  const later = await query(store(session, [masked, record(session, 2, '/large')]), { throughTurn: 2 })
+  assert.equal(later.candidates, 0, 'a later copy cannot replace a masked earliest state')
+})
+
 test('a readable span with no captures says why, and distinguishes plain text from tools', async () => {
   const plain = await query(store('session-1', [record('session-1', 1, undefined)]))
   assert.equal(plain.state, 'no-snapshot')
   assert.equal(plain.reason, 'plain')
-  assert.match(plain.detail ?? '', /no tool ran/u)
+  assert.match(plain.detail ?? '', /no file changes/u)
 
   const shell = await query(store('session-1', [
     record('session-1', 1, undefined, { ...OBSERVED, opaqueTools: ['pwsh'] }),

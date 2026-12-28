@@ -7,7 +7,7 @@
  * plain, read-only, shell-only, swept, or corrupt spans, and never flashes
  * destructive file buttons while C2 evidence is still loading.
  *
- * Note: single confirmation truth table — see .agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md
+ * Note: single confirmation truth table — see docs/adr/0002-capability-seat-and-confirm-policy.md
  *
  * @module dsh-redo/client/confirm-policy
  */
@@ -97,12 +97,20 @@ export function resolveConfirmPolicy(
         note: { key: 'confirm.snapshotsClean' },
       }
     }
+    if (evidence.reason === 'unverified') {
+      return {
+        mode: 'unrestorable',
+        allowStrictRestore: false,
+        allowLooseRestore: false,
+        note: { key: 'confirm.snapshotsUnverified' },
+      }
+    }
     return {
       mode: 'unrestorable',
       allowStrictRestore: false,
       allowLooseRestore: false,
       note: toolNames === undefined
-        ? { key: 'confirm.snapshotsNone' }
+        ? { key: evidence.reason === 'unrestorable' ? 'confirm.snapshotsBlocked' : 'confirm.snapshotsNone' }
         : { key: 'confirm.snapshotsNoneTools', toolNames },
     }
   }

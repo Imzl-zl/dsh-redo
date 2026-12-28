@@ -16,12 +16,9 @@ import type { RedoTranslate } from './confirm-policy.ts'
 type ImageMediaType = ImageAttachmentRef['mediaType']
 
 /**
- * Bytes read back from the attachment store.
- *
- * `draftFile` copies this view into a fresh `ArrayBuffer` before constructing a
- * `File`, so any `Uint8Array` (whether `ArrayBuffer`-backed or the wider
- * `ArrayBufferLike` signature published by `0.2.2-rc.5`) crosses the same
- * ownership boundary.
+ * Bytes read back from the attachment store. `draftFile` copies the view into
+ * an independent `Uint8Array` before constructing a `File`, so the draft owns
+ * its byte storage regardless of the source buffer's lifetime.
  */
 export type StoredBytes = Uint8Array
 

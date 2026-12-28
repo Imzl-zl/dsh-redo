@@ -17,8 +17,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 import { hideCommandCard } from './command-cards.ts'
 import {
-  covers, deriveHiddenTurns, deriveIntervals,
-  type SupersededInterval, type SurfaceEventLike,
+  covers, deriveHiddenTurns, deriveRewinds,
+  type RewindIndex, type SurfaceEventLike,
 } from './intervals.ts'
 
 /** One live Session binding: its running-state store and its loaded event window. */
@@ -85,7 +85,7 @@ export interface SessionFeeds {
  * @returns identity-stable per-Session readers and a single `dispose()` hook.
  */
 export function createSessionFeeds(ctx: Context): SessionFeeds {
-  const ranges = new Map<string, readonly SupersededInterval[]>()
+  const ranges = new Map<string, RewindIndex>()
   const hiddenTurnsBySession = new Map<string, readonly number[]>()
   const assemblyWarned = new Set<string>()
   const bindingWatches = new Map<string, BindingWatch>()
@@ -93,15 +93,15 @@ export function createSessionFeeds(ctx: Context): SessionFeeds {
   const rangeFeeds = new Map<string, RangeFeed>()
   const commandKeyReaders = new Map<string, () => readonly string[]>()
   const hiddenTurnReaders = new Map<string, () => readonly number[]>()
-  // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+  // Note: docs/adr/0001-performance-without-semantic-loss.md
   const eventsByWindow = new WeakMap<SessionEventWindow, readonly SurfaceEventLike[]>()
   const watchStops: (() => void)[] = []
 
   const currentBinding = (id: string): ClientBinding | undefined => clientSessions(ctx).binding(id as SessionId)
 
   const isSupersededSeq = (sessionId: string, seq: number): boolean => {
-    const intervals = ranges.get(sessionId)
-    return intervals !== undefined && covers(intervals, seq)
+    const rewinds = ranges.get(sessionId)
+    return rewinds !== undefined && covers(rewinds.intervals, seq)
   }
 
   const bindingWatch = (id: string): BindingWatch => {
@@ -186,20 +186,21 @@ export function createSessionFeeds(ctx: Context): SessionFeeds {
       revision += 1
       for (const listener of listeners) listener()
     }
-    const publish = (intervals: readonly SupersededInterval[], hidden: readonly number[]) => {
-      const previous = ranges.get(id)
+    const publish = (rewinds: RewindIndex, hidden: readonly number[], commandsChanged: boolean) => {
+      const previous = ranges.get(id)?.bySource
       const previousHidden = hiddenTurnsBySession.get(id)
       const sameRanges = previous !== undefined
-        && previous.length === intervals.length
-        && previous.every((interval, index) => (
-          interval.from === intervals[index]?.from && interval.to === intervals[index]?.to
-        ))
+        && previous.size === rewinds.bySource.size
+        && [...previous].every(([seq, range]) => {
+          const next = rewinds.bySource.get(seq)
+          return range.from === next?.from && range.to === next.to
+        })
       const sameHidden = previousHidden !== undefined
         && previousHidden.length === hidden.length
         && previousHidden.every((turn, index) => turn === hidden[index])
-      ranges.set(id, intervals)
+      ranges.set(id, rewinds)
       hiddenTurnsBySession.set(id, hidden)
-      if (sameRanges && sameHidden) return
+      if (sameRanges && sameHidden && !commandsChanged) return
       notify()
     }
     const watch = bindingWatch(id)
@@ -208,7 +209,7 @@ export function createSessionFeeds(ctx: Context): SessionFeeds {
     const affectsVisibility = (event: SurfaceEventLike): boolean => (
       event.type === 'turn/start' || event.type === 'turn/end'
       || event.type === 'user/message' || event.type === 'system/message'
-      || (event.surfaceOp !== undefined && covers(ranges.get(id) ?? [], event.seq))
+      || (event.surfaceOp !== undefined && isSupersededSeq(id, event.seq))
     )
     const read = (): void => {
       const binding = watch.current()
@@ -227,16 +228,22 @@ export function createSessionFeeds(ctx: Context): SessionFeeds {
       if (snapshot === lastWindow) return
       const previous = lastWindow
       lastWindow = snapshot
+      const change = snapshot.change
+      const commandsChanged = change.kind === 'replace' || change.kind === 'prepend'
+        || (change.kind === 'append' && change.entries.some(entry => entry.type === 'event' && entry.event.type === 'command/done'))
       if (previous !== undefined && snapshot.revision === previous.revision + 1) {
-        const change = snapshot.change
         if (change.kind === 'append'
-          && !change.entries.some(entry => entry.type === 'event' && affectsVisibility(entry.event))) return
+          && !change.entries.some(entry => entry.type === 'event' && affectsVisibility(entry.event))) {
+          // A settled command changes its Chat node without changing the surface.
+          if (commandsChanged) notify()
+          return
+        }
         if (change.kind === 'settle-assistant'
           && (change.entry === undefined || !affectsVisibility(change.entry.event))) return
       }
       const events = eventsInWindow(snapshot)
-      const intervals = deriveIntervals(events)
-      publish(intervals, deriveHiddenTurns(events, intervals))
+      const rewinds = deriveRewinds(events)
+      publish(rewinds, deriveHiddenTurns(events, rewinds.intervals), commandsChanged)
     }
     watchStops.push(watch.subscribe(read))
     watchStops.push(() => { subscribed?.stop(); subscribed = undefined; lastWindow = undefined })
@@ -299,11 +306,10 @@ export function createSessionFeeds(ctx: Context): SessionFeeds {
         return keys
       }
       const next: string[] = []
+      const bySource = ranges.get(id)?.bySource
+      const ownsRewind = (target: number, seq: number): boolean => bySource?.get(seq)?.from === target
       for (const value of nodes) {
-        const key = hideCommandCard(
-          { kind: value.kind, data: value.data },
-          (seq) => isSupersededSeq(id, seq),
-        )
+        const key = hideCommandCard(value, ownsRewind)
         if (key !== undefined) next.push(key)
       }
       previous = snapshot

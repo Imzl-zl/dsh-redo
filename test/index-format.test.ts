@@ -22,7 +22,8 @@ import test from 'node:test'
 
 import {
   boundaryRelativePath, combineRange, indexRelativePath, isDigest, MAX_COPY_BYTES, objectRelativePath,
-  parseBoundary, parseCoverage, parseSide, parseStoredSnapshot, sessionDirectoryName, turnIssue,
+  mergeSnapshots, parseAfterSide, parseBoundary, parseCoverage, parseSide, parseStoredSnapshot, sessionDirectoryName,
+  trustedAfter, turnIssue,
   type StoredSnapshot, type TurnCoverage, type TurnRead,
 } from '../src/index-format.ts'
 
@@ -233,4 +234,69 @@ test('the first problem wins, and a swept start is explained by the boundary', (
   })
   assert.equal(swept.integrity.kind, 'swept')
   assert.deepEqual(swept.snapshots.map(stored => stored.turn), [4], 'trustworthy Turns are still returned')
+})
+
+// ---------------------------------------------------------------------------
+// Post-Turn state: proven, or explicitly unknown
+// ---------------------------------------------------------------------------
+
+test('an after side is parsed exactly, and an unknown reason outside the known set is rejected', () => {
+  assert.deepEqual(parseAfterSide({ kind: 'absent' }), { kind: 'absent' })
+  const file = { kind: 'file', digest: digestOf('after'), size: 5, binary: false }
+  assert.deepEqual(parseAfterSide(file), file)
+  assert.deepEqual(parseAfterSide({ kind: 'unknown', reason: 'legacy' }), { kind: 'unknown', reason: 'legacy' })
+  assert.equal(parseAfterSide({ kind: 'unknown', reason: 'whatever' }), undefined)
+  assert.equal(parseAfterSide({ kind: 'file', digest: 'not-a-digest', size: 5, binary: false }), undefined)
+  assert.equal(parseAfterSide({ kind: 'file', digest: digestOf('x'), size: -1, binary: false }), undefined)
+  assert.equal(parseAfterSide({ kind: 'masked', reason: 'large' }), undefined)
+})
+
+test('a stored entry keeps its after when present and stays readable without one', () => {
+  const withAfter: StoredSnapshot = {
+    ...record(),
+    entries: [{
+      path: '/work/a.txt',
+      side: { kind: 'file', digest: digestOf('hello'), size: 5, binary: false },
+      at: 1,
+      after: { kind: 'file', digest: digestOf('after'), size: 5, binary: false },
+    }],
+  }
+  const parsed = parseStoredSnapshot(withAfter, 'session-1', 3)
+  assert.deepEqual(parsed?.entries[0]?.after, withAfter.entries[0]?.after)
+  const legacy = parseStoredSnapshot(record(), 'session-1', 3)
+  assert.equal(legacy?.entries[0]?.after, undefined)
+  assert.equal(trustedAfter(legacy?.entries[0] ?? withAfter.entries[0]!), undefined)
+  assert.equal(trustedAfter(withAfter.entries[0]!), withAfter.entries[0]?.after)
+  // An off-format after makes the whole record off-format, never "unknown".
+  assert.equal(parseStoredSnapshot({
+    ...withAfter,
+    entries: [{ ...withAfter.entries[0], after: { kind: 'unknown', reason: 'bogus' } }],
+  }, 'session-1', 3), undefined)
+})
+
+test('merging keeps the last proven after only while the span chain is continuous', () => {
+  const entry = (before: string, after?: string) => ({
+    path: '/work/a.txt',
+    side: { kind: 'file' as const, digest: digestOf(before), size: before.length, binary: false },
+    at: 1,
+    ...after === undefined ? {} : { after: { kind: 'file' as const, digest: digestOf(after), size: after.length, binary: false } },
+  })
+  const snapshot = (turn: number, before: string, after?: string): StoredSnapshot => ({
+    sessionId: 'session-1', turn, entries: [entry(before, after)],
+  })
+
+  // A -> B in turn 1, B -> C in turn 2: the chain holds, so the merged after is C.
+  const continuous = mergeSnapshots([snapshot(1, 'A', 'B'), snapshot(2, 'B', 'C')])
+  assert.deepEqual(continuous?.entries[0]?.side.kind === 'file' && continuous.entries[0].side.digest, digestOf('A'))
+  assert.deepEqual(trustedAfter(continuous!.entries[0]!), { kind: 'file', digest: digestOf('C'), size: 1, binary: false })
+
+  // Turn 2 saw A, not the B turn 1 left: something else changed the file in between.
+  const broken = mergeSnapshots([snapshot(1, 'A', 'B'), snapshot(2, 'A', 'C')])
+  assert.deepEqual(broken?.entries[0]?.after, { kind: 'unknown', reason: 'chain-broken' })
+  assert.equal(trustedAfter(broken!.entries[0]!), undefined)
+
+  // An index from before after-state capture can never become trusted by merging.
+  const legacy = mergeSnapshots([snapshot(1, 'A'), snapshot(2, 'A', 'C')])
+  assert.deepEqual(legacy?.entries[0]?.after, { kind: 'unknown', reason: 'legacy' })
+  assert.equal(trustedAfter(legacy!.entries[0]!), undefined)
 })

@@ -14,7 +14,7 @@
  *
  * Zero semver checks, zero `try/catch` slot probes, zero `SlotMap` merges.
  *
- * Note: capability-driven dual-slot arbitration — see .agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md
+ * Note: capability-driven dual-slot arbitration — see docs/adr/0002-capability-seat-and-confirm-policy.md
  *
  * @module dsh-redo/client/seat-arbitration
  */
@@ -22,7 +22,7 @@
 import type { ComponentType } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 
-/** Standard session-scoped runtime props shared by both chat seats on both hosts. */
+/** Standard session-scoped runtime props shared by both chat seats across supported hosts. */
 export type SessionSlotRuntimeProps = Omit<PropsRuntime<'conversation.chat.turnTail'>, 'turn' | 'seq' | 'openFile'>
 
 /** Full props handed to one `conversation.chat.user-actions` entry. */

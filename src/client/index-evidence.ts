@@ -27,7 +27,7 @@
  */
 
 import {
-  boundaryRelativePath, combineRange, indexRelativePath, parseBoundary, parseStoredSnapshot, turnIssue,
+  boundaryRelativePath, combineRange, indexRelativePath, mergeSnapshots, parseBoundary, parseStoredSnapshot, trustedAfter,
   type BoundaryRead, type RangeIntegrity, type StoredSnapshot, type TurnRead,
 } from '../index-format.ts'
 
@@ -113,6 +113,13 @@ export type NoSnapshotReason =
   | 'plain'
   /** Tools ran but nothing was captured: a shell command, or an opaque tool. */
   | 'tools-without-capture'
+  | 'unrestorable'
+  /**
+   * Paths were captured, but none has a proven post-Turn state (an index from
+   * before post-state capture, or a result that could not be proven), so no
+   * path may be overwritten.
+   */
+  | 'unverified'
 
 /** What the panel shows about one span's snapshot evidence. */
 export interface IndexEvidence {
@@ -122,7 +129,7 @@ export interface IndexEvidence {
   readonly candidates: number
   /** The span's completeness, from the shared reducer. */
   readonly integrity: RangeIntegrity
-  /** Why there is no snapshot, for the two `no-snapshot` cases. */
+  /** Why the span has no usable snapshots. */
   readonly reason?: NoSnapshotReason
   /** Readable Turn records whose tools may have changed files without capture. */
   readonly opaqueTools?: readonly string[]
@@ -372,42 +379,31 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
 
     const range = combineRange(query.fromTurn, query.throughTurn, reads, boundary.read)
     const opaqueTools = range.opaqueTools.length === 0 ? {} : { opaqueTools: range.opaqueTools }
-    const candidates = new Set<string>()
-    for (const snapshot of range.snapshots) {
-      for (const entry of snapshot.entries) {
-        if (entry.side.kind === 'file' || entry.side.kind === 'absent') candidates.add(entry.path)
+    const merged = mergeSnapshots(range.snapshots)
+    const entries = merged?.entries ?? []
+    // Only a path whose pre-state was captured *and* whose post-Turn state was
+    // proven can be put back; an old index without `after` is readable evidence
+    // but not a restore candidate.
+    const candidates = entries.filter(entry => entry.side.kind !== 'masked' && trustedAfter(entry) !== undefined).length
+    const blocked = candidates < entries.length || (merged?.unrestorable?.length ?? 0) > 0
+    if (candidates > 0) {
+      if (!blocked && range.integrity.kind === 'complete') {
+        return { state: 'available', candidates, integrity: range.integrity }
       }
-    }
-    // The candidate count is what separates "there is something to put back" from
-    // "there is nothing", which is the distinction the panel phrases.
-    if (candidates.size > 0) {
-      return range.integrity.kind === 'complete'
-        ? { state: 'available', candidates: candidates.size, integrity: range.integrity }
-        : {
-            state: 'partial',
-            candidates: candidates.size,
-            integrity: range.integrity,
-            ...opaqueTools,
-            detail: range.integrity.detail,
-          }
+      return {
+        state: 'partial',
+        candidates,
+        integrity: range.integrity,
+        ...opaqueTools,
+        detail: range.integrity.kind === 'complete'
+          ? 'some paths have no usable pre-state or no proven post-turn state'
+          : range.integrity.detail,
+      }
     }
     // No candidates at all. That is only "no snapshot" when the records could be
     // read: a missing or corrupt index is a query that saw too little, not a span
     // that has nothing.
-    if (range.integrity.kind === 'swept') {
-      // Retention reclaimed the early Turns: there is nothing left to put back,
-      // and saying "nothing changed" here would be a claim the store cannot
-      // support. The reducer's own detail names retention, which is the useful
-      // part for the user.
-      return {
-        state: 'unknown',
-        candidates: 0,
-        integrity: range.integrity,
-        ...opaqueTools,
-        detail: range.integrity.detail,
-      }
-    }
-    if (range.integrity.kind === 'corrupt') {
+    if (range.integrity.kind === 'swept' || range.integrity.kind === 'corrupt') {
       return {
         state: 'unknown',
         candidates: 0,
@@ -422,7 +418,9 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
         ...opaqueTools,
       }
     }
-    const reason = noSnapshotReason(range.snapshots)
+    const unverified = entries.some(entry => entry.side.kind !== 'masked' && trustedAfter(entry) === undefined)
+    const reason = blocked ? (unverified ? 'unverified' : 'unrestorable')
+      : range.integrity.kind === 'complete' ? 'plain' : 'tools-without-capture'
     return {
       state: 'no-snapshot',
       candidates: 0,
@@ -430,28 +428,14 @@ export async function queryIndexEvidence(query: EvidenceQuery): Promise<IndexEvi
       reason,
       ...opaqueTools,
       detail: reason === 'plain'
-        ? 'no tool ran in this span, so nothing could have changed'
-        : 'tools ran in this span but nothing was captured; a terminal command changes files this store cannot see',
+        ? 'no file changes were recorded in the covered span'
+        : reason === 'unverified'
+          ? 'the captured paths have no proven post-turn state, so a restore cannot overwrite the workspace'
+        : blocked ? 'the captured paths have no usable local pre-state'
+          : 'file changes from a terminal command or another unobserved tool cannot be ruled out',
     }
   } catch (error: unknown) {
     if (query.signal.aborted) return unknown('the query was cancelled')
     return unknown(`the index query failed: ${error instanceof Error ? error.message : String(error)}`)
   }
-}
-
-/**
- * Why a readable span still holds no candidates.
- *
- * The shared per-Turn rule answers it: a Turn with no issue is one whose tools
- * could only have written through the store, so an empty capture is "nothing
- * changed". A Turn with an issue is the shell/opaque case, and the panel must not
- * phrase that as "nothing changed".
- *
- * @param snapshots - the span's records.
- * @returns the reason to show.
- */
-function noSnapshotReason(snapshots: readonly StoredSnapshot[]): NoSnapshotReason {
-  // `turnIssue` is the Host's own rule; using it here is what keeps this answer
-  // and a strict restore from disagreeing about the same span.
-  return snapshots.some(snapshot => turnIssue(snapshot) !== undefined) ? 'tools-without-capture' : 'plain'
 }

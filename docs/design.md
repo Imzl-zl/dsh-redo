@@ -2,7 +2,7 @@
 
 面向要改这个插件的人。用户文档见 [README](../README.md)。
 
-> **当前状态（2026-12-24）：** 兼容契约改为范围下界 `engines.dsh: ">=0.3.0-rc.3"`，后续 DSH alpha 与正式版由 DSH 的 `includePrerelease` 求值直接准入；根开发图是 `0.4.0-alpha.1`（cordis `4.2.2-alpha.3` / React `19.3.1`），`TARGETS` 钉住 `0.3.0-rc.3` / `rc.4` / `rc.5` 与 `0.4.0-alpha.1` 四个已验证依赖图。客户端 Remote 关联服务键改为 `ctx.get()` 的 `remote:<ns>` 优先 / `remote.<ns>` 回退（`src/client/remote-namespace.ts`），不再依赖 Cordis 的临时点号兼容层。不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
+> **当前状态（2026-12-27）：** 兼容契约为范围下界 `engines.dsh: ">=0.3.0-rc.3"`，后续 DSH alpha 与正式版由 DSH 的 `includePrerelease` 求值直接准入；根开发图是 `0.4.0-rc.1`（Cordis `4.3.0`、companion `1.3.0`、React `19.3.1`）。`TARGETS` 钉住 `0.3.0-rc.3` / `rc.4` / `rc.5`、`0.4.0-alpha.1` / `alpha.2` / `alpha.3` 与 `rc.1`。客户端 Remote 关联服务键由 `ctx.get()` 先查 `remote:<ns>`，再回退 `remote.<ns>`，后者仍供 Cordis `4.2.1` 的 `0.3` 目标使用。不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
 
 ## 模块职责与已实施项（S01–S15 / U1–U4）
 
@@ -139,7 +139,7 @@ Host 侧的顺序是刻意的：
   （早轮已有前态就保留早轮的；后轮新出现的路径取它首次捕获的前态，后轮新建的文件前态是 `absent`，还原即删除），
   一次性应用并汇总成一份 `RestoreReport`。只还原目标那一轮会让工作区留着模型已经不记得的后续改动。
 - **两档严格度**由调用方选：撤回（`files`）是严格档——`planRestore` 先做**不写盘**的分类，任何路径注定
-  恢复不了（超限 / 符号链接 / 父级 junction / 副本缺失 / exec-host）就在**命令里、开 turn 之前**拒绝（零事件），
+  恢复不了（超限 / 符号链接 / 父级 junction / 副本缺失 / exec-host / 冲突 / 无可信修改后状态）就在**命令里、开 turn 之前**拒绝（零事件），
   预检通过后写盘阶段的失败也照样拒绝撤回并回传计数；仅恢复文件是宽松档——用户只要文件，部分成功加报告
   好过什么都不做，但摘要后会追加 `range incomplete: …`，不会自称完整成功。
 - **顺序不能反**：先还原、再写替换。反过来的话，还原一失败就留下「对话已撤、文件还留着这一轮的工作」两个事实。
@@ -148,11 +148,35 @@ Host 侧的顺序是刻意的：
   送到确认面板，按工具名列出（例如 `pwsh`、`mcp__netcatty__exec`），而不是笼统说“终端改动”。确认面板
   默认内联前三个名称，其余通过可展开控件查看全部；名称只证明
   该调用没有产生可验证的文件快照，不证明它一定改了盘；因此文案是“无法确认文件未改动”。具体命令行参数
-  不进入索引，避免把可能含凭据的参数复制到持久文件，也避免猜测第三方 MCP 工具的参数语义。ToolSearch 的三个
-  临时入口名仍留在 `readOnlyTools` 逃生名单中，搜索后真正调用的 `mcp__…` 工具仍会被记录；名单之外的工具
-  继续 fail-closed。
+   不进入索引，避免把可能含凭据的参数复制到持久文件，也避免猜测第三方 MCP 工具的参数语义。默认只豁免
+   宿主内置的 `read` / `read_image` / `glob` / `grep`；其他工具（含 MCP、未知工具）继续 fail-closed，
+   需要豁免的第三方工具由用户在 `config.readOnlyTools` 显式配置。宿主没有工具自报文件影响的公开接口
+   （[0004](adr/0004-declarative-tool-file-effects.md) 已核对并关闭），插件不发明协议。
 - 快照必须持久：官方 `workspace-changes` 把捕获放在 `tmpdir()` 并随 Session 释放丢弃，展示够用，
   还原则重启即失效，所以这里自己存 `$DSH_HOME`。
+
+### 可信修改后状态与 before / after / current 规则（P1/P2）
+
+只记录 before 时，"当前还是不是 AI 改完的样子"无从判断：`A → B` 后用户改成 `C`，旧实现会直接覆盖回 `A`；
+而把覆盖一律关掉（要求 current == before）又会拒绝 AI 正常改完的 `B`。所以每个 Turn 的每个路径同时记录
+**可信 after**，恢复只在当前内容等于 after（或已经等于 before）时发生：
+
+- **来源**：上游 `fs/observed(target, observation, actor)` 在写入成功后以工具体收到的同一个 `exec` 对象为 actor 发出
+  `{ kind: 'present', version }`（删除为 `{ kind: 'absent' }`）。`TurnExecutionTracker` 只接受"actor 是已知执行、
+  目标在该执行解析过 mutation intent 的集合里"的观察；读工具或其他执行的观察被忽略。`FsVersion` 是**不透明**
+  令牌，只与 `ctx.fs.stat(target).version` 做相等比较，不解析。`tools/execute` 在工具体返回后、把结果交回 loop
+  之前结算 after，后续 step 不会先插进来写文件。
+- **证明**：version 相等后由 `digestFile`（`src/snapshot.ts`）用单句柄读回字节、前后 `fstat` 一致、受 `maxFileBytes`
+  限制，再确认一次 version 仍相等，得到 `{ kind: 'file', digest, size, binary }`；删除则确认 `stat` 为 absent。
+  任何一步不成立都写显式 `unknown` 及原因（`legacy` / `unverified` / `changed` / `failed` / `large` / `chain-broken`），
+  不伪造 after。同 Turn 内最后一次写入胜出，但可信值不会被后来的 unknown 擦掉。
+- **单一决策表**（`decideRestore`，`src/restore.ts` 一处）：current == 可信 after → 还原 before；current == before →
+  `already`（不写盘）；其余 → `conflict`；没有可信 after → `unverified`。`RestoreOptions.overwrite` 已删除，
+  严格与宽松恢复走同一条规则。`RestoreReport` 区分 `restored` / `removed` / `already` / `skipped`。
+- **多轮合并**保留最早 before 与最后可信 after，但只有链连续（后轮捕获的 before 等于前轮可信 after）才可信；
+  断链记为 `chain-broken`，不覆盖。
+- **旧索引**保留可读、可预览、可提取原始副本（`readCopy` 不变），但缺少可信 after 时默认禁止自动覆盖；
+  C2 证据只把"非 masked 且有可信 after"的条目计为可还原候选，全部不可信时显示 `unverified` 而不是"可还原 N 个文件"。
 
 ### 恢复只能作用于被捕获的路径身份（R3）
 
@@ -166,8 +190,9 @@ Host 侧的顺序是刻意的：
 - 这不是第二套分类：预检决定"能不能做"，apply 只是复核"还是不是同一个地方"，规则仍在 `restore.ts` 一处；
 - **如实披露**：Node 没有 `openat`/`O_NOFOLLOW` 原子绑定，验证与写入之间仍有不可消除的残差竞态；
   这里做到的是"每次写前复核并绑定到刚验证的身份"，不是原子写入。跨进程同理（见保留策略）。
-  另外，末级目标只校验"仍是普通文件 / 仍不存在"，不比较文件身份：预检到 apply 之间若有人用同名**新普通文件**
-  替换目标，覆盖或删除的会是那个新文件（覆盖策略本来就是用户确认的语义，但这不是"同一个文件"）。
+  末级目标在规划时记录 `dev + ino` 与当前内容摘要，apply 前重新核对同一身份与摘要：预检到 apply 之间
+  若有人用同名**新普通文件**替换目标，会按 `conflict` 拒绝，不会覆盖或删除那个新文件；硬链接（`nlink !== 1`）
+  同样按冲突处理。
 
 ### 范围完整性：证明不了就拒绝（R4）
 
@@ -177,13 +202,13 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
 - **每个关闭的 Turn 都落一份索引**：真改了文件就记路径，没改就是一条空记录并标明这一轮有没有跑过工具。
   因此"纯文本轮"能被证明为「已知未改」，不会因为"没有索引"被永久堵死；旧索引没有这个字段，按
   **unknown** 读——缺失永远不等于"没改"；
-- **“没跑过工具”与工具执行阶段观测（`src/tool-tracker.ts`）**：执行绑定挂在两版共有的 `tools/execute`（`{ prepend: true }`）而非 `tools/pre-execute`，被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再跳过 `owners` 绑定导致漏捕获。通过 `config.readOnlyTools`（默认 `['read', 'read_image', 'glob', 'grep', 'tool_search', 'deferred_tool_search', 'mcp_tool_search']`，后三项是 ToolSearch 的临时兼容，设 `[]` 可完全关闭按名豁免）放行已知只读工具，其余工具 fail-closed；真正经过 DSH 文件接口的写入继续由运行期 `fs/*-intent` / `fs/observed` 捕获，MCP `readOnlyHint` 不参与判定。没观测到起点的轮、轮关闭后的迟到写入、插件自身恢复写入的轮仍全部记为不可证明完整；
+- **“没跑过工具”与工具执行阶段观测（`src/tool-tracker.ts`）**：执行绑定挂在两版共有的 `tools/execute`（`{ prepend: true }`）而非 `tools/pre-execute`，被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再跳过 `owners` 绑定导致漏捕获。通过 `config.readOnlyTools`（默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可完全关闭按名豁免）放行已知只读工具，其余工具 fail-closed；真正经过 DSH 文件接口的写入继续由运行期 `fs/*-intent` / `fs/observed` 捕获，MCP `readOnlyHint` 不参与判定（宿主适配也不把它带进 `ToolDefinition`）。没观测到起点的轮、轮关闭后的迟到写入仍记为不可证明完整；插件自身的严格恢复写入在发出它的那一轮里按普通修改捕获（`side` = 恢复前状态，`after` = 恢复后状态，逐路径写前捕获、写后记账），因此该轮是可合并的链节而不是 unknown；旧索引遗留的 `selfRestored: true` 仍按不可证明拒绝；
 - **回收先写边界，再删索引**：`sweep` 在删除任何索引之前，先把会话级 `boundary.json`（tmp + rename）
   单调推进到"从这里开始才可能完整"；重启后据此区分 `swept`（被回收）与 `unknown`；
 - `readSnapshotRange` 返回 `integrity`：`complete` / `swept` / `unknown` / `corrupt`，索引解析按格式校验，
   坏文件是 `corrupt` 而不是"当作没有"；
-- 严格档：`integrity !== complete` 或存在任何 skip，就**零文件写入、零 replacement、零新 turn** 拒绝，
-  并说明原因；宽松档只恢复已知项，摘要后追加 `range incomplete: …`；
+- 严格档：预检或**写入前的重新分类**发现 `integrity !== complete` 或任何 skip（含 `conflict` / `unverified`），就**零文件写入、零 replacement、零新 turn** 拒绝，
+  并说明原因；`already`（当前已经是 before）不算失败；写入前重新分类按同一合并快照与完整性重新读盘，因此"确认后到真正写入前文件被改"不会先还原一部分再拒绝整次撤回；apply 内部仍保留逐路径身份/摘要复核，残余竞态下出现部分写入时报告仍如实列出计数与跳过原因；宽松档只恢复已知安全项，摘要后追加 `range incomplete: …` 与已恢复/跳过说明；
 - 索引写入排在本会话的写队列里，读取前 `whenRecorded()` 排空；但 `whenIdle()` 只证明 loop 静止，
   **不等于 fsync**，崩溃持久性没有额外承诺。
 
@@ -209,7 +234,7 @@ A 没恢复、B 恢复了，对话却撤了。现在把完整性当成一等事�
 
 `Config` 用**手写 standard-schema**（`{'~standard': {validate}}`），不引 schemastery：cordis 的 `resolveConfig`
 只读 `Config['~standard'].validate`，手写就能维持零运行时依赖。越界、非整数、非数字或非法工具名一律**抛错**而不是静默取默认值
-（`keepTurns` 1..10000、`keepDays` 1..3650、`maxFileBytes` 1..64MiB、`readOnlyTools` 非空字符串数组、去重、上限 128，默认 `['read', 'read_image', 'glob', 'grep', 'tool_search', 'deferred_tool_search', 'mcp_tool_search']`，设 `[]` 可关闭按名豁免）。
+（`keepTurns` 1..10000、`keepDays` 1..3650、`maxFileBytes` 1..64MiB、`readOnlyTools` 非空字符串数组、去重、上限 128，默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可关闭按名豁免）。
 
 `fs` 是**必需** inject（`['agents', 'commands', 'fs']`）：cordis 的 inject 只接受服务名，没有可选依赖语法。
 写成 `['fs', { required: false }]` 会被当成两个依赖，fiber 永远停在 `pending`——所有单测绿、宿主里插件没加载。

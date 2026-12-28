@@ -495,7 +495,7 @@ export function apply(ctx: Context): void {
     fileChanges: (target) => turnFileChanges(feeds.windowEvents(sessionId), target),
   })
 
-  // Note: capability-driven dual-slot arbitration — see .agents/notes/implemented/2026-12-14-capability-slot-and-confirm-policy.md
+  // Note: capability-driven dual-slot arbitration — see docs/adr/0002-capability-seat-and-confirm-policy.md
   const seatPresence = createSeatPresence()
   wireUserActionsSeat(ctx.slots, seatPresence, {
     id: 'redo-user-actions',

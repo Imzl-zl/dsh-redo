@@ -129,13 +129,21 @@ test('the file namespace is resolved across both cordis associated-key spellings
   const face: WorkspaceFilesFace = {
     async readBytes() { return { ok: true, value: { offset: 0, data: new Uint8Array(), eof: true } } },
   }
+  const services = new Map<string, unknown>([['remote:workspaceFiles', face]])
+  assert.equal(workspaceFilesOf(services), undefined, 'no protocol descriptor cannot authorize a guess')
+  const describe = (wire: string) => services.set('typert', {
+    remotes: new Map([['workspaceFiles/readBytes', { parameters: [{}, { wire }, {}] }]]),
+  })
+  assert.equal(workspaceFilesOf(describe('unexpected')), undefined)
   assert.equal(
-    workspaceFilesOf({ get: (name: string) => (name === 'remote:workspaceFiles' ? face : undefined) }),
+    workspaceFilesOf(describe('path')),
     face,
     'DSH 0.4+ registers the colon key',
   )
+  services.delete('remote:workspaceFiles')
+  services.set('remote.workspaceFiles', face)
   assert.equal(
-    workspaceFilesOf({ get: (name: string) => (name === 'remote.workspaceFiles' ? face : undefined) }),
+    workspaceFilesOf(services),
     face,
     'DSH 0.3 (cordis 4.2.1) registers the dotted key',
   )

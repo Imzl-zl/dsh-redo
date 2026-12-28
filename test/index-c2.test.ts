@@ -20,12 +20,14 @@ import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-workspace-files/remote'
 
 import { TurnCapture, recordEmptyTurn, sweepRetention, whenRecorded } from '../src/record.ts'
 import { queryIndexEvidence } from '../src/client/index-evidence.ts'
-import { makeReadPage, storePath, type WorkspaceFilesFace } from '../src/client/index-source.ts'
+import { evidenceReadPage, makeReadPage, storePath, workspaceFilesOf, type WorkspaceFilesFace } from '../src/client/index-source.ts'
 import type { TurnCoverage } from '../src/index-format.ts'
 import { boundaryRelativePath, indexRelativePath } from '../src/index-format.ts'
+import { afterOf } from './support/after.ts'
 
 const OBSERVED: TurnCoverage = {
   observedFromStart: true,
@@ -53,10 +55,6 @@ function storeConfig(root: string) {
 function fileService(root: string): WorkspaceFilesFace {
   return {
     async readBytes(sessionId, path, options) {
-      // The real Remote authorizes per call: a path outside the calling Session's
-      // own directory is refused, not served. Modelling that is what makes the
-      // isolation assertions mean anything — a permissive fake would happily serve
-      // another Session's index.
       const normalized = path.replace(/\\/gu, '/')
       if (!normalized.includes(`/index/${sessionId}/`)) {
         throw Object.assign(new Error(`${path} is outside the Session scope`), { code: 'workspace-file/denied' })
@@ -101,6 +99,8 @@ test('an index the Host wrote is read back by the page as available evidence', a
     const capture = new TurnCapture(config as never, sessionId, 1, () => {})
     capture.capture(file)
     await capture.settled()
+    await writeFile(file, 'after the write')
+    capture.recordAfter(file, await afterOf(file))
     await capture.close(OBSERVED)
     await recordEmptyTurn(config as never, sessionId, 2, OBSERVED)
 
@@ -115,10 +115,23 @@ test('an index the Host wrote is read back by the page as available evidence', a
     assert.equal(storePath(boot, indexRelativePath(sessionId, 1)), join(root, 'index', sessionId, '1.json'))
     await assert.doesNotReject(readFile(storePath(boot, indexRelativePath(sessionId, 1)) as string))
 
-    const { readPage, available } = {
-      available: true,
-      readPage: makeReadPage(fileService(root), sessionId, boot),
+    const descriptors = new Map(TYPERT_REMOTE.descriptors.map(item => [`${item.namespace}/${item.method}`, item]))
+    const method = descriptors.get('workspaceFiles/readBytes')
+    assert.ok(method)
+    const schemas = method.parameters.map(parameter => {
+      assert.equal(parameter.codec.mode, 'strict')
+      return parameter.codec.create()
+    })
+    const disk = fileService(root)
+    const remote = {
+      async readBytes(id: string, address: string | { path: string }, options: Parameters<WorkspaceFilesFace['readBytes']>[2], signal: AbortSignal) {
+        const args = [id, address, options]
+        schemas.forEach((schema, index) => schema.parse(args[index]))
+        return disk.readBytes(id, typeof address === 'string' ? address : address.path, options, signal)
+      },
     }
+    const services = new Map<string, unknown>([['typert', { remotes: descriptors }], ['remote:workspaceFiles', remote]])
+    const { readPage, available } = evidenceReadPage(workspaceFilesOf(services), sessionId, boot)
     const evidence = await queryIndexEvidence({
       sessionId,
       fromTurn: 1,
@@ -257,6 +270,8 @@ test('two Sessions in one store never see each other, and concurrent queries sta
     const capture = new TurnCapture(config as never, 'session-one', 1, () => {})
     capture.capture(file)
     await capture.settled()
+    await writeFile(file, 'changed by the turn')
+    capture.recordAfter(file, await afterOf(file))
     await capture.close(OBSERVED)
     await recordEmptyTurn(config as never, 'session-two', 1, OBSERVED)
     await whenRecorded('session-one')
@@ -349,6 +364,9 @@ async function stageLargeIndex(root: string, sessionId: string, turn: number, en
     path: join(root, 'work', 'file-' + String(index) + '.txt'),
     side: { kind: 'file', digest: String(index).padStart(64, '0'), size: 1, binary: false },
     at: 1,
+    // Staged Turns share paths; matching pre- and post-state keeps the chain
+    // continuous so the paging test measures reading, not conflict rules.
+    after: { kind: 'file', digest: String(index).padStart(64, '0'), size: 1, binary: false },
   }))
   const record = { sessionId, turn, entries: siblings, coverage: OBSERVED }
   await mkdir(join(root, 'index', sessionId), { recursive: true })

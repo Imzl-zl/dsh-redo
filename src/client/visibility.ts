@@ -25,7 +25,7 @@ interface FlowMarks {
   readonly refresh: (added?: readonly Element[]) => void
 }
 
-// Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+// Note: docs/adr/0001-performance-without-semantic-loss.md
 const TURN_MARKS = new WeakMap<Element, FlowMarks>()
 const FLOW_ITEMS = '[data-chat-turn], [data-chat-node-key]'
 const FLOW_SLOT = '[data-slot="conversation.chat.flow"]'
@@ -114,7 +114,11 @@ function markTurn(flow: Element, kind: 'turn' | 'command', read: () => readonly 
           continue
         }
         const nodeKey = item.getAttribute('data-chat-node-key')
-        const hide = turns.has(item.getAttribute('data-chat-turn') ?? '')
+        // The host can position a log-only command in whichever Turn was open
+        // when it ran. Its card has an independent lifecycle and outcome.
+        const kind = item.getAttribute('data-chat-flow-kind')
+        const commandRow = kind === 'command' || kind === 'command-input' || kind === 'manual-compaction'
+        const hide = (!commandRow && turns.has(item.getAttribute('data-chat-turn') ?? ''))
           || (nodeKey !== null && [...commands].some(key => nodeKey.endsWith(key)))
         if (hide && !marked.has(item)) {
           item.setAttribute('data-dsh-redo-hidden', '')

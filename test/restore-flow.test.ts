@@ -35,6 +35,7 @@ import {
   createFakeContext, createLoop, runRedo, StubSession,
   type LoopOptions, type StubEvent,
 } from './support/fake-loop.ts'
+import { afterOf } from './support/after.ts'
 import { coverage, OBSERVED } from './support/coverage.ts'
 
 /** Seq of the first Turn's human message; the second Turn's is {@link SECOND_USER}. */
@@ -151,11 +152,13 @@ async function seedTurn(config: StoreConfig, turn: number, files: readonly Seede
   const capture = new TurnCapture(config, 'session-restore', turn, () => {})
   for (const file of files) capture.capture(file.path)
   await capture.settled()
-  await capture.close(OBSERVED)
   for (const file of files) {
     if (file.after === null) await rm(file.path, { force: true })
     else await writeFile(file.path, file.after)
   }
+  // The Turn's proven post-state is what its tools left on disk.
+  for (const file of files) capture.recordAfter(file.path, await afterOf(file.path))
+  await capture.close(OBSERVED)
 }
 
 /** Whether a path exists. */
@@ -272,15 +275,82 @@ test('a retraction restores every Turn from the target onward, merged', async ()
     // The counts ride the result text, which is how the row reports them.
     assert.deepEqual(parseRestoreSummary(result.text), { restored: 2, removed: 1, skipped: 0 })
 
-    // The retraction Turn wrote files through its own restore, and those writes
-    // are not in its capture set: its record must not claim "nothing changed",
-    // or a later wider retraction would certify a state it cannot undo.
+    // The retraction Turn's own restore writes are captured like any other
+    // mutation of that Turn: its record states what each rewrite left behind,
+    // so a later, wider retraction can merge through it instead of refusing.
     await whenRecorded('session-restore')
     const written = await readTurnSnapshot({ root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }, 'session-restore', 3)
     assert.ok(written !== undefined, 'the retraction Turn still records its own state')
-    assert.equal(written.coverage?.selfRestored, true, 'a Turn this plugin wrote through must say so')
+    assert.equal(written.coverage?.selfRestored, false, 'restore writes are captured, not an unprovable gap')
+    assert.deepEqual(
+      written.entries.map(entry => [entry.path, entry.after?.kind]),
+      [[early, 'file'], [late, 'file'], [created, 'absent']],
+      'the restore Turn records the restored state of every path it rewrote',
+    )
+    assert.deepEqual(
+      written.entries.find(entry => entry.path === early)?.after,
+      await afterOf(early),
+      'the recorded after side is the captured pre-Turn state now on disk',
+    )
     const range = await readSnapshotRange({ root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }, 'session-restore', 3, 3)
-    assert.equal(range.integrity.kind, 'unknown', 'a wider retraction across it must refuse')
+    assert.equal(range.integrity.kind, 'complete', 'the restore Turn is a provable link in the chain')
+  } finally {
+    await settleThenRemove(root)
+  }
+})
+
+/** Three answered Turns, so a wider retraction can merge through a retraction Turn. */
+function threeTurnLog(): StubEvent[] {
+  const events = twoTurnLog()
+  const push = (type: string, data: unknown, extra: Omit<Partial<StubEvent>, 'seq'> = {}): void => {
+    events.push({ seq: events.length, time: 1, type, data, ...extra })
+  }
+  push('turn/start', { turn: 3 })
+  push('step/start', { turn: 3, step: 1 })
+  push('user/message', {
+    turn: 3,
+    step: 1,
+    role: 'user',
+    content: [{ type: 'text', text: 'third question' }],
+    source: { kind: 'user', rpcId: 'third-rpc' },
+  }, { surfaceOp: 'append' })
+  push('assistant/message', {
+    turn: 3,
+    step: 1,
+    message: { role: 'assistant', source: { kind: 'assistant' }, content: [{ type: 'text', text: 'third answer' }] },
+  }, { surfaceOp: 'append' })
+  push('step/end', { turn: 3, step: 1 })
+  push('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  return events
+}
+
+test('a wider retraction after an earlier retraction merges through the restore Turn', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-rewind-twice-'))
+  try {
+    const shared = join(root, 'shared.txt')
+    const made = join(root, 'made.txt')
+    const config: StoreConfig = { root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }
+    await seedTurn(config, 1, [{ path: shared, before: 'base', after: 'after turn 1' }])
+    await seedTurn(config, 2, [
+      { path: shared, before: 'after turn 1', after: 'after turn 2' },
+      { path: made, before: null, after: 'made in turn 2' },
+    ])
+    await seedTurn(config, 3, [{ path: shared, before: 'after turn 2', after: 'after turn 3' }])
+
+    const { commands, loop } = harness(root, threeTurnLog())
+    // Turn 2's message is seq 9: retracting it restores `shared` to the state
+    // after Turn 1 and deletes the file Turn 2 created.
+    const first = await runRedo(commands, loop.agent, `${String(SECOND_USER)} files`)
+    assert.equal(first.kind, 'success', first.text)
+    assert.equal(await readFile(shared, 'utf8'), 'after turn 1')
+    await assert.rejects(readFile(made, 'utf8'), { code: 'ENOENT' })
+
+    // The retraction Turn is now between Turn 1 and the workspace. Retracting
+    // Turn 1 must merge through it: before Turn 1 the path was `base`.
+    const second = await runRedo(commands, loop.agent, `${String(FIRST_USER)} files`)
+    assert.equal(second.kind, 'success', second.text)
+    assert.equal(await readFile(shared, 'utf8'), 'base')
+    await assert.rejects(readFile(made, 'utf8'), { code: 'ENOENT' })
   } finally {
     await settleThenRemove(root)
   }
@@ -353,11 +423,47 @@ test('a path replaced after the pre-flight refuses the retraction and lands no r
     const result = await pending
 
     assert.equal(result.kind, 'error')
-    assert.match(result.text ?? '', /changed since the turn/)
+    assert.match(result.text ?? '', /is not a regular file/)
     // The plan said yes, the disk said no: the conversation keeps its messages,
     // and only the turn the loop opened for the sentinel was cancelled.
     assert.equal(session.events.slice(from).some(event => event.type === 'system/message'), false)
     assert.equal((await stat(file)).isDirectory(), true, 'the replacement directory must not be written through')
+  } finally {
+    await settleThenRemove(root)
+  }
+})
+
+test('a file changed between the pre-flight and the apply refuses with zero writes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redo-apply-replan-'))
+  try {
+    const first = join(root, 'first.txt')
+    const second = join(root, 'second.txt')
+    await seedTurn({ root: join(root, 'redo', 'snapshots'), maxBytes: 1024 * 1024 }, 1, [
+      { path: first, before: 'first before', after: 'first after' },
+      { path: second, before: 'second before', after: 'second after' },
+    ])
+    await seedEmptyTurn(root, 2)
+    const { commands, session, loop } = harness(root, twoTurnLog(), { manual: true })
+    const from = session.events.length
+
+    const pending = runRedo(commands, loop.agent, `${String(FIRST_USER)} files`)
+    await waitFor(() => loop.agent.inbox.nextTurn.length === 1)
+    // The user edits the second file while the first would still be restored by
+    // the pre-flighted plan: the fresh classification must refuse before writing
+    // anything, not restore the first and then skip the second.
+    await writeFile(second, 'user edit after planning')
+    await loop.runTurn()
+    const result = await pending
+
+    assert.equal(result.kind, 'error')
+    assert.match(result.text ?? '', /changed since the turn/)
+    assert.equal(await readFile(first, 'utf8'), 'first after', 'no path may be written when the span is refused at apply time')
+    assert.equal(await readFile(second, 'utf8'), 'user edit after planning')
+    assert.equal(
+      session.events.slice(from).some(event => event.type === 'system/message'),
+      false,
+      'the conversation keeps its messages',
+    )
   } finally {
     await settleThenRemove(root)
   }
@@ -611,6 +717,29 @@ test('a retry rewinds and sends the original content inside one turn', async () 
     await settleThenRemove(root)
   }
 })
+
+for (const mode of ['retry-files', 'files']) {
+  test(`${mode} leaves files and surface untouched on cancellation during request preparation`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-redo-cancel-'))
+    try {
+      const file = join(root, 'notes')
+      const { commands, context, session, loop, config } = harness(root, twoTurnLog())
+      await seedTurn(config, 1, [{ path: file, before: 'original', after: 'current' }])
+      await seedEmptyTurn(root, 2)
+      const surface = [...session.surface.nodes]
+      context.on('agent/request', async () => {
+        loop.agent.cancel({ kind: 'hook', reason: 'user cancellation' }, { keepInbox: true })
+        return { provider: 'mock', model: 'mock' }
+      })
+      const result = await runRedo(commands, loop.agent, `${String(FIRST_USER)} ${mode}`)
+      assert.equal(await readFile(file, 'utf8'), 'current')
+      assert.deepEqual(session.surface.nodes, surface)
+      assert.equal(result.kind, 'error')
+    } finally {
+      await settleThenRemove(root)
+    }
+  })
+}
 
 test('retry-files restores the workspace before it sends the original content', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-redo-retry-files-'))
@@ -870,9 +999,10 @@ test('a mixed exec-host and missing-copy span refuses the strict retraction with
     capture.capture(local)
     await capture.settled()
     capture.noteUnrestorable('/srv/app/shared.txt', 'exec-host')
+    await writeFile(local, 'local after')
+    capture.recordAfter(local, await afterOf(local))
     const stored = await capture.close(OBSERVED)
     assert.ok(stored !== undefined)
-    await writeFile(local, 'local after')
     // The local Turn's copy is gone as well, so the span is not restorable for
     // two independent reasons.
     const side = stored.entries[0]?.side

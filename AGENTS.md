@@ -6,15 +6,19 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 ## 当前收口任务
 
-**2026-12-24 宿主兼容收口**：`engines.dsh` 改为范围下界 `>=0.3.0-rc.3`（DSH 以 `includePrerelease` 求值，后续 alpha / 正式版直接准入），根开发图升到 `0.4.0-alpha.1`（cordis `4.2.2-alpha.3` + companion `1.2.2-alpha.3` + React `19.3.1`），目标表补齐 `0.3.0-rc.5` 与 `0.4.0-alpha.1`；客户端 Remote 关联服务键改走 `ctx.get()` 的 `remote:<ns>` 优先 / `remote.<ns>` 回退（`src/client/remote-namespace.ts`），顶层 `inject` 删除 `remote.commands`、可选 `remote.workspaceFiles` fiber 删除，避免 Cordis 未来移除点号兼容层后插件 fiber 挂起。
+**2026-12-28 撤回安全 P0–P3（当前）**：见[撤回安全计划](<docs/plans/2026-12-28-rewind-safety.md>)、[ADR 0007](docs/adr/0007-trusted-after-state-and-conflict-restore.md)。`SnapshotEntry.after` 记录可信修改后状态（`absent` / `file(digest,size,binary)` / `unknown(reason)`）：只在执行对象身份匹配、该执行解析过 mutation intent、工具成功、`fs/observed` 的 version 与 `ctx.fs.stat(target).version` 相等、单句柄稳定读回后再次确认 version 时成立；`FsVersion` 只做相等比较不解析。`src/restore.ts` 的唯一 `decideRestore` 规则：current == 可信 after → 还原 before；current == before → `already`（不写盘）；其余 `conflict`；无可信 after → `unverified`。`RestoreOptions.overwrite` 已删除；多轮合并保留最早 before + 最后可信 after，断链 `chain-broken`；旧索引可读/可预览/可提取副本但不可自动覆盖；C2 只把有可信 after 的路径计为可还原候选。严格恢复在命令预检与 `agent/request` 写入前各分类一次：任何 skip 零文件写入、拒绝且不写 replacement（预检到写入前的磁盘变化因此不会产生部分还原）；恢复轮自身的写入按单路径写前捕获 `side`、写后记录 `after`，该轮索引是完整可合并链节，之后撤回更早消息可穿过它；旧索引的 `selfRestored: true` 继续拒绝。`chain-broken` / `conflict` 文案说明"在捕获轮次之外被修改"（不声称能区分修改者）。测试含上游真实 `@deepseek-ai/dsh-tool-fs@0.4.0-rc.1`（devDependency，仅测试）的 `edit` / `write` / `apply_patch` 端到端冲突用例，以及恢复轮后再撤回、应用前冲突零写入回归；根图通过 typecheck、391 项测试（390 通过 / 1 Windows symlink 跳过）、build、check-contract、check-build。P4 已核对宿主无公开文件影响接口并关闭（不实施、不发明协议）；P5 路径级预览、P6 七目标隔离与真机 GUI、P7 发布收口未实施；未 commit/tag/push/发布。
+
+**2026-12-27 宿主兼容收口**：`engines.dsh` 保持范围下界 `>=0.3.0-rc.3`；根开发图升到 `0.4.0-rc.1`（Cordis `4.3.0` + companion `1.3.0` + React `19.3.1`），目标表加入 `0.4.0-alpha.2` / `alpha.3` / `rc.1`。上游 tag 核实后未发现需要新增运行时分支的宿主 API 变化。`ToolExecution.host` 在兼容下界 rc3 已存在，删除了针对已不支持 0.2.2 的类型强转；`remote.<ns>` 回退继续保留，因为 rc4/rc5 仍使用 Cordis `4.2.1`。
+
+- **2026-12-27 验证证据**：根 `0.4.0-rc.1` 与隔离 `0.3.0-rc.3` / `rc.4` / `rc.5`、`0.4.0-alpha.1` / `alpha.2` / `alpha.3` / `rc.1` 七个依赖图均通过 typecheck、361 项测试（360 通过 / 1 Windows symlink 跳过）、build、contract、build artifact check。五个新增宿主版本分别用独立 `npx` 进程与 `DSH_HOME` 安装同一个 tarball（SHA-256 `e4ec3e8dbb3e09ce3b1412a60f33aa34ed7d16976e0ad2aafc2bb43a29926476`），`verify-tarball` 均通过，各自 `--dump-config` 都包含插件 bundle，未使用 `allow-version`。这轮没有在五个新目标上执行 Web GUI 对话交互；细节见[验证记录](<docs/plans/verify-2026-12-27-dsh-targets.md>)。未 commit/tag/push/发布。
 
 **2026-12-15 交互位置、文件快照状态闭环、模块化架构优化（[优化方案](<docs/plans/2026-12-14-ux-and-architecture-optimization.md>) U0–U6）与 `0.3.0-rc.2` 支持已落地并通过全量与隔离真机验证**：
 
-- **U1 Host 配置与执行阶段追踪（`src/config.ts`、`src/tool-tracker.ts`）**：工具观测从 `tools/pre-execute` 迁至两版共有的 `tools/execute`（`{ prepend: true }`），被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再漏绑 `owners` 漏捕获写入；新增显式可配置的 `config.readOnlyTools`（当前默认 `['read', 'read_image', 'glob', 'grep', 'tool_search', 'deferred_tool_search', 'mcp_tool_search']`，后三项是 ToolSearch 的临时兼容，设 `[]` 可完全关闭按名豁免，`resolveConfig` 严格校验非空字符串、去重、上限 128），`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。宿主当前没有原生文件影响字段，插件也不自造生态级声明契约：通用声明方向依赖 DSH 上游公开契约，仍是待实施的 [0004](docs/adr/0004-declarative-tool-file-effects.md)；当前生效策略见 [0003](docs/adr/0003-tool-observation-and-read-only-policy.md)。
+- **U1 Host 配置与执行阶段追踪（`src/config.ts`、`src/tool-tracker.ts`）**：工具观测从 `tools/pre-execute` 迁至两版共有的 `tools/execute`（`{ prepend: true }`），被审批/guard 拒绝或取消的调用不再进入 `opaqueTools`，前置 `tools/pre-execute` 短路 `{ kind: 'allow' }` 也不再漏绑 `owners` 漏捕获写入；新增显式可配置的 `config.readOnlyTools`（当前默认 `['read', 'read_image', 'glob', 'grep']`，设 `[]` 可完全关闭按名豁免，`resolveConfig` 严格校验非空字符串、去重、上限 128），`bash`/`pwsh`/`run_code`/`str_replace_editor`/MCP/未知工具继续 fail-closed。宿主没有原生文件影响字段（MCP 注解也未进入 `ToolDefinition`，`workspaceChanges` 只是工作区级摘要），插件不自造生态级声明契约；[0004](docs/adr/0004-declarative-tool-file-effects.md) 已核对并关闭（不实施），最终生效策略见 [0003](docs/adr/0003-tool-observation-and-read-only-policy.md)。
 - **U2 客户端唯一确认决策表与错误本地化（`src/client/confirm-policy.ts`、`src/protocol.ts`、`src/client/locales.ts`、`src/client/index-evidence.ts`）**：纯函数 `resolveConfirmPolicy(pending, evidence)` 统一驱动 7 态确认面板（`none` / `checking` / `available` / `clean` / `partial` / `unrestorable` / `unknown`）；`fileChanges === 'none'` 跳过 C2 查询（0 次 `readBytes`）；`checking` 不闪现红色文件按钮；`no-snapshot (plain / tools-without-capture)` 与 0 候选的 `swept`/`corrupt`（已修复 0 候选损坏索引保留 `integrity.kind === 'corrupt'`）隐藏必然失败的文件按钮；`partial` 仅提供「仅撤回对话」+ 宽松「仅还原已捕获文件」。`parseHostRefusal` 保留 Host 英文日志并由客户端 `localizeFailure` 按 `zh`/`en` 渲染简洁提示，未知文本原样透传。
 - **U3 能力驱动双槽位选位与确认面（`src/client/seat-arbitration.ts`、`src/client/chat-targets.ts`、`src/client/components.tsx`、`src/client/styles.ts`）**：通过宿主官方 `ctx.slots.inject('conversation.chat.user-actions', ...)` 的声明生命周期驱动 `SeatPresence`——宿主声明该槽（`0.3.0-rc.1`）时 `RedoUserActions` 在用户气泡下方 `时间 [复制]` 紧右侧渲染原生 28×28 图标按钮 `↻ 重新生成` / `↶ 撤回`（含失败/无回复轮、`aria-disabled` + `data-unavailable` + `data-action-ongoing` 悬停保持），同时 `RedoTurnTail` 返回 `null` 保证零重复；未声明该槽（`0.2.2-rc.5` 或自定义 `user` 渲染器）时 `RedoTurnTail` 自动兜底。零版本探测、零 `try/catch` 试探、零新增 `any`/双重 `unknown`。`WeakMap<ChatSnapshot, ReadonlyMap<string, RedoTarget>>` 实现 O(1) 查找与流式期 0 次重渲染。确认面板在触发按钮旁打开，无法保持锚点时回退 `conversation.input.dock`；运行中占位、原文恢复及全部反馈由 `input.dock` 的 `RedoOperationPanel` 承接。决策见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 - **U4 职责拆清（S15）**：Host 拆出 `src/config.ts`、`src/tool-tracker.ts`、`src/rewind.ts`（`src/index.ts` 1836 → 612 行，删除死状态 `agentsOf`）；Client 拆出 `src/client/confirm-policy.ts`、`src/client/chat-targets.ts`、`src/client/seat-arbitration.ts`、`src/client/visibility.ts`、`src/client/feeds.ts`、`src/client/components.tsx`、`src/client/styles.ts`（`src/client/index.tsx` 2494 → 528 行）。
-- **当前验证证据**：`0.3.0-rc.2` 根目标与隔离 `%TEMP%\dsh-redo-verify-rc5`（`0.2.2-rc.5` + Cordis `4.1.0` + React `18.3.1`）均通过全套命令（`typecheck`、`npm test` 345 项 / 344 通过 / 1 Windows symlink 跳过、`build`、`check-contract`、`check-build`）及 3 组关键变异核验；隔离 `0.3.0-rc.2` Web GUI（独立 `DSH_HOME`、随机端口、本地网关 `apifuli/gpt-6.1-sol`）实测通过加载、`user-actions` 原生图标行零重复、`read` 失败只读轮显示 `未改动文件` 且隐藏文件按钮、编辑轮 C2 显示 `可还原 1 个文件` + 严格「撤回并还原文件」删除新建文件 + 原文回填 + 刷新后保持隐藏 + `check-sessions` 53 事件 / 0 refused；性能基准 `bench-performance.mjs` 10,000 区间查询中位数 0.54 ms。`engines.dsh` 现为 `0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2`（根目标 `0.3.0-rc.2`）。
+- **当时验证证据（2026-12-15）**：`0.3.0-rc.2` 根目标与隔离 `%TEMP%\dsh-redo-verify-rc5`（`0.2.2-rc.5` + Cordis `4.1.0` + React `18.3.1`）均通过全套命令（`typecheck`、`npm test` 345 项 / 344 通过 / 1 Windows symlink 跳过、`build`、`check-contract`、`check-build`）及 3 组关键变异核验；隔离 `0.3.0-rc.2` Web GUI（独立 `DSH_HOME`、随机端口、本地网关 `apifuli/gpt-6.1-sol`）实测通过加载、`user-actions` 原生图标行零重复、`read` 失败只读轮显示 `未改动文件` 且隐藏文件按钮、编辑轮 C2 显示 `可还原 1 个文件` + 严格「撤回并还原文件」删除新建文件 + 原文回填 + 刷新后保持隐藏 + `check-sessions` 53 事件 / 0 refused；性能基准 `bench-performance.mjs` 10,000 区间查询中位数 0.54 ms。这里的旧宿主集合已被当前 `engines.dsh` 下界替代。
 
 前序基础实施入口为[单一插件双宿主计划](<docs/plans/2026-12-13-single-plugin-dual-host.md>)的 **S01–S16 / N0–N7**（目标：**一个插件版本、同一个安装包兼容 DSH `0.3.0-rc.1` 与 `0.2.2-rc.5`**，不拆仓库、不设 legacy 包/发行线/标签，不按宿主版本探测分支；官方气泡/时间/复制/user.before/第三方按钮全部保留）。当前 UI 与工具观测取舍见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md)、[0003](docs/adr/0003-tool-observation-and-read-only-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 
@@ -41,7 +45,7 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 
 > 交付口径补充：S11 的“按本次 turn 收口”落实为 `turn/end` 或 dispose（`agent/request` 钩子本身没有 signal 通道，所以那里只能靠 token/target/身份复核，已如实披露，不宣称取消可穿透到 apply）。
 
-> 语义安全口径（U1 更新）：`coverage` 出现之前写下的旧 index 仍只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读；工具观测改挂两版共有的 `tools/execute`（`{ prepend: true }`），并用显式可配置的 `config.readOnlyTools` 放行已知只读工具（当前默认豁免 `read` / `read_image` / `glob` / `grep`，以及 ToolSearch 的三个临时入口名；用户可设 `[]` 完全关闭按名豁免，默认前提是 profile 未用会写盘的自定义工具覆盖这些名称）。其余工具按无 `fs` 活动即 fail-closed 处理；真正经过 DSH 文件接口的写入仍由运行期 `fs/*-intent` / `fs/observed` 捕获，MCP `readOnlyHint` 不参与判定；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
+> 语义安全口径（U1 更新）：`coverage` 出现之前写下的旧 index 仍只有 `tools:false` + 空 entries 才算可证明，其余旧索引按 unknown 读；工具观测改挂两版共有的 `tools/execute`（`{ prepend: true }`），并用显式可配置的 `config.readOnlyTools` 放行已知只读工具（当前默认豁免 `read` / `read_image` / `glob` / `grep`；ToolSearch 三个临时入口名已移除；用户可设 `[]` 完全关闭按名豁免，默认前提是 profile 未用会写盘的自定义工具覆盖这些名称）。其余工具按无 `fs` 活动即 fail-closed 处理；真正经过 DSH 文件接口的写入仍由运行期 `fs/*-intent` / `fs/observed` 捕获，MCP `readOnlyHint` 不参与判定；`bad-copy` 是独立 skip 原因；sweep 遇到不可读索引宁可跳过对象回收。
 
 ## 固定事实（无需每次重新交代）
 
@@ -65,12 +69,13 @@ DSH 插件：编辑/重试已发送的用户消息并重新生成。
 - **兼容性契约是 `engines.dsh`**，不是 devDeps：DSH 在安装和 profile 启动时按这个范围决定装不装、加不加载
   （`packages/boot/app-boot/src/plugin-compatibility.ts`；声明了 `engines.dsh` 时 peer 依赖被忽略）。devDeps
   只是**类型检查目标**。当前 manifest 声明 `>=0.3.0-rc.3`（DSH 以 `includePrerelease: true` 求值，后续 alpha / 正式版直接准入），
-  根开发图是 `0.4.0-alpha.1`。`scripts/dsh-targets.mjs` 的 `TARGETS` 钉住每个已验证版本的 DSH/cordis/React 图
-  （当前 `0.3.0-rc.3` / `rc.4` / `rc.5` / `0.4.0-alpha.1`）；`contract` 门要求 `engines.dsh` 恰好等于 `ENGINES_DSH`、
+  根开发图是 `0.4.0-rc.1`。`scripts/dsh-targets.mjs` 的 `TARGETS` 钉住每个已验证版本的 DSH/Cordis/React 图
+  （当前 `0.3.0-rc.3` / `rc.4` / `rc.5` 与 `0.4.0-alpha.1` / `alpha.2` / `alpha.3` / `rc.1`）；`contract` 门要求 `engines.dsh` 恰好等于 `ENGINES_DSH`、
   每行都在范围内、`FLOOR_TARGET` 与最新行都 `verified`、所有 `@deepseek-ai/dsh*` devDeps 在最新根图，
   CI 按表在隔离 checkout 跑每个目标。范围准入 ≠ 已验证：新版本靠范围直接安装，需要证据时再加目标行跑 CI。
   DSH ↔ vendored cordis ↔ client React 绑定：`0.3.0-rc.3`/`rc.4`/`rc.5`→cordis `4.2.1` + React `19.3.1`；
-  `0.4.0-alpha.1`→cordis `4.2.2-alpha.3` + companion `cordis-plugin-*` `1.2.2-alpha.3` + React `19.3.1`。
+  `0.4.0-alpha.1`→Cordis `4.2.2-alpha.3` + companion `1.2.2-alpha.3`；`alpha.2`/`alpha.3`→`4.2.2-alpha.4` + `1.2.2-alpha.4`；
+  `0.4.0-rc.1`→`4.3.0` + `1.3.0`；这些图的 React / React DOM 均为 `19.3.1`。
   `scripts/pin-dsh-deps.mjs --target <dsh>` 按目标表**同时钉 cordis、companion、React 与 @types**，只钉宿主类型会检查一个没人跑的混合图。
 - **能力驱动选位，零版本探测**：同一产物按宿主声明能力选位，源码不加宿主版本判断或 `try/catch` 试探垫片。利用 `ctx.slots.inject` 声明生命周期，宿主声明 `conversation.chat.user-actions` 时由 `RedoUserActions` 落在用户气泡下方图标行且 `RedoTurnTail` 返回 `null`，未声明时（自定义渲染器或没有该槽的宿主）由 `RedoTurnTail` 自动兜底；确认面板跟随触发按钮，无锚点时回退 `conversation.input.dock`，运行状态、原文恢复和反馈继续由 `input.dock` 承接。客户端 Remote 关联服务键不写死在 `inject`：`src/client/remote-namespace.ts` 用 `ctx.get()` 先读 `remote:<ns>`（cordis `4.2.2+`），缺失时回退 `remote.<ns>`（cordis `4.2.1`）。历史范围变更见 [CHANGELOG](CHANGELOG.md)，当前设计取舍见 [0002](docs/adr/0002-capability-seat-and-confirm-policy.md)、[0003](docs/adr/0003-tool-observation-and-read-only-policy.md) 和 [0006](docs/adr/0006-anchored-confirmation-popover.md)。
 - **插件对宿主零运行时依赖**：`src` 里对 `@deepseek-ai/*` 全是 `import type`，构建产物 `lib/*.js` 里出现
@@ -489,5 +494,4 @@ Use the five canonical triage labels: `needs-triage`, `needs-info`, `ready-for-a
 ### Domain docs
 
 Single-context layout: root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
-
 

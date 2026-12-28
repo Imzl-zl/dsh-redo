@@ -13,8 +13,11 @@
  *   directory with a junction or symlink makes the same nominal path resolve
  *   into an unrelated file, and a restore that wrote through it would overwrite
  *   data the user never asked about.
- * - A file the user changed **after** the Turn is a conflict. The caller decides
- *   whether to overwrite it; this module only reports the choice it was given.
+ * - A path is only put back when its **current** content is the post-Turn state
+ *   the store proved (or it is already at the captured pre-state). Anything
+ *   else — a later edit, a file whose post-state was never proven — is a
+ *   conflict and is left alone. A change between planning and applying always
+ *   invalidates the affected entry.
  *
  * **Deciding and doing are separate steps.** {@link planRestore} answers "what
  * would this restore do" without writing, and {@link applyRestorePlan} carries
@@ -31,10 +34,14 @@
  * @module dsh-redo/restore
  */
 
-import { lstat, mkdir, open, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, mkdir, open, unlink, type FileHandle } from 'node:fs/promises'
 import { dirname, join, parse, relative, resolve, sep } from 'node:path'
 
-import type { RangeIntegrity, SnapshotEntry, SnapshotSide, StoredSnapshot, UnrestorableWrite } from './index-format.ts'
+import {
+  trustedAfter, type AfterUnknownReason, type RangeIntegrity, type SnapshotEntry, type SnapshotSide,
+  type StoredSnapshot, type UnrestorableWrite,
+} from './index-format.ts'
 import { CopyIntegrityError, readCopy, type StoreConfig } from './snapshot.ts'
 
 /** Why one path was left as it is. */
@@ -51,6 +58,12 @@ export type SkipReason =
   | 'conflict'
   /** The Turn wrote it on a non-local execution host, whose files this store cannot read. */
   | 'exec-host'
+  /**
+   * The Turn's post-write state was never proven (old index, no attributable
+   * observation, a changed file, a failed tool), so the current content cannot
+   * be attributed to this Turn and must not be overwritten.
+   */
+  | 'unverified'
   /** Reading, writing, or deleting failed; `detail` carries the message. */
   | 'failed'
 
@@ -88,8 +101,8 @@ export interface AncestorIdentity {
 export type TargetIdentity =
   /** No file existed at the path. */
   | { readonly kind: 'absent' }
-  /** A regular file existed at the path, with the identity it had then. */
-  | { readonly kind: 'file'; readonly dev: number; readonly ino: number }
+  /** Identity and content at preflight, independent of the pre-Turn snapshot. */
+  | { readonly kind: 'file'; readonly dev: number; readonly ino: number; readonly digest: string }
 
 /**
  * The path identity one planned entry was classified against.
@@ -129,6 +142,8 @@ export interface RestorePlan {
   readonly turn: number
   /** Paths that can be put back now, in snapshot order. */
   readonly ready: readonly PlannedEntry[]
+  /** Paths already at the captured pre-state, where writing would be a no-op. */
+  readonly already: readonly string[]
   /** Paths that cannot, each with the reason known before any write. */
   readonly skipped: readonly SkippedPath[]
   /** Whether the span the snapshot was read from is proven complete. */
@@ -143,6 +158,8 @@ export interface RestoreReport {
   readonly restored: readonly string[]
   /** Paths deleted because the Turn created them. */
   readonly removed: readonly string[]
+  /** Paths already at the captured pre-state; nothing was written to them. */
+  readonly already: readonly string[]
   /** Paths left as they are, each with its reason. */
   readonly skipped: readonly SkippedPath[]
   /** Whether the span was proven complete; a partial span is not a clean rewind. */
@@ -161,8 +178,6 @@ export interface RestoreReport {
 export interface RestoreOptions {
   /** Store root and copy cap. */
   readonly config: StoreConfig
-  /** Replace a file whose current bytes differ from the snapshot's. */
-  readonly overwrite: boolean
   /** Cancellation, checked between paths. */
   readonly signal?: AbortSignal | undefined
 }
@@ -200,6 +215,31 @@ function ancestorsOf(target: string): string[] {
 type Inspection =
   | { readonly identity: PathIdentity }
   | { readonly skip: SkipReason; readonly detail: string }
+
+/**
+ * Hash the file the caller opened using bounded scratch space. A workspace file
+ * can be much larger than the captured side. Stop at the observed size and
+ * reject a moving target instead of following an unbounded append.
+ */
+async function targetDigest(
+  handle: FileHandle,
+  expected: { readonly dev: number; readonly ino: number },
+): Promise<string | undefined> {
+  const before = await handle.stat()
+  if (!before.isFile() || before.nlink !== 1 || before.dev !== expected.dev || before.ino !== expected.ino) return undefined
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(Math.min(before.size, 64 * 1024))
+  let offset = 0
+  while (offset < before.size) {
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, before.size - offset), offset)
+    if (bytesRead === 0) return undefined
+    hash.update(buffer.subarray(0, bytesRead))
+    offset += bytesRead
+  }
+  const after = await handle.stat()
+  if (after.nlink !== 1 || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return undefined
+  return hash.digest('hex')
+}
 
 /**
  * Classify one path's full directory chain without writing anything.
@@ -243,7 +283,77 @@ async function inspectPath(path: string): Promise<Inspection> {
   }
   if (stats.isSymbolicLink()) return { skip: 'symlink', detail: `${path} is a symbolic link` }
   if (!stats.isFile()) return { skip: 'failed', detail: `${path} is not a regular file` }
-  return { identity: { ancestors, missingFrom: undefined, target: { kind: 'file', dev: stats.dev, ino: stats.ino } } }
+  const handle = await open(path, 'r')
+  try {
+    const digest = await targetDigest(handle, stats)
+    if (digest === undefined) return { skip: 'conflict', detail: `${path} changed during planning or has multiple hard links` }
+    const target = { kind: 'file' as const, dev: stats.dev, ino: stats.ino, digest }
+    return { identity: { ancestors, missingFrom: undefined, target } }
+  } finally {
+    await handle.close()
+  }
+}
+
+/** Human-readable meaning of each unproven post-state reason. */
+const AFTER_REASON_TEXT: Record<AfterUnknownReason, string> = {
+  legacy: 'the index was written before post-write state was recorded',
+  unverified: 'the tool reported no post-write observation for this path',
+  changed: 'the file changed before its post-write state could be read back',
+  failed: 'the tool execution failed, so what it left behind is unknown',
+  large: 'the post-write file is larger than the snapshot copy cap',
+  'chain-broken': 'the path was changed outside the captured turns (by you, another session, or another tool),'
+    + ' so the turns cannot be replayed as one chain',
+}
+
+/** What the before / after / current rule says to do with one entry. */
+export type RestoreDecision =
+  /** Current content is the proven post-Turn state: put the captured pre-state back. */
+  | { readonly kind: 'restore' }
+  /** Current content already is the captured pre-state: write nothing. */
+  | { readonly kind: 'already' }
+  /** Current content is neither proven state: a later change, not ours to undo. */
+  | { readonly kind: 'conflict'; readonly detail: string }
+  /** The post-Turn state was never proven, so no overwrite is safe. */
+  | { readonly kind: 'unverified'; readonly detail: string }
+
+/** Whether a side describes the file as preflight read it. */
+function matchesCurrent(side: SnapshotSide | Exclude<NonNullable<SnapshotEntry['after']>, { readonly kind: 'unknown' }>, current: TargetIdentity): boolean {
+  if (side.kind === 'absent' || current.kind === 'absent') return side.kind === current.kind
+  return side.kind === 'file' && side.digest === current.digest
+}
+
+/**
+ * The one before / after / current rule for putting a path back.
+ *
+ * - current equals the **proven after** state → the Turn's result is still
+ *   there, so restoring the captured pre-state is safe;
+ * - current equals the **captured before** state → already restored, nothing
+ *   to write (repeating a restore must not rewrite or delete anything);
+ * - anything else → a later change this rewind did not capture: conflict;
+ * - no proven after (old index, no attributable observation, a changed file, a
+ *   failed tool) → unverified: the current content cannot be attributed to the
+ *   Turn, so it must not be overwritten.
+ *
+ * This is the only place that rule lives; the plan records its verdict and the
+ * apply step re-verifies the identity it was decided against.
+ *
+ * @param entry - the stored path with its captured pre-state and post-state.
+ * @param current - what the path holds now, as preflight read it.
+ * @returns what to do with the path.
+ */
+export function decideRestore(entry: SnapshotEntry, current: TargetIdentity): RestoreDecision {
+  const after = trustedAfter(entry)
+  if (after === undefined) {
+    const reason: AfterUnknownReason = entry.after?.kind === 'unknown' ? entry.after.reason : 'legacy'
+    return { kind: 'unverified', detail: `the post-turn state cannot be proven: ${AFTER_REASON_TEXT[reason]}` }
+  }
+  if (matchesCurrent(after, current)) return { kind: 'restore' }
+  if (matchesCurrent(entry.side, current)) return { kind: 'already' }
+  return {
+    kind: 'conflict',
+    detail: `${entry.path} changed after the turn and is neither the captured pre-state nor the proven post-state`
+      + ' (it was modified outside the captured turns by you, another session, or another tool)',
+  }
 }
 
 /** Whether one verification outcome reports an existing target. */
@@ -306,6 +416,9 @@ async function verifyIdentity(path: string, identity: PathIdentity): Promise<Ver
     stats = await lstat(path)
   } catch (error: unknown) {
     if (!isMissing(error)) throw error
+    if (identity.target.kind === 'file') {
+      return { ok: false, skipped: { path, reason: 'conflict', detail: `${path} disappeared after the plan` } }
+    }
     return { ok: true, existed: false }
   }
   if (stats.isSymbolicLink()) {
@@ -314,7 +427,10 @@ async function verifyIdentity(path: string, identity: PathIdentity): Promise<Ver
   if (!stats.isFile()) {
     return { ok: false, skipped: { path, reason: 'conflict', detail: `${path} is no longer a regular file` } }
   }
-  if (identity.target.kind === 'file' && (stats.dev !== identity.target.dev || stats.ino !== identity.target.ino)) {
+  if (identity.target.kind === 'absent') {
+    return { ok: false, skipped: { path, reason: 'conflict', detail: `${path} appeared after the plan` } }
+  }
+  if (stats.dev !== identity.target.dev || stats.ino !== identity.target.ino) {
     return {
       ok: false,
       skipped: { path, reason: 'conflict', detail: `${path} was replaced by a different file after the plan` },
@@ -323,41 +439,53 @@ async function verifyIdentity(path: string, identity: PathIdentity): Promise<Ver
   return { ok: true, existed: true }
 }
 
+/** Finish all positioned writes before dropping any old tail. */
+async function writeAll(handle: FileHandle, bytes: Buffer): Promise<void> {
+  let offset = 0
+  while (offset < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset)
+    if (bytesWritten === 0) throw new Error(`restore write stopped after ${offset} of ${bytes.length} bytes`)
+    offset += bytesWritten
+  }
+  await handle.truncate(bytes.length)
+  await handle.sync()
+}
+
 /**
- * Put `bytes` at `path`, bound to the identity the plan recorded.
+ * Apply the captured side against the file and bytes observed at preflight.
  *
  * The write happens through **one handle**: the file is opened without
- * truncation, its `dev` + `ino` are compared with the plan's, the current bytes
- * are read through the same handle when the caller has not allowed overwriting,
- * and only then is it truncated and written. Opening by name, checking, and
- * writing by name would leave three separate opportunities for the name to point
- * somewhere else in between; this leaves one (the handle itself cannot be
- * re-pointed).
+ * truncation and checked through that same handle. Recheck the name after
+ * hashing in case the open file was moved while it was being read.
  *
  * A path the plan recorded as **absent** — the Turn deleted a file that must come
  * back — is created exclusively, so a file that appeared meanwhile is reported
  * instead of overwritten. That is the same rule as the identity check, expressed
  * for the case where there is no identity to compare.
  *
- * @param path - absolute path to write.
- * @param identity - the plan's identity for this path.
- * @param bytes - the captured bytes.
+ * @param entry - preflight decision and captured side.
+ * @param bytes - the captured bytes, or undefined to remove a created file.
  * @param options - store, conflict policy, cancellation.
  * @returns the outcome, or the skip that explains why nothing was written.
  */
-async function writeThroughIdentity(
-  path: string,
-  identity: PathIdentity,
-  bytes: Buffer,
+async function applyToTarget(
+  entry: PlannedEntry,
+  bytes: Buffer | undefined,
   options: RestoreOptions,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly skipped: SkippedPath }> {
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly skipped: SkippedPath } | { readonly stopped: 'cancelled' }> {
+  const { path, identity } = entry
+  const cancelled = () => options.signal?.aborted === true
   /** Report a conflict for this path. */
   const conflict = (detail: string): { readonly ok: false; readonly skipped: SkippedPath } =>
     ({ ok: false, skipped: { path, reason: 'conflict', detail } })
 
   if (identity.target.kind === 'absent') {
+    if (bytes === undefined) return { ok: true }
     // The file was gone when the plan was made (the Turn deleted it). Creation is
     // exclusive: a path somebody else re-created is not this rewind's to overwrite.
+    if (cancelled()) return { stopped: 'cancelled' }
+    await mkdir(dirname(path), { recursive: true })
+    if (cancelled()) return { stopped: 'cancelled' }
     let handle
     try {
       handle = await open(path, 'wx')
@@ -366,8 +494,7 @@ async function writeThroughIdentity(
       return conflict(`${path} appeared after the plan; not overwriting it`)
     }
     try {
-      await handle.write(bytes, 0, bytes.length, 0)
-      await handle.sync().catch(() => {})
+      await writeAll(handle, bytes)
     } finally {
       await handle.close()
     }
@@ -376,53 +503,23 @@ async function writeThroughIdentity(
 
   let handle
   try {
-    handle = await open(path, 'r+')
+    handle = await open(path, bytes === undefined ? 'r' : 'r+')
   } catch (error: unknown) {
     if (!isMissing(error)) throw error
-    // The file the plan saw is gone. Writing the captured bytes is still the
-    // right outcome, but only into a path nobody else has taken since.
-    if (!options.overwrite) return conflict(`${path} disappeared after the plan`)
-    let created
-    try {
-      created = await open(path, 'wx')
-    } catch (inner: unknown) {
-      if (isMissing(inner) || (inner as { code?: unknown }).code === 'EEXIST') {
-        return conflict(`${path} appeared after the plan; not overwriting it`)
-      }
-      throw inner
-    }
-    try {
-      await created.write(bytes, 0, bytes.length, 0)
-      await created.sync().catch(() => {})
-    } finally {
-      await created.close()
-    }
-    return { ok: true }
+    return conflict(`${path} disappeared after the plan`)
   }
 
   try {
-    const info = await handle.stat()
-    if (!info.isFile()) return conflict(`${path} is no longer a regular file`)
-    if (info.dev !== identity.target.dev || info.ino !== identity.target.ino) {
-      return conflict(`${path} was replaced by a different file after the plan`)
+    const current = await targetDigest(handle, identity.target)
+    if (current !== identity.target.digest) return conflict(`${path} changed after the plan or has multiple hard links`)
+    const verified = await verifyIdentity(path, identity)
+    if (!verified.ok) return verified
+    if (cancelled()) return { stopped: 'cancelled' }
+    if (bytes === undefined) {
+      await unlink(path)
+      return { ok: true }
     }
-    if (!options.overwrite) {
-      // Read the current bytes through the same handle the write will use, so the
-      // conflict decision and the write describe one file.
-      const current = Buffer.alloc(info.size)
-      let read = 0
-      while (read < current.length) {
-        const { bytesRead } = await handle.read(current, read, current.length - read, read)
-        if (bytesRead === 0) break
-        read += bytesRead
-      }
-      if (read !== current.length || !current.equals(bytes)) {
-        return conflict(`${path} changed since the turn`)
-      }
-    }
-    await handle.truncate(0)
-    await handle.write(bytes, 0, bytes.length, 0)
-    await handle.sync().catch(() => {})
+    await writeAll(handle, bytes)
     return { ok: true }
   } finally {
     await handle.close()
@@ -432,11 +529,13 @@ async function writeThroughIdentity(
 /**
  * Classify one snapshot without writing anything.
  *
- * Only what a read can settle is decided here: a masked side, a path whose
- * directory chain is not plain directories, a stored copy that is gone. Whether
- * a rewrite is a conflict depends on the bytes the file holds *at the moment of
- * writing* and on the caller's policy, so it stays in the apply step — deciding
- * it now would report a stale answer.
+ * Each path is classified by the single before / after / current rule
+ * ({@link decideRestore}): a path already at its captured pre-state needs no
+ * write, a path at its proven post-state can be put back, and anything else —
+ * including a post-state the store could never prove — is left alone and
+ * reported. The apply step re-verifies the identity the verdict was decided
+ * against, so a file that changes in between is reported as a conflict rather
+ * than overwritten on a stale decision.
  *
  * A read that fails while classifying becomes a `failed` skip instead of a throw:
  * one unreadable path must not abort the others, and the report is where the
@@ -455,6 +554,7 @@ export async function planRestore(
   integrity: RangeIntegrity = { kind: 'complete' },
 ): Promise<RestorePlan> {
   const ready: PlannedEntry[] = []
+  const already: string[] = []
   // A write this store deliberately refused to capture is a skip from the
   // start: it was never restorable, and reporting it here is what keeps a
   // mixed local/non-local span from passing as a complete restore.
@@ -474,6 +574,19 @@ export async function planRestore(
       const inspected = await inspectPath(path)
       if ('skip' in inspected) {
         skipped.push({ path, reason: inspected.skip, detail: inspected.detail })
+        continue
+      }
+      const decision = decideRestore(entry, inspected.identity.target)
+      if (decision.kind === 'unverified') {
+        skipped.push({ path, reason: 'unverified', detail: decision.detail })
+        continue
+      }
+      if (decision.kind === 'conflict') {
+        skipped.push({ path, reason: 'conflict', detail: decision.detail })
+        continue
+      }
+      if (decision.kind === 'already') {
+        already.push(path)
         continue
       }
       if (side.kind === 'file') {
@@ -502,52 +615,7 @@ export async function planRestore(
     }
   }
 
-  return { turn: snapshot.turn, ready, skipped, integrity }
-}
-
-/**
- * Merge consecutive Turns' snapshots into the state a rewind restores.
- *
- * Retracting an earlier message retracts every Turn after it, so the workspace
- * has to go back past all of their work, not just the earliest one's. The rule is
- * **earliest pre-state per path**: the first Turn that touched a path names the
- * value to put back, because each later Turn's pre-state is itself a state this
- * rewind is undoing.
- *
- * A path that only a later Turn touched therefore keeps that Turn's side, which
- * is what makes creations undoable: a file created in Turn 5 is recorded as
- * `absent` there, no earlier Turn ever saw it, and restoring deletes it.
- *
- * The result is a synthetic snapshot rather than a list, so the restore keeps one
- * Turn number to report, one entry order (first touched), and one shape.
- *
- * @param snapshots - Turn snapshots, in any order.
- * @returns the merged snapshot, or undefined when nothing was captured at all.
- */
-export function mergeSnapshots(snapshots: readonly StoredSnapshot[]): StoredSnapshot | undefined {
-  const ordered = [...snapshots].sort((left, right) => left.turn - right.turn)
-  const earliest = ordered[0]
-  if (earliest === undefined) return undefined
-  // Map keeps insertion order, so the entries come out in first-touched order.
-  const entries = new Map<string, SnapshotEntry>()
-  // Refusals merge the same way: the earliest Turn that named a path owns the
-  // reason, and one unrestorable write anywhere in the span keeps it unrestorable.
-  const unrestorable = new Map<string, UnrestorableWrite>()
-  for (const snapshot of ordered) {
-    for (const write of snapshot.unrestorable ?? []) {
-      if (!unrestorable.has(write.path)) unrestorable.set(write.path, write)
-    }
-    for (const entry of snapshot.entries) {
-      if (entries.has(entry.path)) continue
-      entries.set(entry.path, entry)
-    }
-  }
-  return {
-    sessionId: earliest.sessionId,
-    turn: earliest.turn,
-    entries: [...entries.values()],
-    ...unrestorable.size === 0 ? {} : { unrestorable: [...unrestorable.values()] },
-  }
+  return { turn: snapshot.turn, ready, already, skipped, integrity }
 }
 
 /**
@@ -558,7 +626,10 @@ export function mergeSnapshots(snapshots: readonly StoredSnapshot[]): StoredSnap
  * opening a turn, clearing a composer) and then act on exactly what it told the
  * user. What is left is the writing, the identity re-check, the conflict
  * decision that needs the file's current bytes, and the failures that only
- * exist once a write is attempted. A copy that disappears between the plan and
+ * exist once a write is attempted. The re-check compares the plan's content
+ * digest (taken when the verdict was decided) with the file as it is now, so a
+ * change between planning and applying is reported as a conflict rather than
+ * overwritten on a stale decision. A copy that disappears between the plan and
  * the read is reported as `failed` with the missing-file error rather than as
  * `missing-copy`, because at that point it is a failure of this rewrite, not
  * something the plan could have seen.
@@ -580,6 +651,7 @@ export function mergeSnapshots(snapshots: readonly StoredSnapshot[]): StoredSnap
 export async function applyRestorePlan(plan: RestorePlan, options: RestoreOptions): Promise<RestoreReport> {
   const restored: string[] = []
   const removed: string[] = []
+  const already: string[] = [...plan.already]
   const skipped: SkippedPath[] = [...plan.skipped]
   let stopped: 'cancelled' | undefined
 
@@ -592,22 +664,9 @@ export async function applyRestorePlan(plan: RestorePlan, options: RestoreOption
     }
     const { path } = entry
     try {
-      if (entry.side.kind === 'absent') {
-        const verified = await verifyIdentity(path, entry.identity)
-        if (!verified.ok) {
-          skipped.push(verified.skipped)
-          continue
-        }
-        // The Turn created this file; undoing it means removing it. An absent
-        // path needs no work, and a chain recorded as missing stays untouched.
-        if (!verified.existed) continue
-        await rm(path, { force: true })
-        removed.push(path)
-        continue
-      }
-      let bytes: Buffer
+      let bytes: Buffer | undefined
       try {
-        bytes = await readCopy(entry.side, options.config)
+        if (entry.side.kind === 'file') bytes = await readCopy(entry.side, options.config)
       } catch (error: unknown) {
         // A copy that disappeared after the plan, or one that no longer is the
         // bytes its index names, is this path's problem and nobody else's: the
@@ -626,22 +685,26 @@ export async function applyRestorePlan(plan: RestorePlan, options: RestoreOption
         skipped.push(verified.skipped)
         continue
       }
-      await mkdir(dirname(path), { recursive: true })
-      // The target identity, the conflict decision and the write are one step,
-      // because all three must describe the same file: `writeThroughIdentity`
-      // opens the path once and does the rest through that handle.
-      const written = await writeThroughIdentity(path, entry.identity, bytes, options)
+      const written = await applyToTarget(entry, bytes, options)
+      if ('stopped' in written) {
+        stopped = written.stopped
+        break
+      }
       if (!written.ok) {
         skipped.push(written.skipped)
         continue
       }
-      restored.push(path)
+      if (bytes !== undefined) restored.push(path)
+      else if (verified.existed) removed.push(path)
     } catch (error: unknown) {
       skipped.push({ path, reason: 'failed', detail: messageOf(error) })
     }
   }
 
-  return { turn: plan.turn, restored, removed, skipped, integrity: plan.integrity, ...stopped === undefined ? {} : { stopped } }
+  return {
+    turn: plan.turn, restored, removed, already, skipped, integrity: plan.integrity,
+    ...stopped === undefined ? {} : { stopped },
+  }
 }
 
 /**

@@ -45,7 +45,7 @@ import { basename, dirname, join } from 'node:path'
 import {
   BOUNDARY_FILE, boundaryRelativePath, combineRange, indexRelativePath, INDEX_DIRECTORY, parseBoundary,
   parseStoredSnapshot, sessionDirectoryName,
-  type BoundaryRead, type RetentionBoundary, type SnapshotEntry, type SnapshotRange, type SnapshotSide,
+  type AfterSide, type BoundaryRead, type RetentionBoundary, type SnapshotEntry, type SnapshotRange, type SnapshotSide,
   type StoredSnapshot, type TurnCoverage, type TurnRead, type UnrestorableWrite,
 } from './index-format.ts'
 import {
@@ -176,6 +176,12 @@ export class TurnCapture {
   /** Writes this store refused to capture, keyed by path, in refusal order. */
   private readonly unrestorable = new Map<string, UnrestorableWrite['reason']>()
   /**
+   * The proven state each path was left in after its last mutation in this
+   * Turn, keyed by path. The first `capture` wins for the pre-state; the last
+   * `recordAfter` wins for the post-state.
+   */
+  private readonly afters = new Map<string, AfterSide>()
+  /**
    * Digests whose copy this capture is writing or holding.
    *
    * Registered before the object write and kept until the capture stops being
@@ -289,6 +295,21 @@ export class TurnCapture {
   }
 
   /**
+   * The captured pre-state of one path, once its capture has settled.
+   *
+   * The strict restore that runs inside a retraction Turn uses this to record
+   * what that Turn left behind when it did not write a path: a skipped or a
+   * cancelled entry is still at the state it was captured in, and saying so
+   * keeps a later, wider rewind from reading this Turn as an unknown gap.
+   *
+   * @param absolute - canonical absolute path the Turn captured.
+   * @returns the captured side, or undefined before the capture lands.
+   */
+  capturedSide(absolute: string): SnapshotSide | undefined {
+    return this.sides.get(absolute)
+  }
+
+  /**
    * Record a write this store cannot snapshot, so the refusal is durable.
    *
    * A write bound to a non-local execution host belongs to that host's files;
@@ -303,6 +324,34 @@ export class TurnCapture {
   noteUnrestorable(path: string, reason: UnrestorableWrite['reason']): void {
     if (this.unrestorable.has(path)) return
     this.unrestorable.set(path, reason)
+  }
+
+  /**
+   * Record what a path held after one mutation finished, in this Turn.
+   *
+   * The last write to a path in the Turn owns its after-state, so a later
+   * mutation overwrites an earlier one — but an unproven result never erases a
+   * proven one: a stale execution finishing late (its observed version already
+   * superseded) must not turn a known result into `unknown`. Whatever is
+   * recorded is still compared with the file's current content at restore
+   * time, so a proven value that no longer matches the workspace is a conflict,
+   * not an overwrite.
+   *
+   * @param absolute - canonical absolute path the tool mutated.
+   * @param after - the proven post-state, or why it is unknown.
+   */
+  recordAfter(absolute: string, after: AfterSide): void {
+    if (this.sealed) {
+      // The index is already being written and cannot describe this result; the
+      // same downgrade a late capture triggers applies here.
+      this.lateCaptures += 1
+      this.warn(`snapshot: a post-write state for ${absolute} arrived after turn ${String(this.turn)} was sealed`)
+      return
+    }
+    if (!this.sides.has(absolute)) return
+    const previous = this.afters.get(absolute)
+    if (previous !== undefined && previous.kind !== 'unknown' && after.kind === 'unknown') return
+    this.afters.set(absolute, after)
   }
 
   /**
@@ -342,11 +391,15 @@ export class TurnCapture {
 
   /** Build the record this Turn would persist, from what is known now. */
   private build(coverage: TurnCoverage): StoredSnapshot {
-    const entries: SnapshotEntry[] = this.order.map(path => ({
-      path,
-      side: this.sides.get(path) as SnapshotSide,
-      at: this.capturedAt.get(path) ?? Date.now(),
-    }))
+    const entries: SnapshotEntry[] = this.order.map((path) => {
+      const after = this.afters.get(path)
+      return {
+        path,
+        side: this.sides.get(path) as SnapshotSide,
+        at: this.capturedAt.get(path) ?? Date.now(),
+        ...after === undefined ? {} : { after },
+      }
+    })
     return {
       sessionId: this.sessionId,
       turn: this.turn,
@@ -845,7 +898,7 @@ async function sweepLocked(
     const newest = turns[turns.length - 1] as number
     const keepFrom = Math.max(1, newest - policy.keepTurns + 1)
     let lastWrite = 0
-    // Note: .agents/notes/implemented/2026-12-10-performance-without-semantic-loss.md
+    // Note: docs/adr/0001-performance-without-semantic-loss.md
     const kept: string[] = []
     const expired: string[] = []
     for (const turn of turns) {

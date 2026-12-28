@@ -40,7 +40,7 @@ if (ENGINES_DSH !== `>=${FLOOR_TARGET}`) {
  * isolated throwaway directories, never by moving these pins back and forth (a
  * lockfile that flips between two graphs proves nothing about either).
  */
-export const ROOT_TARGET = '0.4.0-alpha.1'
+export const ROOT_TARGET = '0.4.0-rc.1'
 
 /** Companion cordis plugins whose patch versions move in lockstep with `@deepseek-ai/cordis`. */
 export const CORDIS_PLUGINS = [
@@ -56,10 +56,33 @@ export const CORDIS_PLUGINS = [
  * neither is an independent choice — a target is a triple, not a version.
  *
  * 0.3.0-rc.3 .. rc.5 vendor cordis 4.2.1 (dot associated service keys).
- * 0.4.0-alpha.1 vendors cordis 4.2.2-alpha.3 (colon associated service keys,
- * with a temporary dot-to-colon normalizer).
+ * 0.4.0-alpha.1 vendors cordis 4.2.2-alpha.3. alpha.2 and alpha.3 use
+ * 4.2.2-alpha.4. 0.4.0-rc.1 uses cordis 4.3.0. Both 4.2.2 and 4.3.0 use
+ * colon associated service keys. The client lookup keeps the dot fallback for
+ * the 0.3 target rows.
  */
 export const TARGETS = {
+  '0.4.0-rc.1': {
+    cordis: '4.3.0',
+    cordisPlugins: '1.3.0',
+    react: '19',
+    reactVersion: '19.3.1',
+    status: 'verified',
+  },
+  '0.4.0-alpha.3': {
+    cordis: '4.2.2-alpha.4',
+    cordisPlugins: '1.2.2-alpha.4',
+    react: '19',
+    reactVersion: '19.3.1',
+    status: 'verified',
+  },
+  '0.4.0-alpha.2': {
+    cordis: '4.2.2-alpha.4',
+    cordisPlugins: '1.2.2-alpha.4',
+    react: '19',
+    reactVersion: '19.3.1',
+    status: 'verified',
+  },
   '0.4.0-alpha.1': {
     cordis: '4.2.2-alpha.3',
     cordisPlugins: '1.2.2-alpha.3',
@@ -256,10 +279,12 @@ export function contractFailures(manifest) {
     if (majorOf(devDependencies[name]) !== root.react) {
       failures.push(`${name} is ${String(devDependencies[name])} but ${ROOT_TARGET} ships React ${root.react}`)
     }
-  }
-  for (const name of ['react', 'react-dom']) {
     if (devDependencies[name] !== root.reactVersion) {
       failures.push(`${name} is ${String(devDependencies[name])} but the root graph pins ${root.reactVersion}`)
+    }
+    const types = `@types/${name}`
+    if (rangeMajor(devDependencies[types]) !== root.react) {
+      failures.push(`${types} is ${String(devDependencies[types])} but ${ROOT_TARGET} ships React ${root.react}`)
     }
   }
   return failures
@@ -300,7 +325,7 @@ export function pinManifest(manifest, version) {
     const current = devDependencies[name]
     // The types follow the runtime's major; their patch is not fixed by the
     // release, so a matching major is left exactly as it is.
-    if (current === undefined || rangeMajor(current) === target.react) continue
+    if (rangeMajor(current) === target.react) continue
     set(name, `^${target.react}.0.0`)
   }
   for (const name of Object.keys(devDependencies)) {

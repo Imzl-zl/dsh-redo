@@ -10,7 +10,7 @@
 
 1. 工具执行绑定迁到两版共有的 `tools/execute`，并以 `{ prepend: true }` 注册。被拒绝或取消、从未进入工具体的调用不进入 `opaqueTools`；实际派发的调用绑定到其开始的 Turn，不因结束较晚而记到下一轮。
 2. 提供显式 `config.readOnlyTools` 名单，默认豁免经源码核实不会写工作区文件的内置读取与搜索工具。设置 `[]` 可以关闭全部按名豁免；shell、代码执行、MCP 和未知工具继续 fail-closed。
-3. 当前工作树在默认名单中额外包含 ToolSearch 的 `tool_search`、`deferred_tool_search`、`mcp_tool_search`，避免搜索调用污染 `opaqueTools`；搜索后真正执行的任意 `mcp__…` 工具仍不豁免。这三个名称是当前兼容，不是长期架构。
+3. 默认名单只包含 `read`、`read_image`、`glob`、`grep` 四个宿主内置只读工具。此前为 ToolSearch 保留的 `tool_search`、`deferred_tool_search`、`mcp_tool_search` 在全部支持宿主版本中都不存在，已于 2026-12-28 移除；第三方工具确需豁免时由用户在 `config.readOnlyTools` 里显式配置。
 4. 只读名单只是“已知不会写文件”的显式策略；运行期真实文件接口观测仍是捕获写入的依据。
 
 ## 备选
@@ -28,4 +28,4 @@
 ## 后果
 
 - 收益：被拒绝的调用不再污染记录；实际派发的未知工具会按名称提示；`grep` 与 `edit` 混合轮和只读轮可以保持完整证据。
-- 代价：按名豁免依赖配置未被同名写工具覆盖；名单会引入维护成本。更通用的工具声明需要 DSH 上游提供公开契约，见仍待实施的[0004](0004-declarative-tool-file-effects.md)；本决定当前承担完整生效策略，不是迁移期兜底。宿主原生契约落地前，未登记工具继续 fail-closed。
+- 代价：按名豁免依赖配置未被同名写工具覆盖；名单会引入维护成本。通用的工具声明已核对宿主接口后关闭（[0004](0004-declarative-tool-file-effects.md) 不实施：宿主没有公开的工具文件影响声明，MCP 注解也未进入宿主工具契约）；本决定就是最终生效策略，不是迁移期兜底，未登记工具继续 fail-closed。

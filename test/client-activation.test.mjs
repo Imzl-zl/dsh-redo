@@ -51,7 +51,7 @@ new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(
 )
 const { apply, inject, name } = module.exports
 
-test('the browser plugin reaches ACTIVE on real Cordis 4.2.2 with the colon remote namespaces', async () => {
+test('the browser plugin reaches ACTIVE on the pinned Cordis graph with colon remote namespaces', async () => {
   const ctx = new Context()
   const provided = [
     ['locale', { register: () => () => {} }],

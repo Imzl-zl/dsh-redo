@@ -17,26 +17,31 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
+import type { FileSystem, FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
 
 import { bootInjection } from './boot.ts'
 import {
   Config, DEFAULT_READ_ONLY_TOOLS, resolveConfig, type ResolvedConfig,
 } from './config.ts'
-import { RETRACT_HOOK, RETRY_NOT_ADMITTED, formatRestoreSummary } from './protocol.ts'
+import {
+  mergeSnapshots,
+  type AfterSide, type RangeIntegrity, type SnapshotSide, type StoredSnapshot,
+} from './index-format.ts'
+import { REDO_ARGUMENTS, RETRACT_HOOK, RETRY_NOT_ADMITTED, formatRestoreSummary, parseRedoCommand } from './protocol.ts'
 import {
   CaptureLedger, markTurnUnobserved, readSnapshotRange, recordEmptyTurn, TurnCapture, whenAllRecorded, whenRecorded,
 } from './record.ts'
 import {
-  applyRestorePlan, mergeSnapshots, planRestore, type RestorePlan,
+  applyRestorePlan, planRestore, type RestorePlan, type RestoreReport, type SkippedPath,
 } from './restore.ts'
 import {
   beginOperation, describeSkips, finishOperation, isInternalSentinel, isOnSurface,
-  lastClosedTurn, parseRedoCommand, REFUSAL_SHOWN, refusalOf, retryMessageFor, rewind,
-  sentinelMessage, settleOnOwnTurn, staleReason, strictRefusal, turnOf, USAGE,
-  type Operation, type RedoPlan, type RestoreRun,
+  lastClosedTurn, REFUSAL_SHOWN, refusalOf, retryMessageFor, rewind,
+  sentinelMessage, settleOnOwnTurn, staleReason, strictRefusal, turnOf,
+  type Operation, type RedoPlan,
 } from './rewind.ts'
-import type { StoreConfig } from './snapshot.ts'
+import { digestFile, type StoreConfig } from './snapshot.ts'
 import { TurnExecutionTracker } from './tool-tracker.ts'
 import { acquireWriterLock } from './writer-lock.ts'
 
@@ -121,7 +126,7 @@ export function apply(ctx: Context, config?: Config): void {
     return created
   }
 
-  const fs = serviceOf(ctx, 'fs') as { processPath(target: unknown): string } | undefined
+  const fs = serviceOf(ctx, 'fs') as Pick<FileSystem, 'processPath' | 'stat'> | undefined
   if (snapshotStore !== undefined && fs !== undefined) {
     const downgradeTurn = async (sessionId: string, turn: number | undefined): Promise<void> => {
       if (turn === undefined) return
@@ -130,29 +135,85 @@ export function apply(ctx: Context, config?: Config): void {
       })
     }
 
+    /**
+     * Prove what one mutated target holds now, from the tool's own post-write
+     * observation.
+     *
+     * `fs/observed` carries the provider's opaque version token for the file
+     * the tool just wrote. Comparing it with `ctx.fs.stat(target)` (the same
+     * provider the local tool wrote through) binds the bytes read back here to
+     * that write: if anything changed the file in between, the version no
+     * longer matches and the result is `unknown`, never a guess. The token is
+     * only compared for equality — its shape is never interpreted.
+     */
+    const afterFor = async (
+      _execution: unknown, target: FsTarget, observation: FsObservation | undefined, ok: boolean,
+    ): Promise<AfterSide> => {
+      if (!ok) return { kind: 'unknown', reason: 'failed' }
+      if (observation === undefined) return { kind: 'unknown', reason: 'unverified' }
+      if (observation.kind === 'absent') {
+        const info = await fs.stat(target)
+        return info === undefined ? { kind: 'absent' } : { kind: 'unknown', reason: 'changed' }
+      }
+      const info = await fs.stat(target)
+      if (info === undefined || info.version !== observation.version) return { kind: 'unknown', reason: 'changed' }
+      const hashed = await digestFile(fs.processPath(target), settings.maxFileBytes)
+      if (!hashed.ok) return { kind: 'unknown', reason: hashed.reason === 'large' ? 'large' : 'changed' }
+      const confirmed = await fs.stat(target)
+      if (confirmed === undefined || confirmed.version !== observation.version) {
+        return { kind: 'unknown', reason: 'changed' }
+      }
+      return {
+        kind: 'file',
+        digest: hashed.digest.digest,
+        size: hashed.digest.size,
+        binary: hashed.digest.binary,
+      }
+    }
+
     tracker.attach(ctx, {
       writesSnapshots,
       downgradeTurn,
+      warn: message => { logger.warn(message) },
+      afterFor,
+      recordAfter: (agent, turn, target, after) => {
+        const recorder = captures.get(agent)
+        if (recorder === undefined || !recorder.matches(agent.session.id, turn)) {
+          // The index was already sealed and published; a result arriving now
+          // is a write that escaped its Turn boundary, so downgrade the record
+          // instead of certifying a state it does not describe.
+          void downgradeTurn(agent.session.id, turn)
+          return
+        }
+        recorder.recordAfter(fs.processPath(target), after)
+      },
       captureForTurn: async (agent, turn, local, target) => {
         const recorder = captureFor(agent, turn)
         if (!local) {
           recorder.noteUnrestorable(target.displayPath, 'exec-host')
-          return
+          return 'recorded'
         }
         let absolute: string
         try {
-          absolute = fs.processPath(target as never)
-        } catch {
-          return
+          absolute = fs.processPath(target)
+        } catch (error: unknown) {
+          logger.warn(`redo: cannot resolve a snapshot path for turn ${turn}: ${String(error)}`)
+          return 'unresolved'
         }
         recorder.capture(absolute)
         await recorder.settled()
+        return 'recorded'
       },
     })
   }
 
   const planRange = async (agent: Agent, target: number): Promise<
-    { readonly ok: true; readonly plan: RestorePlan } | { readonly ok: false; readonly text: string }
+    | {
+        readonly ok: true
+        readonly plan: RestorePlan
+        readonly origin: { readonly snapshot: StoredSnapshot; readonly integrity: RangeIntegrity }
+      }
+    | { readonly ok: false; readonly text: string }
   > => {
     if (snapshotStore === undefined || !writesSnapshots) {
       return { ok: false, text: noWriterText() }
@@ -187,29 +248,112 @@ export function apply(ctx: Context, config?: Config): void {
         text: `redo: turn ${String(turn)} has no file snapshots; files changed by terminal commands cannot be restored`,
       }
     }
-    return { ok: true, plan: await planRestore(merged, snapshotStore, range.integrity) }
+    return {
+      ok: true,
+      plan: await planRestore(merged, snapshotStore, range.integrity),
+      origin: { snapshot: merged, integrity: range.integrity },
+    }
   }
 
-  const restoreRange = async (agent: Agent, target: number, signal?: AbortSignal): Promise<RestoreRun> => {
-    const planned = await planRange(agent, target)
-    if (!planned.ok) return planned
-    const report = await applyRestorePlan(planned.plan, {
-      config: snapshotStore as StoreConfig,
-      overwrite: true,
-      signal,
-    })
+  /** One restore report as the command result text and log detail. */
+  const summarizeRestore = (agent: Agent, plan: RestorePlan, report: RestoreReport) => {
     const text = formatRestoreSummary({
       restored: report.restored.length,
       removed: report.removed.length,
       skipped: report.skipped.length,
     })
     const details: string[] = []
+    if (report.already.length > 0) details.push(`${report.already.length} already at the pre-turn content`)
     if (report.skipped.length > 0) details.push(describeSkips(report.skipped))
     if (report.stopped === 'cancelled') details.push('stopped before every path was handled (cancelled)')
     if (report.integrity.kind !== 'complete') details.push(`range incomplete: ${report.integrity.detail}`)
-    if (details.length === 0) return { ok: true, report, text }
-    logger.warn(`redo: turn ${String(planned.plan.turn)} restore of ${agent.session.id}: ${details.join('; ')}`)
-    return { ok: true, report, text: `${text}; ${details.join('; ')}` }
+    if (details.length === 0) return { report, text }
+    logger.warn(`redo: turn ${String(plan.turn)} restore of ${agent.session.id}: ${details.join('; ')}`)
+    return { report, text: `${text}; ${details.join('; ')}` }
+  }
+
+  const applyPlan = async (agent: Agent, plan: RestorePlan, signal: AbortSignal) => {
+    const report = await applyRestorePlan(plan, {
+      config: snapshotStore as StoreConfig,
+      signal,
+    })
+    return summarizeRestore(agent, plan, report)
+  }
+
+  /** The after side for a captured pre-state that was left untouched. */
+  const afterFromSide = (side: SnapshotSide): AfterSide => {
+    if (side.kind === 'file') {
+      return { kind: 'file', digest: side.digest, size: side.size, binary: side.binary }
+    }
+    if (side.kind === 'absent') return { kind: 'absent' }
+    return { kind: 'unknown', reason: 'unverified' }
+  }
+
+  /**
+   * Apply a strict restore inside the Turn the loop opened for it.
+   *
+   * Each write is captured like any other mutation of that Turn: its pre-state
+   * becomes the entry's `side`, and the restored state is recorded as `after`.
+   * The Turn's index therefore carries the whole truth of what the rewind did,
+   * so a later, wider rewind can merge through it instead of refusing the span
+   * as an uncaptured plugin write. Paths whose write was skipped or cancelled
+   * keep the captured state as their after side, because nothing changed them.
+   */
+  const applyStrictInTurn = async (agent: Agent, turn: number, plan: RestorePlan, signal: AbortSignal) => {
+    const recorder = captureFor(agent, turn)
+    const restored: string[] = []
+    const removed: string[] = []
+    const already: string[] = [...plan.already]
+    const skipped: SkippedPath[] = [...plan.skipped]
+    let stopped: 'cancelled' | undefined
+    for (const entry of plan.ready) {
+      if (signal.aborted) {
+        stopped = 'cancelled'
+        break
+      }
+      recorder.capture(entry.path)
+      await recorder.settled()
+      // Applying one entry at a time keeps the capture immediately before that
+      // entry's write: a batch capture would read a path after an earlier entry
+      // in the same plan had already been rewritten.
+      const single = await applyRestorePlan({
+        turn: plan.turn,
+        ready: [entry],
+        already: [],
+        skipped: [],
+        integrity: plan.integrity,
+      }, { config: snapshotStore as StoreConfig, signal })
+      restored.push(...single.restored)
+      removed.push(...single.removed)
+      skipped.push(...single.skipped)
+      if (single.skipped.some(item => item.reason === 'failed')) {
+        // A failed write may have changed part of the file; the result is not a
+        // state this Turn can prove.
+        recorder.recordAfter(entry.path, { kind: 'unknown', reason: 'failed' })
+      } else if (single.stopped === undefined && single.restored.includes(entry.path)) {
+        recorder.recordAfter(entry.path, afterFromSide(entry.side))
+      } else if (single.stopped === undefined && single.removed.includes(entry.path)) {
+        recorder.recordAfter(entry.path, { kind: 'absent' })
+      } else {
+        // Nothing was written for this entry (skipped, cancelled, or already
+        // at both sides): its captured pre-state is still what is on disk.
+        const captured = recorder.capturedSide(entry.path)
+        if (captured !== undefined) recorder.recordAfter(entry.path, afterFromSide(captured))
+      }
+      if (single.stopped !== undefined) {
+        stopped = single.stopped
+        break
+      }
+    }
+    return summarizeRestore(agent, plan, {
+      turn: plan.turn,
+      restored,
+      removed,
+      already,
+      skipped,
+      integrity: plan.integrity,
+      ...stopped === undefined ? {} : { stopped },
+    })
   }
 
   const releaseOperation = (agent: Agent, operation: Operation): void => {
@@ -221,15 +365,18 @@ export function apply(ctx: Context, config?: Config): void {
     agent.inbox.remove(operation.id as never)
   }
 
-  const runRetry = async (agent: Agent, operation: Operation, restore: boolean): Promise<CommandResult> => {
+  const runRewind = async (agent: Agent, operation: Operation, restore: boolean): Promise<CommandResult> => {
+    const retry = operation.mode === 'retry'
+    const action = retry ? 'retry' : 'retraction'
     if (restore) {
       const planned = await planRange(agent, operation.target)
       if (!planned.ok) return { kind: 'error', text: planned.text }
       const refusal = strictRefusal(planned.plan)
       if (refusal !== undefined) return { kind: 'error', text: refusal }
       operation.plan = planned.plan
+      operation.origin = planned.origin
     }
-    const message = retryMessageFor(agent, operation.target, operation.id)
+    const message = retry ? retryMessageFor(agent, operation.target, operation.id) : sentinelMessage(operation.id)
     if (message === undefined) {
       return { kind: 'error', text: `redo: message ${String(operation.target)} has no content to send again` }
     }
@@ -242,78 +389,53 @@ export function apply(ctx: Context, config?: Config): void {
       operation.stage = 'done'
       return {
         kind: 'error',
-        text: `redo: cannot start the retry: ${error instanceof Error ? error.message : String(error)}`,
+        text: `redo: cannot start the ${action}: ${error instanceof Error ? error.message : String(error)}`,
       }
     }
     await settleOnOwnTurn(agent, operation)
     operation.stage = 'done'
     const outcome = operation.outcome
-    if (outcome?.kind === 'success' && !isOnSurface(agent, operation.id)) {
+    if (retry && outcome?.kind === 'success' && !isOnSurface(agent, operation.id)) {
       return { kind: 'error', text: RETRY_NOT_ADMITTED }
     }
     return outcome ?? {
       kind: 'error',
-      text: 'redo: the retry turn ended before the replacement could be written; nothing was retracted',
-    }
-  }
-
-  const runRetraction = async (agent: Agent, operation: Operation, restore: boolean): Promise<CommandResult> => {
-    if (restore) {
-      const planned = await planRange(agent, operation.target)
-      if (!planned.ok) return { kind: 'error', text: planned.text }
-      const refusal = strictRefusal(planned.plan)
-      if (refusal !== undefined) return { kind: 'error', text: refusal }
-      operation.plan = planned.plan
-    }
-    const stale = staleReason(agent, operation, operations, disposed)
-    if (stale !== undefined) return { kind: 'error', text: stale }
-    operation.stage = 'queued'
-    try {
-      agent.followup(sentinelMessage(operation.id))
-    } catch (error: unknown) {
-      operation.stage = 'done'
-      return {
-        kind: 'error',
-        text: `redo: cannot start the retraction: ${error instanceof Error ? error.message : String(error)}`,
-      }
-    }
-    await settleOnOwnTurn(agent, operation)
-    operation.stage = 'done'
-    return operation.outcome ?? {
-      kind: 'error',
-      text: 'redo: the retraction turn ended before the replacement could be written; nothing was retracted',
+      text: `redo: the ${action} turn ended before the replacement could be written; nothing was retracted`,
     }
   }
 
   const runRestoreOnly = async (agent: Agent, operation: Operation): Promise<CommandResult> => {
-    let running: Promise<RestoreRun>
+    let running: Promise<CommandResult>
     try {
-      running = agent.runMaintenance(async (signal) => await restoreRange(agent, operation.target, signal))
+      running = agent.runMaintenance(async (signal): Promise<CommandResult> => {
+        const planned = await planRange(agent, operation.target)
+        if (!planned.ok) return { kind: 'error', text: planned.text }
+        const restored = await applyPlan(agent, planned.plan, AbortSignal.any([signal, operation.commandSignal]))
+        return { kind: 'success', text: restored.text }
+      })
     } catch {
       return {
         kind: 'error',
         text: 'redo: the session just started work; restore the files once it is idle',
       }
     }
-    let restored: RestoreRun
     try {
-      restored = await running
+      return await running
     } catch (error: unknown) {
       return {
         kind: 'error',
         text: `redo: the file restore stopped: ${error instanceof Error ? error.message : String(error)}`,
       }
     }
-    return restored.ok ? { kind: 'success', text: restored.text } : { kind: 'error', text: restored.text }
   }
 
   ctx.effect(() => ctx.commands.register({
     name: 'redo',
     description: 'Retract this message and everything after it, permanently',
-    input: { hint: '<message seq> [files|restore]' },
+    input: { hint: REDO_ARGUMENTS },
     handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
       const parsed = parseRedoCommand(invocation.rawInput)
-      if (parsed === undefined) return { kind: 'error', text: `redo: usage ${USAGE}` }
+      if (parsed === undefined) return { kind: 'error', text: `redo: usage /redo ${REDO_ARGUMENTS}` }
       const agent = invocation.agent
       if (operations.has(agent)) {
         return { kind: 'error', text: 'redo: another redo operation is already running in this session; try again in a moment' }
@@ -334,13 +456,12 @@ export function apply(ctx: Context, config?: Config): void {
       const mode: Operation['mode'] = parsed.kind === 'files'
         ? 'restore'
         : parsed.kind === 'retry' ? 'retry' : 'retract'
-      const operation = beginOperation(mode, parsed.target)
+      const operation = beginOperation(mode, parsed.target, invocation.signal)
       operations.set(agent, operation)
       activeBySession.set(agent.session.id, operation)
       try {
         if (parsed.kind === 'files') return await runRestoreOnly(agent, operation)
-        if (parsed.kind === 'retry') return await runRetry(agent, operation, parsed.restore)
-        return await runRetraction(agent, operation, parsed.restore)
+        return await runRewind(agent, operation, parsed.restore)
       } finally {
         releaseOperation(agent, operation)
         if (activeBySession.get(agent.session.id) === operation) activeBySession.delete(agent.session.id)
@@ -376,11 +497,8 @@ export function apply(ctx: Context, config?: Config): void {
         }
         awaiting.stage = 'admitted'
         awaiting.turn = turn
-        if (awaiting.mode === 'retry') {
-          plans.set(agent, { kind: 'retry', turn, step, operation: awaiting })
-          return next()
-        }
-        plans.set(agent, { kind: 'retract', turn, step, operation: awaiting })
+        plans.set(agent, { turn, step, operation: awaiting })
+        if (awaiting.mode === 'retry') return next()
         return { kind: 'enter', messages: [claimed] }
       }
       finishOperation(awaiting, {
@@ -399,140 +517,100 @@ export function apply(ctx: Context, config?: Config): void {
     return next()
   }, { prepend: true })
 
-  ctx.on('agent/request', async ({ agent, turn, step }, next) => {
+  ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
     const plan = plans.get(agent)
     if (plan === undefined || plan.turn !== turn || plan.step !== step) return next()
     plans.delete(agent)
-
-    const applyPreflight = async (operation: Operation): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly text: string }> => {
-      if (operation.plan === undefined) return { ok: true, text: '' }
-      tracker.markSelfRestored(agent.session.id, turn)
-      const report = await applyRestorePlan(operation.plan, {
-        config: snapshotStore as StoreConfig,
-        overwrite: true,
-      }).catch((error: unknown) => {
-        throw new Error(`redo: the file restore stopped: ${error instanceof Error ? error.message : String(error)}`)
-      })
-      const text = formatRestoreSummary({
-        restored: report.restored.length,
-        removed: report.removed.length,
-        skipped: report.skipped.length,
-      })
-      if (report.skipped.length === 0 && report.stopped === undefined) return { ok: true, text }
-      const why = report.stopped === 'cancelled'
-        ? 'the restore was cancelled before every path was handled'
-        : describeSkips(report.skipped)
-      logger.warn(`redo: turn ${String(operation.plan.turn)} restore of ${agent.session.id}: ${why}`)
-      return { ok: false, text: `${text}; ${why}` }
+    const { operation } = plan
+    const retry = operation.mode === 'retry'
+    const cancellation = AbortSignal.any([signal, operation.commandSignal])
+    const cancel = (): void => {
+      if (!signal.aborted) agent.cancel({ kind: 'hook', reason: RETRACT_HOOK }, { keepInbox: true })
     }
-
-    const denied = (operation: Operation): string | undefined => {
+    const denied = (): string | undefined => {
+      if (cancellation.aborted) return 'redo: the operation was cancelled; nothing was retracted'
       if (operations.get(agent) !== operation || disposed.has(agent)) {
-        return `redo: the ${operation.mode === 'retry' ? 'retry' : 'retraction'} lost ownership of the session before it could write; nothing was retracted`
+        return `redo: the ${retry ? 'retry' : 'retraction'} lost ownership of the session before it could write; nothing was retracted`
       }
       const why = refusalOf(agent, operation.target)
       return why === undefined ? undefined : `redo: ${REFUSAL_SHOWN[why]}`
     }
 
-    const cancel = (): void => {
-      agent.cancel({ kind: 'hook', reason: RETRACT_HOOK }, { keepInbox: true })
-    }
-
     const resolved = await next().then(
-      (cfg) => ({ ok: true as const, config: cfg }),
+      config => ({ ok: true as const, config }),
       (error: unknown) => ({ ok: false as const, error }),
     )
-
-    if (plan.kind === 'retry') {
-      const operation = plan.operation
-      const surrender = (text: string): void => {
-        finishOperation(operation, { kind: 'error', text })
-        cancel()
-      }
-      const before = denied(operation)
-      if (before !== undefined) {
-        surrender(before)
-        if (!resolved.ok) throw resolved.error
-        return resolved.config
-      }
-      const restored = await applyPreflight(operation).catch((error: unknown) => {
-        surrender(error instanceof Error ? error.message : String(error))
-        throw error
-      })
-      if (!restored.ok) {
-        surrender(restored.text)
-        if (!resolved.ok) throw resolved.error
-        return resolved.config
-      }
-      if (!resolved.ok) {
-        finishOperation(operation, {
-          kind: 'error',
-          text: `redo: the request could not be prepared (${resolved.error instanceof Error ? resolved.error.message : String(resolved.error)}); nothing was retracted`,
-        })
-        throw resolved.error
-      }
-      const late = denied(operation)
-      if (late !== undefined) {
-        surrender(late)
-        return resolved.config
-      }
-      let seq: SessionSeq
-      try {
-        seq = rewind(agent, operation.target, turn, step)
-      } catch (error: unknown) {
-        surrender(`redo: ${error instanceof Error ? error.message : String(error)}`)
-        return resolved.config
-      }
+    if (retry && !resolved.ok) {
       finishOperation(operation, {
-        kind: 'success',
-        sourceEventSeq: seq,
-        text: restored.text === ''
-          ? `redo: regenerating from ${String(operation.target)}`
-          : `${restored.text}; regenerating from ${String(operation.target)}`,
+        kind: 'error',
+        text: `redo: the request could not be prepared (${resolved.error instanceof Error ? resolved.error.message : String(resolved.error)}); nothing was retracted`,
       })
-      return resolved.config
+      throw resolved.error
     }
-
-    const operation = plan.operation
     const resume = () => {
       if (!resolved.ok) throw resolved.error
       return resolved.config
     }
-    const abandon = (text: string): void => {
-      finishOperation(operation, { kind: 'error', text })
+    let summary = ''
+    const refuse = (reason: string) => {
+      finishOperation(operation, { kind: 'error', text: summary ? `${summary}; ${reason}` : reason })
       cancel()
-    }
-    const beforeDisk = denied(operation)
-    if (beforeDisk !== undefined) {
-      abandon(beforeDisk)
       return resume()
     }
-    const restored = await applyPreflight(operation).catch((error: unknown) => {
-      abandon(error instanceof Error ? error.message : String(error))
-      throw error
-    })
-    if (!restored.ok) {
-      abandon(restored.text)
-      return resume()
-    }
-    const beforeWrite = denied(operation)
-    if (beforeWrite !== undefined) {
-      abandon(beforeWrite)
-      return resume()
+    const beforeDisk = denied()
+    if (beforeDisk !== undefined) return refuse(beforeDisk)
+    if (operation.plan !== undefined) {
+      // Re-classify the same span against the disk immediately before writing.
+      // Between the pre-flight and this hook a file can change (the user edits
+      // it, another process writes it, another client retries); the old plan
+      // would then restore some paths and skip others, refusing the
+      // replacement after a partial write. A fresh classification turns that
+      // into a refusal with zero writes.
+      if (operation.origin !== undefined) {
+        const fresh = await planRestore(
+          operation.origin.snapshot,
+          snapshotStore as StoreConfig,
+          operation.origin.integrity,
+        )
+        const refusal = strictRefusal(fresh)
+        if (refusal !== undefined) {
+          finishOperation(operation, { kind: 'error', text: refusal })
+          cancel()
+          return resume()
+        }
+        operation.plan = fresh
+      }
+      const beforeApply = denied()
+      if (beforeApply !== undefined) return refuse(beforeApply)
+      const restored = await applyStrictInTurn(agent, turn, operation.plan, cancellation).catch((error: unknown) => {
+        finishOperation(operation, {
+          kind: 'error',
+          text: `redo: the file restore stopped: ${error instanceof Error ? error.message : String(error)}`,
+        })
+        cancel()
+        throw error
+      })
+      summary = restored.text
+      if (restored.report.skipped.length > 0 || restored.report.stopped !== undefined) {
+        return refuse('the conversation was left unchanged')
+      }
+      const beforeWrite = denied()
+      if (beforeWrite !== undefined) return refuse(beforeWrite)
     }
     let seq: SessionSeq
     try {
       seq = rewind(agent, operation.target, turn, step)
     } catch (error: unknown) {
-      abandon(`redo: ${error instanceof Error ? error.message : String(error)}`)
-      return resume()
+      return refuse(`redo: ${error instanceof Error ? error.message : String(error)}`)
     }
+    const action = retry ? 'regenerating' : 'retracted'
+    const notice = `${action} from ${String(operation.target)}`
     finishOperation(operation, {
       kind: 'success',
       sourceEventSeq: seq,
-      text: restored.text === '' ? `redo: retracted from ${String(operation.target)}` : restored.text,
+      text: summary === '' ? `redo: ${notice}` : retry ? `${summary}; ${notice}` : summary,
     })
-    cancel()
+    if (!retry) cancel()
     return resume()
   }, { prepend: true })
 

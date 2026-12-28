@@ -530,6 +530,7 @@ function RedoConfirmBody({
       {quote === undefined
         ? null
         : <p className="dsh-redo-panel-quote" title={pending.text}>{quote}</p>}
+      {hasFileActions && <div className="dsh-redo-panel-meta">{t('confirm.restoreRisk')}</div>}
       <div className="dsh-redo-panel-actions">
         {policy.allowLooseRestore
           ? (

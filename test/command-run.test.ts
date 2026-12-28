@@ -34,6 +34,7 @@ import {
   createFakeContext, createLoop, runRedo, StubSession,
   type StubEvent,
 } from './support/fake-loop.ts'
+import { afterOf } from './support/after.ts'
 import { coverage, OBSERVED } from './support/coverage.ts'
 
 // ---------------------------------------------------------------------------
@@ -177,8 +178,9 @@ test('a restore-only run reports counts the client can read', async () => {
     const capture = new TurnCapture(config, 'session-command', 1, () => {})
     capture.capture(file)
     await capture.settled()
-    await capture.close(OBSERVED)
     await writeFile(file, 'written by turn 1')
+    capture.recordAfter(file, await afterOf(file))
+    await capture.close(OBSERVED)
     const { commands, loop } = harness(root)
     const before = loop.session.events.length
 

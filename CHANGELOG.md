@@ -9,6 +9,26 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+### Added
+
+- **DSH `0.4.0-alpha.2`, `alpha.3`, and `rc.1` targets.** The root development graph moves to `0.4.0-rc.1` (Cordis `4.3.0`, companion Cordis plugins `1.3.0`, React / React DOM `19.3.1`). The target table also pins `alpha.2` and `alpha.3` to Cordis `4.2.2-alpha.4` and companion plugins `1.2.2-alpha.4`.
+- **Isolated host-process verification.** The five requested DSH versions each installed the same tarball in a separate `npx` CLI process and `DSH_HOME`; `verify-tarball` confirmed one SHA and each CLI's composed profile contained the plugin. This pass did not run a GUI interaction. Exact outcomes are in the new verification note.
+- **Trusted post-Turn file state.** Each snapshot entry records `after` — a content digest read back while the file still carried the version the tool reported through `fs/observed`, a confirmed absence, or an explicit `unknown` with a reason. Restores only put a path back when the current content is that proven post-Turn state.
+
+### Changed
+
+- **Removed a pre-floor `ToolExecution.host` cast.** The field exists in the supported `0.3.0-rc.3` host contract, so execution tracking now reads it directly. The `remote.<namespace>` lookup remains for the supported Cordis `4.2.1` targets.
+- **Restores no longer overwrite later manual edits.** The single before / after / current rule replaces the `overwrite` option: current == proven after restores the captured pre-state, current == captured pre-state is reported as already restored (nothing is written), anything else is a conflict, and a path without a proven after is never overwritten. Strict retraction refuses the whole span on any conflict or unproven path; loose restore applies only the safe paths and reports the rest.
+- **Multi-Turn merges check chain continuity.** The merged after is the last Turn's proven post-state only while every later Turn's captured pre-state equals the previous Turn's proven post-state; a gap is reported as `chain-broken` instead of being overwritten.
+- **Snapshot evidence in the confirmation panel counts only restorable paths.** Paths without a proven post-Turn state (legacy indexes included) are shown as unverifiable and offer no file buttons.
+- **The default read-only exemption is now the four built-in tools only.** `read`, `read_image`, `glob`, and `grep` stay exempt; the ToolSearch compatibility names (`tool_search`, `deferred_tool_search`, `mcp_tool_search`) are removed from the default list because those tools do not exist in any supported host version. Other tools stay fail-closed unless the profile lists them in `readOnlyTools`.
+- **The proposed tool-declared file-effects contract is closed as not-doing.** Host `ToolDefinition` / `ToolExecution` expose no file-effect field, the MCP bridge drops `annotations` / `readOnlyHint`, `fs` and `sandbox` have no file-change event, and `workspaceChanges` is a display-only turn summary that cannot prove "no change" or restore opaque tools. ADR 0004 is marked closed; explicit `readOnlyTools`, runtime capture, and fail-closed remain the final policy.
+
+### Fixed
+
+- **A file edited by the user after an AI turn could be overwritten by the original content on retract.** The restore now treats a current file that is neither the captured pre-state nor the proven post-Turn state as a conflict and leaves it untouched.
+- **Retraction Turns are mergeable and pre-apply changes refuse with zero writes.** A strict restore's own writes in the retracting Turn are captured per path (pre-write side, post-write after), so a later retraction of an earlier message can merge through that Turn; legacy indexes with `selfRestored: true` are still refused. The Host now re-runs `planRestore` immediately before writing in `agent/request`, so files changed between confirmation and apply refuse the whole retraction without any file write or replacement.
+- **Reasons for an unmergeable path are explicit.** `chain-broken` and `conflict` now say the path was changed outside the captured turns (by the user, another session, or another tool) rather than presenting it as an unverified state.
 ## [0.10.0] - 2026-12-24
 
 Built and verified against DSH `>=0.3.0-rc.3` (verified graphs: `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.1`; one plugin version, one tarball).

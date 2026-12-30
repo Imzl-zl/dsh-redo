@@ -94,6 +94,18 @@ test('every page names the Session and the Host\'s own path', async () => {
   ])
 })
 
+test('normalizes a Blob returned by the browser binary transport', async () => {
+  const files: WorkspaceFilesFace = {
+    async readBytes() {
+      return { ok: true, value: { offset: 0, data: new Blob([Uint8Array.of(1, 2, 3)]), eof: true } }
+    },
+  }
+  const page = await makeReadPage(files, 'session-blob', {
+    schema: 1, snapshotRoot: '/srv/store', pathSeparator: '/',
+  })('index/session-blob/1.json', 0, 16, new AbortController().signal)
+  assert.deepEqual(page, { kind: 'page', offset: 0, data: Uint8Array.of(1, 2, 3), eof: true })
+})
+
 test('a missing file is missing, and anything else is a refusal with its reason', async () => {
   const notFound: WorkspaceFilesFace = {
     async readBytes() { return { ok: false, error: { code: 'workspace-file/not-found', message: 'gone' } } },

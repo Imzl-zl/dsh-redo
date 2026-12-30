@@ -2,7 +2,7 @@
  * Capability-driven arbitration between `conversation.chat.user-actions` and
  * `conversation.chat.turnTail`.
  *
- * Every supported host (`>=0.3.0-rc.3`) ships the identical
+ * Every verified target host ships the same
  * `SlotRegistry.inject(key, cb)` declaration-lifecycle mechanism:
  * - when `conversation.chat.user-actions` is declared, `cb` runs
  *   synchronously (or upon later declaration), registers `RedoUserActions`, and

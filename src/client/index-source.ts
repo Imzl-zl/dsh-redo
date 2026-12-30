@@ -22,7 +22,7 @@
  * @module dsh-redo/client/index-source
  */
 
-import type { WorkspaceByteReadOptions, WorkspaceFileBytes } from '@deepseek-ai/dsh-api-workspace-files/types'
+import type { WorkspaceByteReadOptions } from '@deepseek-ai/dsh-api-workspace-files/types'
 import type { RemoteResult, TypertRegistryContract } from '@deepseek-ai/dsh-typert-protocol'
 import { BOOT_GLOBAL, parseBootInfo, type RedoBootInfo } from '../boot.ts'
 import { boundaryRelativePath, indexRelativePath } from '../index-format.ts'
@@ -30,8 +30,26 @@ import type { PageOutcome, ReadPage } from './index-evidence.ts'
 import { turnHolding, type SurfaceEventLike } from './intervals.ts'
 import { clientServiceOf, remoteNamespaceOf } from './remote-namespace.ts'
 
-type ByteWindow = Pick<WorkspaceFileBytes, 'offset' | 'data' | 'eof'>
+/** Binary payload shapes emitted by the supported and newer workspace-file transports. */
+type WireBytes = Uint8Array | ArrayBuffer | { readonly arrayBuffer: () => Promise<ArrayBuffer> }
+
+interface ByteWindow {
+  readonly offset: number
+  readonly data: WireBytes
+  readonly eof: boolean
+}
+
 type PageResult = Extract<RemoteResult<ByteWindow>, { ok: true }> | { readonly ok: false; readonly error: unknown }
+
+/** Normalize transport-owned binary payloads before the evidence engine sees them. */
+async function normalizeBytes(data: WireBytes): Promise<Uint8Array> {
+  if (data instanceof Uint8Array) return data
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (typeof data === 'object' && data !== null && typeof data.arrayBuffer === 'function') {
+    return new Uint8Array(await data.arrayBuffer())
+  }
+  throw new TypeError('workspaceFiles/readBytes returned an unsupported binary payload')
+}
 
 /**
  * The client's workspace file Remote, as far as this plugin needs it.
@@ -184,7 +202,7 @@ export function makeReadPage(files: WorkspaceFilesFace, sessionId: string, boot:
       const result = await files.readBytes(sessionId, path, { range: { offset, length } }, signal)
       if (result.ok === false) return pageOutcome(result.error)
       const page = result.value
-      return { kind: 'page', offset: page.offset, data: page.data, eof: page.eof }
+      return { kind: 'page', offset: page.offset, data: await normalizeBytes(page.data), eof: page.eof }
     } catch (error: unknown) {
       return pageOutcome(error)
     }

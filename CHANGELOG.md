@@ -9,6 +9,15 @@ built against is recorded alongside it.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-30
+
+Built and verified against DSH `>=0.3.0-rc.5` with verified graphs for `0.3.0-rc.5`, `0.4.0-rc.1`, and `0.4.0-rc.2`.
+
+### Changed
+
+- **Compatibility matrix narrowed without closing future-host admission.** The declared floor moves to `>=0.3.0-rc.5`, the verified target table keeps `0.3.0-rc.5`, `0.4.0-rc.1`, and `0.4.0-rc.2`, and the root development graph moves to `0.4.0-rc.2`. Higher DSH versions still satisfy the open floor and are allowed to try loading, while remaining outside the verified matrix until they are tested.
+- **Workspace-file byte transport is normalized at the client boundary.** C2 reads accept the older `Uint8Array` response as well as `ArrayBuffer` and the browser `Blob` response used by newer DSH workspace-files transports, then pass one `Uint8Array` shape to index evidence parsing. No host-version branch was added.
+
 ## [0.11.0] - 2026-12-28
 
 Built and verified against DSH `>=0.3.0-rc.3` (verified graphs: `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, `0.4.0-rc.1`; one plugin version, one tarball).

@@ -6,7 +6,7 @@
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/v/dsh-redo?style=flat-square&color=CB3837" alt="npm version"></a>
     <a href="https://www.npmjs.com/package/dsh-redo"><img src="https://img.shields.io/npm/dm/dsh-redo?style=flat-square" alt="npm downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="License: MIT"></a>
-    <img src="https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.3-4D6BFE?style=flat-square" alt="DeepSeek Harness >=0.3.0-rc.3">
+    <img src="https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.5-4D6BFE?style=flat-square" alt="DeepSeek Harness >=0.3.0-rc.5">
     <img src="https://img.shields.io/badge/platform-web-6B7280?style=flat-square" alt="Platform: web">
     <img src="https://img.shields.io/badge/plugin-cordis-8B5CF6?style=flat-square" alt="Plugin: cordis">
     <a href="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml"><img src="https://github.com/Imzl-zl/dsh-redo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -17,7 +17,7 @@
 
 ## 这是什么
 
-> **兼容性：** 同一个插件版本、同一个安装包支持 DSH `>=0.3.0-rc.3`。已验证 `0.3.0-rc.3` / `rc.4` / `rc.5`，以及 `0.4.0-alpha.1` / `alpha.2` / `alpha.3` / `rc.1` 的各自依赖图；后续版本由 `engines.dsh` 范围准入，是否加入逐版本验证矩阵仍以目标表为准。设计与历史见 [CHANGELOG](CHANGELOG.md) 和 ADR。
+> **兼容性：** 同一个插件版本、同一个安装包支持 DSH `>=0.3.0-rc.5`。当前验证矩阵是 `0.3.0-rc.5`、`0.4.0-rc.1` 和 `0.4.0-rc.2` 的各自依赖图。更高版本仍由 `engines.dsh` 范围准入，未列入矩阵只表示尚未单独验证。设计与历史见 [CHANGELOG](CHANGELOG.md) 和 ADR。
 
 DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"的入口。**dsh-redo** 把这件事补上：选中任意一条
 自己发过的消息，**当场撤回**它和它之后的所有内容（模型上下文、界面、刷新之后都是如此），然后把原文放回输入框。
@@ -56,7 +56,7 @@ DSH 的会话是只追加的日志，消息发出去就没有"改一下再发"�
 
 ## 安装
 
-需要 DSH `>=0.3.0-rc.3`，在 Web GUI 里使用。已验证的依赖图：`0.3.0-rc.3` / `rc.4` / `rc.5`（Cordis `4.2.1`，companion 插件 `1.2.1`）、`0.4.0-alpha.1`（`4.2.2-alpha.3` / `1.2.2-alpha.3`）、`alpha.2` / `alpha.3`（`4.2.2-alpha.4` / `1.2.2-alpha.4`）和 `0.4.0-rc.1`（`4.3.0` / `1.3.0`）。这些目标的 React / React DOM 均为 `19.3.1`。发布物已含构建好的 `lib/`，不需要自己 build。
+需要 DSH `>=0.3.0-rc.5`，在 Web GUI 里使用。已验证的依赖图：`0.3.0-rc.5`（Cordis `4.2.1`，companion 插件 `1.2.1`）以及 `0.4.0-rc.1` / `rc.2`（Cordis `4.3.0`，companion 插件 `1.3.0`）。这些目标的 React / React DOM 均为 `19.3.1`。更高宿主版本仍会尝试加载，发布物已含构建好的 `lib/`，不需要自己 build。
 
 ```sh
 dsh plugin --profile <profile> add dsh-redo
@@ -100,9 +100,9 @@ dsh plugin --profile <profile> add <本仓库绝对路径>
 
 | 项目 | 说明 |
 | --- | --- |
-| 当前声明 | `>=0.3.0-rc.3`（DSH 以 `includePrerelease: true` 求值，后续 alpha / 正式版直接准入） |
-| 已验证目标 | `0.3.0-rc.3` / `rc.4` / `rc.5`（Cordis `4.2.1` + companion `1.2.1`）；`0.4.0-alpha.1`（`4.2.2-alpha.3` + `1.2.2-alpha.3`）、`alpha.2` / `alpha.3`（`4.2.2-alpha.4` + `1.2.2-alpha.4`）、`rc.1`（`4.3.0` + `1.3.0`）；React `19.3.1` |
-| 验证方式 | 每个目标在全新隔离依赖图运行 `typecheck` / 395 项测试 / `build` / `check-build`；七个目标还各以独立的 `npx @deepseek-ai/dsh@<version>` 进程、隔离 `DSH_HOME` 和同一 tarball 完成安装、SHA 校验、profile 合成，并实际启动 Web 进程确认页面注入（2026-12-28）。`0.4.0-rc.1` 另在隔离 npx Web 进程用真实 Chrome 完成发送/撤回/重新生成/刷新/文件恢复/冲突拒绝/Shell 提示/只读轮与冷读；其余六版本尚未逐版跑浏览器 GUI 交互 |
+| 当前声明 | `>=0.3.0-rc.5`（DSH 以 `includePrerelease: true` 求值，后续 alpha / 正式版继续准入） |
+| 已验证目标 | `0.3.0-rc.5`（Cordis `4.2.1` + companion `1.2.1`）；`0.4.0-rc.1` / `rc.2`（Cordis `4.3.0` + companion `1.3.0`）；React `19.3.1` |
+| 验证方式 | 每个目标在全新隔离依赖图运行 `typecheck` / 395 项测试 / `build` / `check-build`。验证矩阵只表示已单独验证的依赖图，不会把未列入矩阵的更高宿主版本拒绝在安装阶段。 |
 | 平台 | Web GUI |
 | 扩展点 | `conversation.chat.user-actions`、`conversation.chat.turnTail`、`conversation.input.dock`、`agent/pre-step`、`agent/request`、`ctx.commands` |
 

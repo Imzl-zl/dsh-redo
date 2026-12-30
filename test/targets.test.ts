@@ -23,10 +23,10 @@ const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.
 test('the manifest declares the one floor range and matches the verified table', () => {
   assert.deepEqual(contractFailures(manifest), [])
   assert.equal(manifest.engines.dsh, ENGINES_DSH)
-  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.3')
-  assert.equal(expectedEngines(), '>=0.3.0-rc.3', 'the floor is the contract; no second declaration may drift')
-  assert.equal(ROOT_TARGET, '0.4.0-rc.1', 'the root graph is the newest verified release')
-  assert.equal(FLOOR_TARGET, '0.3.0-rc.3')
+  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.5')
+  assert.equal(expectedEngines(), '>=0.3.0-rc.5', 'the floor is the contract; no second declaration may drift')
+  assert.equal(ROOT_TARGET, '0.4.0-rc.2', 'the root graph is the newest verified release')
+  assert.equal(FLOOR_TARGET, '0.3.0-rc.5')
 })
 
 test('the floor admits future alphas and releases, and agrees with DSH\'s semver oracle', () => {
@@ -34,13 +34,13 @@ test('the floor admits future alphas and releases, and agrees with DSH\'s semver
   // compares a single `>=` floor itself so it can run before npm install, so
   // every interesting boundary is checked against the real evaluator here.
   for (const admitted of [
-    '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0',
-    '0.4.0-0', '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-beta.1', '0.4.0', '0.5.0-alpha.1', '0.10.0', '1.0.0',
+    '0.3.0-rc.5', '0.3.0',
+    '0.4.0-0', '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-beta.1', '0.4.0', '0.4.1-alpha.1', '0.5.0-alpha.1', '0.10.0', '1.0.0',
   ]) {
     assert.equal(satisfiesContract(admitted), semver.satisfies(admitted, ENGINES_DSH, { includePrerelease: true }), admitted)
     assert.equal(satisfiesContract(admitted), true, `${admitted} must be admitted by ${ENGINES_DSH}`)
   }
-  for (const refused of ['0.3.0-alpha.1', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2', '0.4', 'not-a-version', '']) {
+  for (const refused of ['0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2', '0.4', 'not-a-version', '']) {
     assert.equal(
       satisfiesContract(refused),
       semver.valid(refused) === null ? false : semver.satisfies(refused, ENGINES_DSH, { includePrerelease: true }),
@@ -52,9 +52,13 @@ test('the floor admits future alphas and releases, and agrees with DSH\'s semver
 
 test('every target sits inside the declared floor, and the floor is verified', () => {
   const versions = Object.keys(TARGETS)
+  assert.deepEqual(
+    versions.sort(semver.rcompare),
+    ['0.4.0-rc.2', '0.4.0-rc.1', '0.3.0-rc.5'],
+    'the verification matrix is intentionally limited to the three maintained targets',
+  )
   for (const requested of [
-    '0.3.0-rc.4', '0.3.0-rc.5',
-    '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.3', '0.4.0-rc.1',
+    '0.3.0-rc.5', '0.4.0-rc.1', '0.4.0-rc.2',
   ]) {
     assert.equal(TARGETS[requested]?.status, 'verified', `${requested} must have a verified dependency graph`)
   }
@@ -91,7 +95,7 @@ test('a manifest that narrows or widens the contract is refused', () => {
 })
 
 test('a dev-dependency pin that drifts from the root target is reported', () => {
-  const drifted = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/dsh-fs': '0.3.0-rc.3' } }
+  const drifted = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/dsh-fs': '0.4.0-rc.1' } }
   assert.ok(contractFailures(drifted).some(failure => failure.includes('@deepseek-ai/dsh-fs')))
 
   const wrongCordis = { ...manifest, devDependencies: { ...manifest.devDependencies, '@deepseek-ai/cordis': '4.2.1' } }
@@ -141,10 +145,8 @@ test('pinning the floor restores the 0.3 cordis/React graph the table names', ()
 
 test('the 0.4 release targets pin the host-specific Cordis graph and shared React runtime', () => {
   for (const [version, cordis, cordisPlugins] of [
-    ['0.4.0-alpha.1', '4.2.2-alpha.3', '1.2.2-alpha.3'],
-    ['0.4.0-alpha.2', '4.2.2-alpha.4', '1.2.2-alpha.4'],
-    ['0.4.0-alpha.3', '4.2.2-alpha.4', '1.2.2-alpha.4'],
     ['0.4.0-rc.1', '4.3.0', '1.3.0'],
+    ['0.4.0-rc.2', '4.3.0', '1.3.0'],
   ] as const) {
     assert.deepEqual(
       {

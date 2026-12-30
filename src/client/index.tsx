@@ -2,7 +2,7 @@
  * dsh-redo — browser composition root.
  *
  * Wires the browser half of dsh-redo onto a single plugin bundle compatible
- * with DSH `>=0.3.0-rc.3`:
+ * with DSH `>=0.3.0-rc.5`:
  *
  * - **Capability-driven dual-slot action entry (`seat-arbitration.ts`)**:
  *   subscribes to `conversation.chat.user-actions` via the host's official

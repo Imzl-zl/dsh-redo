@@ -8,7 +8,7 @@ on:
 jobs:
   # `engines.dsh` is what DSH enforces at install and profile start; the dev
   # dependencies are the type-check target. The contract is one floor range
-  # (`>=0.3.0-rc.3`) so newer alphas are admitted without a manifest edit, while
+  # (`>=0.3.0-rc.5`) so newer alphas are admitted without a manifest edit, while
   # `TARGETS` in `scripts/dsh-targets.mjs` lists the releases whose own graph
   # (DSH + cordis + React) has been run. This job checks that the manifest still
   # declares the floor, every row sits inside it, the floor and newest rows are

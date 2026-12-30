@@ -7,7 +7,7 @@
  * matrix (what actually gets installed). Keeping those in three places is how a
  * range ends up declaring a host nobody ever ran.
  *
- * - `engines.dsh` is one floor, `>=0.3.0-rc.3`, so a newer DSH alpha or release
+ * - `engines.dsh` is one floor, `>=0.3.0-rc.5`, so a newer DSH alpha or release
  *   is admitted without a manifest edit. DSH evaluates it with
  *   `{ includePrerelease: true }`; for a single `>=` floor that is semver
  *   precedence, which this module compares directly so the pin script can run
@@ -24,10 +24,10 @@
  */
 
 /** The declared compatibility floor. Future releases above it are admitted. */
-export const ENGINES_DSH = '>=0.3.0-rc.3'
+export const ENGINES_DSH = '>=0.3.0-rc.5'
 
 /** The lowest admitted release; it must stay in {@link TARGETS} with evidence. */
-export const FLOOR_TARGET = '0.3.0-rc.3'
+export const FLOOR_TARGET = '0.3.0-rc.5'
 
 if (ENGINES_DSH !== `>=${FLOOR_TARGET}`) {
   throw new Error(`ENGINES_DSH ${JSON.stringify(ENGINES_DSH)} must be the floor ${JSON.stringify(`>=${FLOOR_TARGET}`)}`)
@@ -40,7 +40,7 @@ if (ENGINES_DSH !== `>=${FLOOR_TARGET}`) {
  * isolated throwaway directories, never by moving these pins back and forth (a
  * lockfile that flips between two graphs proves nothing about either).
  */
-export const ROOT_TARGET = '0.4.0-rc.1'
+export const ROOT_TARGET = '0.4.0-rc.2'
 
 /** Companion cordis plugins whose patch versions move in lockstep with `@deepseek-ai/cordis`. */
 export const CORDIS_PLUGINS = [
@@ -55,13 +55,18 @@ export const CORDIS_PLUGINS = [
  * DSH vendors cordis, and the browser client renders into DSH's own React, so
  * neither is an independent choice — a target is a triple, not a version.
  *
- * 0.3.0-rc.3 .. rc.5 vendor cordis 4.2.1 (dot associated service keys).
- * 0.4.0-alpha.1 vendors cordis 4.2.2-alpha.3. alpha.2 and alpha.3 use
- * 4.2.2-alpha.4. 0.4.0-rc.1 uses cordis 4.3.0. Both 4.2.2 and 4.3.0 use
- * colon associated service keys. The client lookup keeps the dot fallback for
- * the 0.3 target rows.
+ * 0.3.0-rc.5 vendors cordis 4.2.1 (dot associated service keys).
+ * 0.4.0-rc.1 and rc.2 use cordis 4.3.0 and colon associated service keys.
+ * The client lookup keeps the dot fallback for the 0.3 target row.
  */
 export const TARGETS = {
+  '0.4.0-rc.2': {
+    cordis: '4.3.0',
+    cordisPlugins: '1.3.0',
+    react: '19',
+    reactVersion: '19.3.1',
+    status: 'verified',
+  },
   '0.4.0-rc.1': {
     cordis: '4.3.0',
     cordisPlugins: '1.3.0',
@@ -69,42 +74,7 @@ export const TARGETS = {
     reactVersion: '19.3.1',
     status: 'verified',
   },
-  '0.4.0-alpha.3': {
-    cordis: '4.2.2-alpha.4',
-    cordisPlugins: '1.2.2-alpha.4',
-    react: '19',
-    reactVersion: '19.3.1',
-    status: 'verified',
-  },
-  '0.4.0-alpha.2': {
-    cordis: '4.2.2-alpha.4',
-    cordisPlugins: '1.2.2-alpha.4',
-    react: '19',
-    reactVersion: '19.3.1',
-    status: 'verified',
-  },
-  '0.4.0-alpha.1': {
-    cordis: '4.2.2-alpha.3',
-    cordisPlugins: '1.2.2-alpha.3',
-    react: '19',
-    reactVersion: '19.3.1',
-    status: 'verified',
-  },
   '0.3.0-rc.5': {
-    cordis: '4.2.1',
-    cordisPlugins: '1.2.1',
-    react: '19',
-    reactVersion: '19.3.1',
-    status: 'verified',
-  },
-  '0.3.0-rc.4': {
-    cordis: '4.2.1',
-    cordisPlugins: '1.2.1',
-    react: '19',
-    reactVersion: '19.3.1',
-    status: 'verified',
-  },
-  '0.3.0-rc.3': {
     cordis: '4.2.1',
     cordisPlugins: '1.2.1',
     react: '19',

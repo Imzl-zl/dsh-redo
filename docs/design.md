@@ -2,7 +2,7 @@
 
 面向要改这个插件的人。用户文档见 [README](../README.md)。
 
-> **当前状态（2026-12-27）：** 兼容契约为范围下界 `engines.dsh: ">=0.3.0-rc.3"`，后续 DSH alpha 与正式版由 DSH 的 `includePrerelease` 求值直接准入；根开发图是 `0.4.0-rc.1`（Cordis `4.3.0`、companion `1.3.0`、React `19.3.1`）。`TARGETS` 钉住 `0.3.0-rc.3` / `rc.4` / `rc.5`、`0.4.0-alpha.1` / `alpha.2` / `alpha.3` 与 `rc.1`。客户端 Remote 关联服务键由 `ctx.get()` 先查 `remote:<ns>`，再回退 `remote.<ns>`，后者仍供 Cordis `4.2.1` 的 `0.3` 目标使用。不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
+> **当前状态（2026-12-30）：** 兼容契约为范围下界 `engines.dsh: ">=0.3.0-rc.5"`，后续 DSH alpha 与正式版由 DSH 的 `includePrerelease` 求值直接准入。验证矩阵收口为 `0.3.0-rc.5`、`0.4.0-rc.1` 与 `0.4.0-rc.2`，根开发图是 `0.4.0-rc.2`（Cordis `4.3.0`、companion `1.3.0`、React `19.3.1`）。未列入矩阵的宿主仍按范围尝试加载，矩阵只表示已验证的依赖图，不构成版本拒绝名单。客户端 Remote 关联服务键由 `ctx.get()` 先查 `remote:<ns>`，再回退 `remote.<ns>`，后者仍供 Cordis `4.2.1` 的 `0.3` 目标使用。不拆包、不设 legacy 发行线、不做运行时版本探测。Node 24 CI、POSIX 与读屏/输入法细节随 CI 及后续实测补充。
 
 ## 模块职责与已实施项（S01–S15 / U1–U4）
 

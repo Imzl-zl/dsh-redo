@@ -2,8 +2,8 @@
 
 ## 当前基线
 
-- 当前发布：`0.11.0`（tag `v0.11.0` → `b79ed5d`；npm `latest` = `0.11.0`，`engines.dsh = ">=0.3.0-rc.3"`）。本次发布内容：可信 after 状态与冲突零写入恢复（P0–P3/P5）、DSH `0.4.0-alpha.2` / `alpha.3` / `rc.1` 兼容目标、确认面板索引级路径预览，以及 P6 七目标隔离/启动冒烟和 `0.4.0-rc.1` 真机浏览器核心验证。
-- 当前工作树兼容目标到 `0.4.0-rc.1`，根图为 Cordis `4.3.0` / companion 插件 `1.3.0` / React `19.3.1`；目标表包含 `0.3.0-rc.3` / `rc.4` / `rc.5`、`0.4.0-alpha.1` / `alpha.2` / `alpha.3` / `rc.1`。
+- 当前发布：`0.11.1`（待 tag 驱动 CI 完成发布；`engines.dsh = ">=0.3.0-rc.5"`）。本次发布内容：兼容矩阵收口为 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2`，根开发图升到 `0.4.0-rc.2`，并在 C2 客户端边界兼容 `Uint8Array`、`ArrayBuffer` 与浏览器 `Blob` 二进制返回。
+- 当前工作树兼容目标到 `0.4.0-rc.2`，根图为 Cordis `4.3.0` / companion 插件 `1.3.0` / React `19.3.1`；目标表包含 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2`。更高宿主仍按开放范围尝试加载，未列入目标表表示未单独验证。
 - **2026-12-27 验证**：7 个目标依赖图（`0.3.0-rc.3`/`rc.4`/`rc.5`、`0.4.0-alpha.1`/`alpha.2`/`alpha.3`/`rc.1`）均通过 typecheck、361 项测试（360 通过 / 1 Windows symlink 跳过）、build、contract 和 build artifact check。五个新增宿主目标按隔离 `DSH_HOME` 分别用 `npx` 安装同一 tarball（SHA-256 `e4ec3e8dbb3e09ce3b1412a60f33aa34ed7d16976e0ad2aafc2bb43a29926476`），各自 `--dump-config` 包含 `dsh-redo`。这证明 CLI 安装准入与 profile 合成，不包括这五版的 Web GUI 交互。
 - **0.10.0 发布验证记录**：当时目标表与契约规则在 `scripts/dsh-targets.mjs`（零外部依赖，CI 在 `npm install` 前就能跑）。四个目标图（`0.4.0-alpha.1`、`0.3.0-rc.3` / `rc.4` / `rc.5`）各自隔离安装后均通过 `typecheck`、360 项测试（359 通过 / 1 Windows symlink 跳过）、`build`；根图另通过 `check-contract`、`check-build` 与 `verify-tarball pack`；真实 `@deepseek-ai/dsh-app-boot` 兼容性求值器对 `0.3.0-rc.3` .. `0.5.0-alpha.1` 全部放行；`test/client-activation.test.mjs` 用真实 Cordis 4.2.2 证明浏览器 bundle 到 ACTIVE。发布验证：main CI run `51522730736` 全绿（contract、build、四个目标图），tag 驱动 Release run `51522730920` 成功；registry `/dsh-redo/0.10.0` 可见，`dist-tags.latest = 0.10.0`，shasum `7b650339ca7a2fd12160b63afc76997e2b7050b8`。
 - **真实 DSH CLI / Web GUI 实测（2026-12-24）**：在隔离 `DSH_HOME` 用官方 `npx --yes @deepseek-ai/dsh@0.4.0-alpha.1 plugin --profile web add <tarball>` 安装本轮 `dsh-redo-0.9.0.tgz`（SHA-256 `7bad95f0156851ec78720db6e38a31a52c0982f4114fb315eaae2c2de2ae4de2`）成功，无兼容性拒绝；`dsh web --profile web --no-open --port 0` 启动后页面注入 `__DSH_REDO_BOOT__`，`dsh-redo/client.js` 与 `<style id="dsh-redo-style">` 正常加载。GUI 对本地非官方 Magpie 网关完成真实文本轮：发送 → 模型回复 `OK` → 用户气泡旁出现原生「重新生成 / 撤回」按钮 → 撤回确认 → 该轮隐藏、输入框回填原文 → 刷新后仍保持 → 重发得到 `OK` → 「重新生成」再得到 `OK`；两条 Host 命令均走新的 `remote:commands` 路径。`node scripts/check-sessions.mjs <隔离home>/sessions` 复核 1 个 v4 zstd 日志、58 事件、0 refused。本轮为纯文本轮（`fileChanges === 'none'` 跳过 C2），文件快照/严格文件还原未在真机 GUI 重跑，仍由自动化 C2/index/restore 测试覆盖。
@@ -17,5 +17,5 @@
 
 ## 下一步
 
-- P0–P3、P5–P6 与 P7 发布收口已完成（`0.11.0` 已发布；见[计划](docs/plans/2026-12-28-rewind-safety.md)与[验证记录](docs/plans/verify-2026-12-28-p6.md)）。P4 已核对宿主无接口并关闭（[0004](docs/adr/0004-declarative-tool-file-effects.md) 不实施）。其余六版本 GUI 与未覆盖组合（混合工具、独立仅还原文件、`retry-files`、多轮合并、图片、取消失败、草稿冲突）如需要再单独验证；未经要求不展开，不再产出交接提示词。
+- P0–P3、P5–P6 与 P7 发布收口已完成（`0.11.0` 已发布，`0.11.1` 正在走 tag 驱动发布；见[计划](docs/plans/2026-12-28-rewind-safety.md)与[验证记录](docs/plans/verify-2026-12-28-p6.md)）。P4 已核对宿主无接口并关闭（[0004](docs/adr/0004-declarative-tool-file-effects.md) 不实施）。其余版本 GUI 与未覆盖组合如需要再单独验证；未经要求不展开，不再产出交接提示词。
 - 后续发版按根 `AGENTS.md` 的 tag 驱动流程；不要从旧 `.agents/notes/proposed/` 方向继续写新笔记。

@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-- 当前发布：`0.11.1`（待 tag 驱动 CI 完成发布；`engines.dsh = ">=0.3.0-rc.5"`）。本次发布内容：兼容矩阵收口为 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2`，根开发图升到 `0.4.0-rc.2`，并在 C2 客户端边界兼容 `Uint8Array`、`ArrayBuffer` 与浏览器 `Blob` 二进制返回。
+- 当前发布：`0.11.1`（tag `v0.11.1` → `cf5435b`；npm `latest` = `0.11.1`；`engines.dsh = ">=0.3.0-rc.5"`）。本次发布内容：兼容矩阵收口为 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2`，根开发图升到 `0.4.0-rc.2`，并在 C2 客户端边界兼容 `Uint8Array`、`ArrayBuffer` 与浏览器 `Blob` 二进制返回。main CI run `52667750573` 与 Release run `52667750733` 均成功；npm shasum `69e1718e606123af2bb1cc46ea79d481ab3051a2`。
 - 当前工作树兼容目标到 `0.4.0-rc.2`，根图为 Cordis `4.3.0` / companion 插件 `1.3.0` / React `19.3.1`；目标表包含 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2`。更高宿主仍按开放范围尝试加载，未列入目标表表示未单独验证。
 - **2026-12-27 验证**：7 个目标依赖图（`0.3.0-rc.3`/`rc.4`/`rc.5`、`0.4.0-alpha.1`/`alpha.2`/`alpha.3`/`rc.1`）均通过 typecheck、361 项测试（360 通过 / 1 Windows symlink 跳过）、build、contract 和 build artifact check。五个新增宿主目标按隔离 `DSH_HOME` 分别用 `npx` 安装同一 tarball（SHA-256 `e4ec3e8dbb3e09ce3b1412a60f33aa34ed7d16976e0ad2aafc2bb43a29926476`），各自 `--dump-config` 包含 `dsh-redo`。这证明 CLI 安装准入与 profile 合成，不包括这五版的 Web GUI 交互。
 - **0.10.0 发布验证记录**：当时目标表与契约规则在 `scripts/dsh-targets.mjs`（零外部依赖，CI 在 `npm install` 前就能跑）。四个目标图（`0.4.0-alpha.1`、`0.3.0-rc.3` / `rc.4` / `rc.5`）各自隔离安装后均通过 `typecheck`、360 项测试（359 通过 / 1 Windows symlink 跳过）、`build`；根图另通过 `check-contract`、`check-build` 与 `verify-tarball pack`；真实 `@deepseek-ai/dsh-app-boot` 兼容性求值器对 `0.3.0-rc.3` .. `0.5.0-alpha.1` 全部放行；`test/client-activation.test.mjs` 用真实 Cordis 4.2.2 证明浏览器 bundle 到 ACTIVE。发布验证：main CI run `51522730736` 全绿（contract、build、四个目标图），tag 驱动 Release run `51522730920` 成功；registry `/dsh-redo/0.10.0` 可见，`dist-tags.latest = 0.10.0`，shasum `7b650339ca7a2fd12160b63afc76997e2b7050b8`。
@@ -17,5 +17,5 @@
 
 ## 下一步
 
-- P0–P3、P5–P6 与 P7 发布收口已完成（`0.11.0` 已发布，`0.11.1` 正在走 tag 驱动发布；见[计划](docs/plans/2026-12-28-rewind-safety.md)与[验证记录](docs/plans/verify-2026-12-28-p6.md)）。P4 已核对宿主无接口并关闭（[0004](docs/adr/0004-declarative-tool-file-effects.md) 不实施）。其余版本 GUI 与未覆盖组合如需要再单独验证；未经要求不展开，不再产出交接提示词。
+- P0–P3、P5–P6 与 P7 发布收口已完成（`0.11.1` 已发布；见[计划](docs/plans/2026-12-28-rewind-safety.md)与[验证记录](docs/plans/verify-2026-12-28-p6.md)）。P4 已核对宿主无接口并关闭（[0004](docs/adr/0004-declarative-tool-file-effects.md) 不实施）。其余版本 GUI 与未覆盖组合如需要再单独验证；未经要求不展开，不再产出交接提示词。
 - 后续发版按根 `AGENTS.md` 的 tag 驱动流程；不要从旧 `.agents/notes/proposed/` 方向继续写新笔记。
